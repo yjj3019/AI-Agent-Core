@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lacore 테스트 콘솔</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1d2330;--mute:#667085;--line:#e2e6ee;--acc:#2456d6;--ok:#13795b;--bad:#b42318;--warn:#a15c07}
+@media(prefers-color-scheme:dark){:root{--bg:#12151c;--card:#1a1f2a;--ink:#e8ecf4;--mute:#9aa4b5;--line:#2a3140;--acc:#6c93ff;--ok:#3fbf94;--bad:#ff7a6b;--warn:#f0b24a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,"Malgun Gothic",sans-serif}
+header{display:flex;gap:16px;align-items:center;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line)}
+header h1{font-size:16px;margin:0}header .st{margin-left:auto;color:var(--mute);font-size:12px}
+nav{display:flex;gap:4px;padding:8px 20px 0;background:var(--card);border-bottom:1px solid var(--line);flex-wrap:wrap}
+nav button{border:0;background:none;padding:8px 14px;color:var(--mute);cursor:pointer;border-bottom:2px solid transparent;font:inherit}
+nav button.on{color:var(--acc);border-color:var(--acc);font-weight:600}
+main{max-width:1100px;margin:0 auto;padding:18px 20px 60px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+.card h2{font-size:14px;margin:0 0 10px}
+label{display:block;font-size:12px;color:var(--mute);margin:8px 0 2px}
+input[type=text],input[type=password],input[type=number],textarea,select{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
+textarea{min-height:70px;resize:vertical}
+.row{display:flex;gap:12px;flex-wrap:wrap}.row>*{flex:1;min-width:200px}
+button.b{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font:inherit}
+button.b.sec{background:none;color:var(--acc);border:1px solid var(--acc)}button.b:disabled{opacity:.5;cursor:default}
+button.b.bad{background:var(--bad)}
+.chk{display:inline-flex;align-items:center;gap:5px;margin:3px 12px 3px 0;font-size:13px;color:var(--ink)}
+.banner{padding:9px 12px;border-radius:6px;margin:8px 0;font-size:13px}
+.banner.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn);border:1px solid var(--warn)}
+.banner.bad{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border:1px solid var(--bad)}
+.banner.ok{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok);border:1px solid var(--ok)}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:500}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--line)}
+.pass{color:var(--ok);border-color:var(--ok)}.fail,.error{color:var(--bad);border-color:var(--bad)}.skip{color:var(--mute)}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-word}
+.msg{padding:9px 12px;border-radius:8px;margin:8px 0;white-space:pre-wrap;word-break:break-word}
+.msg.u{background:color-mix(in srgb,var(--acc) 12%,transparent);margin-left:12%}.msg.a{background:var(--bg);border:1px solid var(--line);margin-right:12%}
+.mute{color:var(--mute);font-size:12px}.chips span{margin-right:6px}
+details{margin:4px 0}summary{cursor:pointer;color:var(--mute);font-size:12px}
+</style>
+</head>
+<body>
+<header><h1>lacore 테스트 콘솔</h1><span id="ver" class="mute"></span><span class="st" id="conn">연결 안 됨</span></header>
+<nav id="nav"></nav>
+<main>
+<section id="t-connect">
+  <div class="card"><h2>1. 모델 서버 연결 (OpenAI 호환, 예: vLLM)</h2>
+    <div class="row"><div><label>Base URL (끝이 /v1)</label><input type="text" id="c_url" placeholder="http://서버:8000/v1"></div>
+      <div><label>환경변수 이름 (키 값이 아님. 환경변수를 안 만들었으면 비워 두세요)</label><input type="text" id="c_env" placeholder="비워 둠"></div></div>
+    <div class="row"><div><label>API 키 직접 입력 (메모리에만 보관, 다시 시작하면 다시 입력)</label><input type="password" id="c_key" autocomplete="off"></div>
+      <div><label>사설 CA 인증서 파일 경로 (https, 폐쇄망)</label><input type="text" id="c_ca" placeholder="C:\certs\internal-ca.pem"></div>
+      <div><label>요청 제한시간(초)</label><input type="number" id="c_to" value="300"></div></div>
+    <label class="chk"><input type="checkbox" id="c_insecure"> 인증서 검증 끄기 (자체서명 서버 임시 시험 전용)</label>
+    <p><button class="b" id="c_go">연결</button></p><p class="mute" id="c_saved"></p><div id="c_out"></div></div>
+  <div class="card"><h2>2. 모델 기능 확인 (probe)</h2>
+    <p class="mute">서버가 실제로 도구 호출과 이미지 입력을 지원하는지 확인합니다. 결과를 이 세션에 적용하면 도구 호출 불가 모델은 텍스트 방식으로 전환됩니다.</p>
+    <div id="p_models"></div><p><button class="b" id="p_go">확인 시작</button> <button class="b sec" id="p_apply" disabled>이 세션에 적용</button></p><div id="p_out"></div></div>
+  <div class="card"><h2>역할별 모델 사슬 (코어 기본값)</h2><div id="roles"></div></div>
+</section>
+
+<section id="t-setup" hidden>
+  <div class="card"><h2>역할별 모델 지정</h2>
+    <p class="mute">비워 두면 기본 사슬을 씁니다. 여러 모델은 쉼표로 구분하며 앞에서부터 시도합니다. 연결에 성공하면 서버의 모델 이름이 자동 완성에 나옵니다.</p>
+    <datalist id="s_ids"></datalist><div id="s_roles"></div>
+    <p><button class="b" id="s_roles_go">역할 저장</button></p><div id="s_roles_out"></div></div>
+  <div class="card"><h2>모델 속성 (이름이 기본 목록에 없을 때)</h2>
+    <p class="mute">지정하지 않은 미등록 모델은 문맥 8K, 이미지 불가로 간주합니다.</p>
+    <table><thead><tr><th>모델</th><th>문맥 길이(토큰)</th><th>이미지 입력</th><th>네이티브 도구 호출</th></tr></thead><tbody id="s_models"></tbody></table>
+    <p><button class="b" id="s_models_go">속성 저장</button></p><div id="s_models_out"></div></div>
+  <div class="card"><h2>임베딩 · 재순위</h2>
+    <p class="mute">주소를 비우면 모델 서버와 그 키를 씁니다. 별도 주소를 쓰면 모델 서버의 키는 보내지 않습니다.</p>
+    <div id="s_embedding"></div><p><button class="b" id="s_embedding_go">임베딩 저장</button></p><div id="s_embedding_out"></div>
+    <div id="s_rerank"></div><p><button class="b" id="s_rerank_go">재순위 저장</button></p><div id="s_rerank_out"></div></div>
+  <div class="card"><h2>벡터 DB (Qdrant, 읽기 전용)</h2>
+    <p class="mute">기존 컬렉션을 검색만 합니다. 만들거나 쓰거나 지우지 않습니다. 켜면 채팅에서 search_vector_db 도구를 씁니다. 임베딩 모델은 컬렉션을 만든 모델과 같아야 합니다.</p>
+    <div id="s_vectordb"></div>
+    <p><button class="b" id="s_vectordb_go">저장</button> <button class="b sec" id="s_vtest">저장한 설정으로 연결 시험</button></p><div id="s_vectordb_out"></div></div>
+  <p class="mute" id="s_path"></p>
+</section>
+
+<section id="t-bench" hidden>
+  <div class="card"><h2>평가: 방식별로 같은 질문을 실행해 비교</h2>
+    <p class="mute">기본 질문은 임의로 만든 합성 30문항(evals/synthetic_ko.jsonl)입니다. 실제 업무 품질의 근거로는 부족하며, 직접 만든 질문 파일 경로를 넣을 수 있습니다. 실제 모델 서버에서만 의미가 있고 호출 비용이 듭니다.</p>
+    <div id="b_runners"></div>
+    <div class="row"><div><label>질문 파일 경로 (비우면 기본 합성 문항)</label><input type="text" id="b_cases"></div>
+      <div><label>문항 수 제한 (0=전체)</label><input type="number" id="b_limit" value="0"></div>
+      <div><label>반복 횟수</label><input type="number" id="b_rep" value="1"></div></div>
+    <label class="chk"><input type="checkbox" id="b_judge"> 판정 모델 채점 추가 (reasoning 역할, 호출 추가)</label>
+    <p><button class="b" id="b_go">실행</button> <button class="b bad" id="b_stop" disabled>중단</button> <button class="b sec" id="b_save" disabled>결과 JSON 내려받기</button></p>
+    <div id="b_out"></div></div>
+  <div class="card"><table><thead><tr><th>방식</th><th>문항</th><th>결과</th><th>초</th></tr></thead><tbody id="b_rows"></tbody></table></div>
+</section>
+
+<section id="t-accept" hidden>
+  <div class="card"><h2>수용 테스트: 실제 서버에서 동작하는지 확인</h2>
+    <p class="mute">가짜 서버가 아닌 실제 서버에 연결했을 때만 의미가 있습니다. 긴 문맥 시험은 모델당 수 분이 걸릴 수 있습니다.</p>
+    <label>대상 모델</label><div id="a_models"></div>
+    <label>시험 항목</label><div id="a_checks"></div>
+    <div class="row"><div><label>긴 문맥 시험 길이(토큰)</label><input type="number" id="a_long" value="30000"></div>
+      <div><label>시험당 제한시간(초)</label><input type="number" id="a_to" value="180"></div></div>
+    <p><button class="b" id="a_go">실행</button> <button class="b bad" id="a_stop" disabled>중단</button></p>
+    <div id="a_banner"></div><div id="a_sum" class="mute"></div></div>
+  <div class="card"><table><thead><tr><th>결과</th><th>항목</th><th>모델</th><th>설명</th><th>ms</th></tr></thead><tbody id="a_rows"></tbody></table></div>
+</section>
+
+<section id="t-chat" hidden>
+  <div class="card"><h2>채팅 (난이도에 따라 모델 자동 선택·승격)</h2>
+    <div id="chatlog" style="min-height:160px"></div>
+    <div id="approval"></div>
+    <label>메시지 (시험용 도구: add_numbers, get_time, write_note[승인 필요])</label>
+    <textarea id="m_in" placeholder="예: 1234 더하기 4321 계산해줘 / 메모 남겨줘: 내일 점검"></textarea>
+    <div class="row"><div><label>시작 등급 강제 (선택)</label><select id="m_hint"><option value="">자동</option><option>fast</option><option>general</option><option>team</option><option>reasoning</option></select></div>
+      <div><label>파일·이미지 첨부 (문서, 로그, 압축, 그림 / 합계 30MB 이하)</label><input type="file" id="m_files" multiple></div>
+      <div><label><input type="checkbox" id="m_verify"> 답변 검증 (호출 추가)</label></div></div>
+    <p><button class="b" id="m_go">보내기</button> <button class="b bad" id="m_stop" disabled>중단</button> <button class="b sec" id="m_new">새 대화</button></p></div>
+</section>
+
+<section id="t-diff" hidden>
+  <div class="card"><h2>난이도 판정 (모델 호출 없음)</h2>
+    <textarea id="d_in" placeholder="과제를 입력하면 시작 등급과 사용할 모델 사슬을 보여줍니다."></textarea>
+    <p><button class="b" id="d_go">판정</button></p><div id="d_out"></div></div>
+  <div class="card"><h2>판정 기준 보정 보고서</h2>
+    <p class="mute">calib/difficulty_ko_en.jsonl (작성자가 손으로 라벨링한 64건, 실사용 데이터 아님). 학습 절반으로만 조정했고 시험 절반은 보고용입니다.</p>
+    <p><button class="b sec" id="k_go">보정 보고서 보기</button></p><div id="k_out"></div></div>
+</section>
+
+<section id="t-mcp" hidden>
+  <div class="card"><h2>저장된 MCP 서버</h2>
+    <p class="mute">다시 시작해도 자동으로 연결하지 않습니다. 직접 [연결]을 누르세요.</p>
+    <table><thead><tr><th>이름</th><th>주소/명령</th><th>상태</th><th></th></tr></thead><tbody id="x_saved"></tbody></table><div id="x_saved_out"></div></div>
+  <div class="card"><h2>MCP 서버 추가 (Confluence, Red Hat 등)</h2>
+    <div class="row"><div><label>이름</label><input type="text" id="x_name" placeholder="redhat"></div>
+      <div><label>URL (HTTP MCP)</label><input type="text" id="x_url" placeholder="https://.../mcp"></div>
+      <div><label>또는 실행 명령 (stdio MCP)</label><input type="text" id="x_cmd" placeholder="node server.js"></div></div>
+    <div class="row"><div><label>토큰 환경변수 이름 (저장됨)</label><input type="text" id="x_bearer"></div>
+      <div><label>또는 토큰 직접 입력 (저장 안 함)</label><input type="password" id="x_token" autocomplete="off"></div>
+      <div><label>CA 파일 경로</label><input type="text" id="x_ca"></div>
+      <div><label>읽기 전용으로 신뢰할 도구 (쉼표)</label><input type="text" id="x_read"></div></div>
+    <label>명령에 넘길 환경변수 (stdio만, 한 줄에 NAME=값. 토큰·비밀번호는 NAME=${내_환경변수} 형태로)</label><textarea id="x_env" placeholder="CONFLUENCE_URL=https://wiki.example&#10;CONFLUENCE_TOKEN=${CONFLUENCE_PERSONAL_TOKEN}"></textarea>
+    <label class="chk"><input type="checkbox" id="x_ro"> 이 서버의 모든 도구를 읽기 전용으로 신뢰</label>
+    <label class="chk"><input type="checkbox" id="x_w"> 쓰기 도구 허용 (승인 흐름을 거침)</label>
+    <label class="chk"><input type="checkbox" id="x_def"> 지연 노출(검색 후 호출)</label>
+    <p class="mute">명령은 이 PC에서 실행됩니다. 직접 신뢰하는 서버만 추가하세요.</p>
+    <p><button class="b" id="x_go">추가</button></p><div id="x_out"></div></div>
+  <div class="card"><h2>등록된 도구</h2><p><button class="b sec" id="x_ref">새로고침</button></p>
+    <table><thead><tr><th>이름</th><th>종류</th><th>설명</th><th></th></tr></thead><tbody id="x_rows"></tbody></table>
+    <pre class="mono" id="x_call"></pre></div>
+</section>
+
+<section id="t-audit" hidden>
+  <div class="card"><h2>정책 감사 기록</h2><p><button class="b sec" id="u_ref">새로고침</button></p>
+    <table><thead><tr><th>시각</th><th>세션</th><th>도구</th><th>종류</th><th>결정</th><th>사유</th><th>인자</th></tr></thead><tbody id="u_rows"></tbody></table></div>
+</section>
+
+<section id="t-report" hidden>
+  <div class="card"><h2>보고서 내보내기</h2>
+    <p class="mute">연결 정보(키 제외), probe, 수용 테스트, 보정 결과를 JSON으로 저장합니다. 가짜 서버 결과는 보고서에 <b>fake_server: true</b>로 표시됩니다.</p>
+    <p><button class="b" id="r_go">JSON 내려받기</button></p></div>
+</section>
+</main>
+<script>
+"use strict";
+const TOKEN = (location.hash || "").slice(1) || sessionStorage.getItem("lt") || "";
+if (location.hash) { sessionStorage.setItem("lt", TOKEN); history.replaceState(null, "", location.pathname); }
+const $ = id => document.getElementById(id);
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) { if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v); }
+  for (const c of kids.flat()) if (c != null) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+}
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {headers: {"X-Lacore-Token": TOKEN}} :
+    {method: "POST", headers: {"X-Lacore-Token": TOKEN, "Content-Type": "application/json"}, body: JSON.stringify(body)});
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+const banner = (cls, text) => h("div", {class: "banner " + cls}, text);
+async function pollJob(id, onEvents, onState) {
+  let since = 0;
+  for (;;) {
+    const j = await api("/api/job?id=" + id + "&since=" + since);
+    since = j.next; if (j.events.length) onEvents(j.events);
+    if (onState) onState(j);
+    if (j.status !== "running") return j;
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
+let S = {models: [], fake: false, profiles: {}};
+const TABS = [["connect", "연결·probe"], ["setup", "모델·검색 설정"], ["bench", "평가"], ["accept", "수용 테스트"], ["chat", "채팅"], ["diff", "난이도·보정"], ["mcp", "도구·MCP"], ["audit", "감사"], ["report", "보고서"]];
+function showTab(k) { for (const [id] of TABS) { $("t-" + id).hidden = id !== k; } [...$("nav").children].forEach((b, i) => b.classList.toggle("on", TABS[i][0] === k)); if (k === "mcp") { loadTools(); loadSettings(); } if (k === "setup") loadSettings(); if (k === "audit") loadAudit(); }
+TABS.forEach(([k, t]) => $("nav").append(h("button", {onclick: () => showTab(k)}, t)));
+function checks(container, items, name, checked) { container.replaceChildren(...items.map(v => h("label", {class: "chk"}, h("input", {type: "checkbox", value: v, name, ...(checked(v) ? {checked: ""} : {})}), v))); }
+const picked = name => [...document.querySelectorAll(`input[name=${name}]:checked`)].map(i => i.value);
+
+async function init() {
+  try {
+    const s = await api("/api/state"); $("ver").textContent = "v" + s.version;
+    S.profiles = s.profiles; S.checks = s.checks; $("c_url").value = s.cfg.base_url || ""; $("c_env").value = s.cfg.api_key_env || ""; $("c_ca").value = s.cfg.ca_file || ""; $("c_insecure").checked = !!s.cfg.insecure; $("c_to").value = s.cfg.timeout || 300;
+    await loadSettings();
+    $("roles").replaceChildren(h("table", {}, ...Object.entries(s.roles).map(([r, c]) => h("tr", {}, h("td", {}, r), h("td", {class: "mono"}, c.join("  →  "))))));
+    const chat = Object.keys(s.profiles).filter(m => s.profiles[m].kind === "chat");
+    checks($("a_models"), chat, "am", () => true); checks($("p_models"), chat, "pm", () => true); checks($("a_checks"), s.checks, "ac", () => true);
+    if (s.connected) $("conn").textContent = "연결됨";
+  } catch (e) { document.querySelector("main").prepend(banner("bad", "접속 토큰이 없습니다. 터미널에 출력된 주소(# 뒤 토큰 포함)로 다시 여세요.")); }
+  showTab("connect");
+}
+$("c_go").onclick = async () => {
+  $("c_out").replaceChildren("연결 중...");
+  try {
+    const r = await api("/api/connect", {base_url: $("c_url").value, api_key_env: $("c_env").value, api_key: $("c_key").value, ca_file: $("c_ca").value, insecure: $("c_insecure").checked, timeout: +$("c_to").value});
+    $("c_key").value = ""; loadSettings();
+    const out = [];
+    if (!r.ok) out.push(banner("bad", "서버 응답 실패: " + r.error + " (주소 끝이 /v1 인지, 키·인증서 설정을 확인하세요)"));
+    else out.push(banner("ok", `연결 성공. 서버가 알려준 모델 ${r.models.length}개. 키: ${r.key_source}`));
+    if (r.fake) out.push(banner("warn", "가짜 개발 서버입니다. 이 서버로 통과해도 실제 모델 검증이 아닙니다."));
+    if (r.models.length) out.push(h("div", {class: "mono"}, r.models.join("\n")));
+    if (r.unknown && r.unknown.length) out.push(banner("warn", "코어 카탈로그에 없는 모델(문맥 길이는 추정값): " + r.unknown.join(", ")));
+    if (r.missing && r.missing.length && r.models.length) out.push(banner("warn", "카탈로그에 있지만 서버에 없는 모델: " + r.missing.join(", ")));
+    $("c_out").replaceChildren(...out); S.models = r.models; S.fake = !!r.fake;
+    $("conn").textContent = r.ok ? (r.fake ? "가짜 서버 연결됨" : "연결됨") : "연결 실패";
+  } catch (e) { $("c_out").replaceChildren(banner("bad", e.message)); }
+};
+$("p_go").onclick = async () => {
+  $("p_out").replaceChildren("확인 중... (모델당 수십 초)"); $("p_go").disabled = true;
+  try {
+    const {job} = await api("/api/probe", {models: picked("pm")});
+    const j = await pollJob(job, () => {});
+    const m = (j.result && j.result.models) || {};
+    $("p_out").replaceChildren(h("table", {}, h("tr", {}, h("th", {}, "모델"), h("th", {}, "도구 호출"), h("th", {}, "이미지")),
+      ...Object.entries(m).map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", {}, String(v.native_tools ?? "미확정")), h("td", {}, String(v.vision ?? "미확정"))))));
+    $("p_apply").disabled = !Object.keys(m).length;
+  } catch (e) { $("p_out").replaceChildren(banner("bad", e.message)); }
+  $("p_go").disabled = false;
+};
+$("p_apply").onclick = async () => { const r = await api("/api/probe/apply", {}); $("p_out").append(banner("ok", "적용됨: " + r.applied.join(", "))); };
+
+let accJob = null;
+$("a_go").onclick = async () => {
+  $("a_rows").replaceChildren(); $("a_banner").replaceChildren(); $("a_sum").textContent = "실행 중..."; $("a_go").disabled = false;
+  try {
+    const {job} = await api("/api/accept", {models: picked("am"), checks: picked("ac"), long_tokens: +$("a_long").value, timeout: +$("a_to").value});
+    accJob = job; $("a_stop").disabled = false; $("a_go").disabled = true;
+    const j = await pollJob(job, evs => evs.forEach(e => { if (e.t === "result") { const r = e.r;
+      $("a_rows").append(h("tr", {}, h("td", {}, h("span", {class: "pill " + r.status}, r.status)), h("td", {}, r.id), h("td", {class: "mono"}, r.model || ""), h("td", {class: "mono"}, r.detail), h("td", {}, r.ms))); } }));
+    const rep = j.result || {};
+    if (rep.fake_server) $("a_banner").append(banner("warn", "가짜 서버 결과입니다. 실제 모델 검증이 아닙니다."));
+    if (rep.error) $("a_banner").append(banner("bad", rep.error));
+    const s = rep.summary || {}; $("a_sum").textContent = `통과 ${s.pass || 0} / 실패 ${s.fail || 0} / 오류 ${s.error || 0} / 건너뜀 ${s.skip || 0}`;
+  } catch (e) { $("a_banner").replaceChildren(banner("bad", e.message)); $("a_sum").textContent = ""; }
+  $("a_go").disabled = false; $("a_stop").disabled = true;
+};
+$("a_stop").onclick = () => accJob && api("/api/cancel", {job: accJob});
+
+let conv = null, chatJob = null;
+function addMsg(cls, text) { const d = h("div", {class: "msg " + cls}, text); $("chatlog").append(d); d.scrollIntoView({block: "end"}); return d; }
+async function runChat(startFn) {
+  $("m_go").disabled = true; $("m_stop").disabled = false; $("approval").replaceChildren();
+  const box = addMsg("a", ""); let chips = h("div", {class: "chips mute"});
+  try {
+    const {job} = await startFn(); chatJob = job;
+    const j = await pollJob(job, evs => evs.forEach(e => { if (e.t === "delta") box.textContent += e.text; }));
+    const r = j.result || {}; if (r.error) { box.textContent = r.error; box.className = "msg a"; }
+    else {
+      conv = r.conv; if (!box.textContent && r.final) box.textContent = r.final; else if (r.final && r.stop_reason !== "done") box.textContent = r.final;
+      chips.append(h("span", {}, "등급: " + (r.tiers || []).join(" → ")), h("span", {}, "종료: " + r.stop_reason + (r.error_reason ? " (" + r.error_reason + ")" : "")), h("span", {}, `토큰 입력 ${r.usage.prompt_tokens || 0} / 출력 ${r.usage.completion_tokens || 0}, 호출 ${r.usage.calls || 0}`));
+      box.append(chips);
+      if ((r.attachment_notes || []).length) box.append(h("div", {class: "banner warn"}, r.attachment_notes.join("\n")));
+      if (r.verification) { const v = r.verification; const label = {verified: "검증 통과", revised: "검증 후 수정됨", rejected: "검증 실패 - 아래 문제가 남아 있음", unverified: "검증하지 못함", not_run: "검증 미실행"}[v.status] || v.status;
+        box.append(h("div", {class: v.status === "verified" || v.status === "revised" ? "mute" : "banner warn"}, label + (v.issues.length ? ": " + v.issues.join(" / ") : ""))); }
+      if ((r.reasons || []).length) box.append(h("details", {}, h("summary", {}, "등급 판단 근거"), h("div", {class: "mono"}, r.reasons.join("\n"))));
+      if ((r.trace || []).length) box.append(h("details", {}, h("summary", {}, `도구 사용 ${r.trace.length}건`), h("div", {class: "mono"}, r.trace.map(t => t.kind === "call" ? "→ " + t.name + " " + t.args : "← " + t.text).join("\n"))));
+      if (j.status === "needs_approval") showApproval(job, r.pending);
+    }
+  } catch (e) { box.textContent = e.message; }
+  $("m_go").disabled = false; $("m_stop").disabled = true;
+}
+function showApproval(job, pending) {
+  const sel = {};
+  const card = h("div", {class: "banner warn"}, h("b", {}, "사람의 승인이 필요합니다. 각 호출에 대해 선택하세요."));
+  pending.forEach(p => { sel[p.call_id] = "deny";
+    const s = h("select", {onchange: ev => sel[p.call_id] = ev.target.value}, h("option", {value: "deny"}, "거부"), h("option", {value: "once"}, "한 번 허용"), h("option", {value: "session"}, "이 대화에서 계속 허용"));
+    card.append(h("div", {class: "mono", style: "margin:6px 0"}, `${p.tool} [${p.kind}]  ${JSON.stringify(p.args)}`), s); });
+  card.append(h("p", {}, h("button", {class: "b", onclick: () => runChat(() => api("/api/approve", {job, decisions: sel}))}, "결정 전달")));
+  $("approval").replaceChildren(card);
+}
+$("m_go").onclick = async () => {
+  const text = $("m_in").value.trim(); const picked = [...$("m_files").files].slice(0, 10); if (!text && !picked.length) return;
+  const total = picked.reduce((a, f) => a + f.size, 0);
+  addMsg("u", (text || "(첨부 분석)") + (picked.length ? "  [첨부: " + picked.map(f => f.name).join(", ") + "]" : "")); $("m_in").value = "";
+  if (total > 30 * 1024 * 1024) { addMsg("a", "첨부 합계가 30MB를 넘습니다."); return; }
+  const files = await Promise.all(picked.map(f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res({name: f.name, data: r.result}); r.onerror = () => rej(r.error); r.readAsDataURL(f); })));
+  $("m_files").value = "";
+  runChat(() => api("/api/chat", {message: text, conv, hint: $("m_hint").value, files, verify: $("m_verify").checked}));
+};
+$("m_stop").onclick = () => chatJob && api("/api/cancel", {job: chatJob});
+$("m_new").onclick = () => { if (conv) api("/api/reset", {conv}); conv = null; $("chatlog").replaceChildren(); $("approval").replaceChildren(); };
+
+$("d_go").onclick = async () => {
+  try { const r = await api("/api/difficulty", {text: $("d_in").value});
+    $("d_out").replaceChildren(h("p", {}, h("b", {}, r.tier), `  점수 ${r.score}`), h("div", {class: "mono"}, "근거: " + (r.reasons.join(", ") || "기본값")), h("div", {class: "mono"}, "모델 사슬: " + r.models.join("  →  ")));
+  } catch (e) { $("d_out").replaceChildren(banner("bad", e.message)); }
+};
+$("k_go").onclick = async () => {
+  try { const r = await api("/api/calibrate", {}); const out = [];
+    for (const [k, v] of Object.entries(r)) { out.push(h("p", {}, h("b", {}, k), ` n=${v.n}  정확도 ${(v.exact * 100).toFixed(0)}%  한 등급 이내 ${(v.within_one * 100).toFixed(0)}%`));
+      if (k === "test") { out.push(h("details", {}, h("summary", {}, `틀린 ${v.wrong.length}건`), h("div", {class: "mono"}, v.wrong.map(w => `${w.expected} → ${w.got}  ${w.task}`).join("\n")))); } }
+    $("k_out").replaceChildren(...out);
+  } catch (e) { $("k_out").replaceChildren(banner("bad", e.message)); }
+};
+
+$("x_go").onclick = async () => {
+  $("x_out").replaceChildren("연결 중...");
+  try { const token = $("x_token").value; $("x_token").value = "";
+    const r = await api("/api/mcp/add", {token, name: $("x_name").value, url: $("x_url").value, command: $("x_cmd").value, env: $("x_env").value, bearer_env: $("x_bearer").value, ca_file: $("x_ca").value, read_tools: $("x_read").value, assume_readonly: $("x_ro").checked, allow_write: $("x_w").checked, deferred: $("x_def").checked});
+    $("x_out").replaceChildren(banner(r.added.length ? "ok" : "warn", `등록된 도구 ${r.added.length}개`), h("div", {class: "mono"}, r.report.join("\n"))); loadTools(); loadSettings();
+  } catch (e) { $("x_out").replaceChildren(banner("bad", e.message)); }
+};
+async function loadTools() {
+  try { const r = await api("/api/tools");
+    $("x_rows").replaceChildren(...r.tools.map(t => h("tr", {}, h("td", {class: "mono"}, t.name), h("td", {}, t.kind + (t.readonly ? "" : " (승인 필요)")), h("td", {}, t.description),
+      h("td", {}, t.readonly ? h("button", {class: "b sec", onclick: async () => { const a = prompt("인자 JSON", "{}"); if (a === null) return; try { const o = await api("/api/mcp/call", {tool: t.name, args: JSON.parse(a)}); $("x_call").textContent = (o.ok ? "OK\n" : "ERROR\n") + o.content; } catch (e) { $("x_call").textContent = e.message; } }}, "시험 호출") : ""))));
+  } catch (e) {}
+}
+$("x_ref").onclick = loadTools;
+async function loadAudit() { try { const r = await api("/api/audit"); $("u_rows").replaceChildren(...r.events.reverse().map(e => h("tr", {}, ...["ts", "session", "tool", "kind", "decision", "reason", "args"].map(k => h("td", {class: k === "args" ? "mono" : ""}, e[k]))))); } catch (e) {} }
+$("u_ref").onclick = loadAudit;
+$("r_go").onclick = async () => { const r = await api("/api/report"); const a = h("a", {href: URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], {type: "application/json"})), download: "lacore-report.json"}); document.body.append(a); a.click(); a.remove(); };
+const FIELDS = {
+  embedding: [["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "임베딩 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (저장 안 함)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
+  rerank: [["enabled", "벡터 DB 결과에 재순위 사용"], ["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "재순위 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (저장 안 함)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
+  vectordb: [["enabled", "채팅에서 벡터 DB 검색 사용"], ["url", "Qdrant 주소 (예: http://서버:6333)"], ["collection", "컬렉션 이름"], ["text_field", "본문이 든 payload 필드"], ["source_field", "출처가 든 payload 필드"], ["vector_name", "벡터 이름 (이름 있는 벡터일 때만)"], ["limit", "결과 수"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (저장 안 함)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
+};
+let CFG = null;
+function drawForm(name, values, typed) {
+  $("s_" + name).replaceChildren(h("h2", {style: "margin-top:12px"}, name === "embedding" ? "임베딩" : name === "rerank" ? "재순위" : ""), ...FIELDS[name].map(([k, label]) => {
+    const id = `f_${name}_${k.replace("#", "")}`, v = k === "#key" ? "" : values[k];
+    if (typeof v === "boolean") return h("label", {class: "chk"}, h("input", {type: "checkbox", id, ...(v ? {checked: ""} : {})}), label);
+    const input = h("input", {type: k === "#key" ? "password" : typeof v === "number" ? "number" : "text", id, autocomplete: "off"});
+    input.value = v; if (k === "#key" && typed) input.placeholder = "이번 실행에 입력된 키가 있음";
+    return h("div", {}, h("label", {}, label), input);
+  }));
+}
+function readForm(name) {
+  const value = {}; let key = "";
+  for (const [k] of FIELDS[name]) { const e = $(`f_${name}_${k.replace("#", "")}`); if (k === "#key") key = e.value; else value[k] = e.type === "checkbox" ? e.checked : e.type === "number" ? +e.value : e.value; }
+  return {section: name, value, key};
+}
+async function saveSection(name, body) {
+  try { drawSettings(await api("/api/settings", body)); $(`s_${name}_out`).replaceChildren(banner("ok", "저장했습니다.")); }
+  catch (e) { $(`s_${name}_out`).replaceChildren(banner("bad", e.message)); }
+}
+function drawSettings(v) {
+  CFG = v; const s = v.settings;
+  $("s_path").textContent = v.path ? "설정 파일: " + v.path + " (키는 저장하지 않습니다)" : "설정을 메모리에만 보관합니다.";
+  $("c_saved").textContent = v.typed_keys.includes("model") ? "직접 입력한 모델 키가 이번 실행 동안 메모리에 있습니다." : "";
+  $("s_ids").replaceChildren(...[...new Set([...v.server_models, ...Object.keys(S.profiles)])].map(m => h("option", {value: m})));
+  $("s_roles").replaceChildren(...Object.keys(v.roles).map(r => { const i = h("input", {type: "text", list: "s_ids", id: "r_" + r, placeholder: "기본: " + v.roles[r].join(", ")}); i.value = (s.roles[r] || []).join(", "); return h("div", {}, h("label", {}, r), i); }));
+  const ids = [...new Set([...v.server_models.filter(m => !S.profiles[m]), ...Object.keys(s.models), ...Object.values(s.roles).flat().filter(m => !S.profiles[m])])];
+  $("s_models").replaceChildren(...ids.map(m => { const e = s.models[m] || {}; const w = h("input", {type: "number", "data-m": m, "data-k": "context_window"}); w.value = e.context_window || "";
+    const box = k => h("input", {type: "checkbox", "data-m": m, "data-k": k, ...(e[k] ?? (k === "native_tools") ? {checked: ""} : {})});
+    return h("tr", {}, h("td", {class: "mono"}, m), h("td", {}, w), h("td", {}, box("vision")), h("td", {}, box("native_tools"))); }));
+  for (const n of ["embedding", "rerank", "vectordb"]) drawForm(n, s[n], v.typed_keys.includes(n));
+  $("x_saved").replaceChildren(...Object.entries(s.mcp).map(([name, e]) => { const on = v.mcp_connected.includes(name);
+    const act = async (path, body) => { try { const r = await api(path, body); $("x_saved_out").replaceChildren(h("div", {class: "mono"}, (r.report || ["완료"]).join("\n"))); } catch (err) { $("x_saved_out").replaceChildren(banner("bad", err.message)); } loadSettings(); loadTools(); };
+    return h("tr", {}, h("td", {}, name), h("td", {class: "mono"}, e.url || (e.command || []).join(" ")), h("td", {}, on ? "연결됨" : "연결 안 됨"),
+      h("td", {}, h("button", {class: "b sec", onclick: () => act("/api/mcp/connect", {name, token: $("x_token").value})}, "연결"), " ", h("button", {class: "b bad", onclick: () => act("/api/mcp/remove", {name})}, "삭제"))); }));
+  if (!$("b_runners").children.length) checks($("b_runners"), v.runners, "br", r => r === "baseline" || r === "loop");
+}
+async function loadSettings() { try { drawSettings(await api("/api/settings")); } catch (e) {} }
+$("s_roles_go").onclick = () => saveSection("roles", {section: "roles", value: Object.fromEntries(Object.keys(CFG.roles).map(r => [r, $("r_" + r).value.split(",").map(x => x.trim()).filter(Boolean)]))});
+$("s_models_go").onclick = () => { const value = {...CFG.settings.models};
+  document.querySelectorAll("#s_models input").forEach(i => { const m = i.dataset.m; value[m] = {...(value[m] || {})}; if (i.type === "checkbox") value[m][i.dataset.k] = i.checked; else if (i.value) value[m][i.dataset.k] = +i.value; else delete value[m][i.dataset.k]; });
+  saveSection("models", {section: "models", value}); };
+for (const n of ["embedding", "rerank", "vectordb"]) $(`s_${n}_go`).onclick = () => saveSection(n, readForm(n));
+$("s_vtest").onclick = async () => {
+  $("s_vectordb_out").replaceChildren("시험 중...");
+  try { const r = await api("/api/vectordb/test", {}); const out = [banner(r.ok ? "ok" : "bad", r.ok ? "연결과 검색이 됩니다." : r.problems.join(" / "))];
+    if (r.collections) out.push(h("div", {class: "mono"}, "컬렉션: " + (r.collections.join(", ") || "없음")));
+    if (r.dimension !== undefined) out.push(h("div", {class: "mono"}, `벡터 차원 ${r.dimension} / 임베딩 ${r.embedding_dimension}, 거리 ${r.distance}, 점 ${r.points}`));
+    if (r.payload_fields) out.push(h("div", {class: "mono"}, "payload 필드: " + r.payload_fields.join(", ")));
+    $("s_vectordb_out").replaceChildren(...out);
+  } catch (e) { $("s_vectordb_out").replaceChildren(banner("bad", e.message)); }
+};
+let benchJob = null, benchResult = null;
+$("b_go").onclick = async () => {
+  $("b_rows").replaceChildren(); $("b_out").replaceChildren("실행 중..."); $("b_go").disabled = true; $("b_save").disabled = true;
+  try {
+    const {job} = await api("/api/bench", {runners: picked("br"), cases: $("b_cases").value, limit: +$("b_limit").value, repeats: +$("b_rep").value, judge: $("b_judge").checked});
+    benchJob = job; $("b_stop").disabled = false;
+    const j = await pollJob(job, evs => evs.forEach(e => { if (e.t === "record") $("b_rows").append(h("tr", {}, h("td", {}, e.runner), h("td", {}, e.id), h("td", {}, h("span", {class: "pill " + (e.pass ? "pass" : "fail")}, e.error || (e.pass === null ? "채점 불가" : e.pass ? "통과" : "실패"))), h("td", {}, e.seconds))); }));
+    const r = j.result || {};
+    if (r.error) $("b_out").replaceChildren(banner("bad", r.error));
+    else { benchResult = r; $("b_save").disabled = false;
+      const out = r.fake_server ? [banner("warn", "가짜 서버 결과입니다. 품질 근거가 아닙니다.")] : [];
+      out.push(h("table", {}, h("tr", {}, ...["방식", "통과/채점", "오류", "호출", "토큰", "초"].map(t => h("th", {}, t))), ...r.reports.map(p => { const s = p.summary; return h("tr", {}, h("td", {}, p.label), h("td", {}, `${s.passed}/${s.scored}`), h("td", {}, s.errors), h("td", {}, s.calls), h("td", {}, s.tokens), h("td", {}, s.seconds)); })));
+      r.comparisons.forEach((c, i) => out.push(h("div", {class: "mono"}, `${r.reports[i + 1].label} vs ${r.reports[0].label}: 새로 맞힘 ${c.wins.length}, 새로 틀림 ${c.losses.length}, p=${c.p_value} → ${c.adopt ? "채택 가능" : "채택 근거 부족"}`)));
+      if (r.cancelled) out.push(banner("warn", "중단되었습니다."));
+      $("b_out").replaceChildren(...out); }
+  } catch (e) { $("b_out").replaceChildren(banner("bad", e.message)); }
+  $("b_go").disabled = false; $("b_stop").disabled = true;
+};
+$("b_stop").onclick = () => benchJob && api("/api/cancel", {job: benchJob});
+$("b_save").onclick = () => { const a = h("a", {href: URL.createObjectURL(new Blob([JSON.stringify(benchResult, null, 2)], {type: "application/json"})), download: "lacore-bench.json"}); document.body.append(a); a.click(); a.remove(); };
+init();
+</script>
+</body>
+</html>

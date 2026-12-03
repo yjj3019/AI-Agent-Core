@@ -1,0 +1,65 @@
+# Hand-labelled by the author of lacore (NOT real usage data). split=train is used for tuning, split=test only for reporting.
+{"id": "d001", "task": "이 문장을 영어로 번역해줘: 서버 점검은 일요일 새벽에 진행됩니다.", "expected_tier": "fast", "split": "train"}
+{"id": "d002", "task": "Translate to Korean: The deployment finished successfully.", "expected_tier": "fast", "split": "train"}
+{"id": "d003", "task": "다음 로그 한 줄을 요약해줘: kubelet restarted at 03:12 due to OOM.", "expected_tier": "fast", "split": "train"}
+{"id": "d004", "task": "List the three RHEL major versions currently supported.", "expected_tier": "fast", "split": "train"}
+{"id": "d005", "task": "oc get pods 명령어가 뭐야?", "expected_tier": "fast", "split": "train"}
+{"id": "d006", "task": "What is a PersistentVolumeClaim?", "expected_tier": "fast", "split": "train"}
+{"id": "d007", "task": "아래 문장의 맞춤법만 고쳐줘: 설정을 변경 하였습니다 .", "expected_tier": "fast", "split": "train"}
+{"id": "d008", "task": "Define idempotency in one sentence.", "expected_tier": "fast", "split": "train"}
+{"id": "d009", "task": "이 JSON 키를 소문자 스네이크 케이스로 형식 변환해줘: {\"NodeName\": 1}", "expected_tier": "fast", "split": "test"}
+{"id": "d010", "task": "Summarize this sentence: The cluster upgrade completed with two warnings.", "expected_tier": "fast", "split": "test"}
+{"id": "d011", "task": "CPU 코어 수를 확인하는 리눅스 명령어를 나열해줘.", "expected_tier": "fast", "split": "test"}
+{"id": "d012", "task": "Translate to English: 인증서가 만료되었습니다.", "expected_tier": "fast", "split": "test"}
+{"id": "d013", "task": "MTU가 무엇인지 정의해줘.", "expected_tier": "fast", "split": "test"}
+{"id": "d014", "task": "Look up the default port of etcd.", "expected_tier": "fast", "split": "test"}
+{"id": "d015", "task": "다음 목록을 알파벳 순으로 정렬해줘: pod, node, secret, route", "expected_tier": "fast", "split": "test"}
+{"id": "d016", "task": "What does CrashLoopBackOff mean?", "expected_tier": "fast", "split": "test"}
+{"id": "d017", "task": "Route와 Ingress의 차이를 간단히 설명해줘.", "expected_tier": "general", "split": "train"}
+{"id": "d018", "task": "Explain how a rolling update works in a Deployment.", "expected_tier": "general", "split": "train"}
+{"id": "d019", "task": "systemd 서비스가 부팅 시 자동 시작되도록 설정하는 방법을 알려줘.", "expected_tier": "general", "split": "train"}
+{"id": "d020", "task": "Write a bash one-liner that counts ERROR lines per hour in a log file.", "expected_tier": "general", "split": "train"}
+{"id": "d021", "task": "이 파이썬 함수에 타입 힌트를 추가하고 docstring을 써줘.", "expected_tier": "general", "split": "train"}
+{"id": "d022", "task": "How do I rotate a TLS secret used by a Route without downtime?", "expected_tier": "general", "split": "train"}
+{"id": "d023", "task": "podman과 docker를 쓸 때 달라지는 점을 짧게 알려줘.", "expected_tier": "general", "split": "train"}
+{"id": "d024", "task": "Write a SQL query that returns the top 5 namespaces by pod count.", "expected_tier": "general", "split": "train"}
+{"id": "d025", "task": "컨테이너 이미지가 커지는 흔한 이유 세 가지를 설명해줘.", "expected_tier": "general", "split": "test"}
+{"id": "d026", "task": "Explain the difference between a liveness and a readiness probe.", "expected_tier": "general", "split": "test"}
+{"id": "d027", "task": "로그 로테이션 설정을 logrotate로 작성해줘. 매일, 7개 보관.", "expected_tier": "general", "split": "test"}
+{"id": "d028", "task": "Convert this curl command into a Python requests call and explain each header.", "expected_tier": "general", "split": "test"}
+{"id": "d029", "task": "NetworkPolicy로 네임스페이스 간 통신을 막는 예시 YAML을 만들어줘.", "expected_tier": "general", "split": "test"}
+{"id": "d030", "task": "How can I check why a PVC is stuck in Pending?", "expected_tier": "general", "split": "test"}
+{"id": "d031", "task": "정규식으로 IPv4 주소를 추출하는 방법을 설명해줘.", "expected_tier": "general", "split": "test"}
+{"id": "d032", "task": "Write unit tests for a function that parses semantic versions.", "expected_tier": "general", "split": "test"}
+{"id": "d033", "task": "Compare Quay, Harbor and Artifactory for our air-gapped registry, covering HA, scanning, RBAC and cost, then recommend one.", "expected_tier": "team", "split": "train"}
+{"id": "d034", "task": "회사 내부 KB 검색 품질을 올리기 위해 임베딩, 재순위화, 쿼리 재작성 각각의 장단점을 조사하고 단계별 개선안을 제시해줘.", "expected_tier": "team", "split": "train"}
+{"id": "d035", "task": "Investigate three monitoring options for 200 OpenShift clusters and summarize trade-offs and operating cost for each.", "expected_tier": "team", "split": "train"}
+{"id": "d036", "task": "1. 현재 노드 상태를 점검하고 2. 이상 징후를 분류한 뒤 3. 조치 우선순위를 표로 정리해줘.", "expected_tier": "team", "split": "train"}
+{"id": "d037", "task": "Plan a migration of our Confluence KB to a new search backend: inventory, risks, rollout phases, rollback.", "expected_tier": "team", "split": "train"}
+{"id": "d038", "task": "RHEL 8에서 9로 업그레이드할 때 확인할 항목을 패키지, 커널, 보안 정책, 애플리케이션 호환성 관점에서 각각 조사해줘.", "expected_tier": "team", "split": "train"}
+{"id": "d039", "task": "Evaluate whether we should split the monolith into services; list pros and cons by team, cost and risk, then give a phased plan.", "expected_tier": "team", "split": "train"}
+{"id": "d040", "task": "여러 OCP 릴리스의 API 변경점을 비교 분석해서 업그레이드 시 깨질 수 있는 매니페스트를 찾는 절차를 만들어줘.", "expected_tier": "team", "split": "train"}
+{"id": "d041", "task": "Analyze our last month of incident tickets, group them by cause, and propose three preventive actions with effort estimates.", "expected_tier": "team", "split": "test"}
+{"id": "d042", "task": "벡터 DB 후보 네 가지를 성능, 운영 난이도, 폐쇄망 설치 가능성 기준으로 비교하고 추천해줘.", "expected_tier": "team", "split": "test"}
+{"id": "d043", "task": "Review the backup strategy across etcd, PVs and Git, find gaps, and propose a schedule.", "expected_tier": "team", "split": "test"}
+{"id": "d044", "task": "디스크 사용량 알림 체계를 개선하려고 해. 현황 조사, 임계값 설계, 알림 채널별 운영 방안을 단계별로 작성해줘.", "expected_tier": "team", "split": "test"}
+{"id": "d045", "task": "Research how other teams handle LLM evaluation for internal tools and summarize approaches with trade-offs.", "expected_tier": "team", "split": "test"}
+{"id": "d046", "task": "보안 패치 적용 절차를 환경별(개발, 검증, 운영)로 나눠서 비교하고 자동화 가능한 부분을 분석해줘.", "expected_tier": "team", "split": "test"}
+{"id": "d047", "task": "Investigate why our CI times grew, check caching, test parallelism and image pulls, and list fixes ordered by impact.", "expected_tier": "team", "split": "test"}
+{"id": "d048", "task": "세 개 서비스의 로그 포맷을 조사하고 공통 스키마 제안과 마이그레이션 단계를 정리해줘.", "expected_tier": "team", "split": "test"}
+{"id": "d049", "task": "프로덕션 API 지연이 새벽 3시마다 급증한다. 로그와 메트릭을 보면 GC, 크론, 백업이 겹친다. 근본 원인을 추적하고 재발 방지책을 설계해줘.", "expected_tier": "reasoning", "split": "train"}
+{"id": "d050", "task": "Our etcd cluster loses quorum after node reboots even though only one member goes down. Find the root cause and explain the failure mode.", "expected_tier": "reasoning", "split": "train"}
+{"id": "d051", "task": "CVE-2024-3094 style supply chain backdoor: is our RHEL 9 fleet exploitable, how would we verify it without trusting installed binaries, and what is the fix path?", "expected_tier": "reasoning", "split": "train"}
+{"id": "d052", "task": "멀티 테넌트 에이전트 플랫폼의 권한 모델을 설계해줘. 승인 우회, 프롬프트 주입, 감사 요구사항과 트레이드오프를 모두 고려해야 한다.", "expected_tier": "reasoning", "split": "train"}
+{"id": "d053", "task": "Debug this: a Go service leaks goroutines only when the upstream returns 429 with Retry-After. Trace the likely cause through context cancellation and retry logic.", "expected_tier": "reasoning", "split": "train"}
+{"id": "d054", "task": "분산 락 구현에서 클럭 드리프트와 GC 정지로 두 노드가 동시에 락을 잡는 문제를 분석하고 펜싱 토큰 기반 설계로 바꿔줘.", "expected_tier": "reasoning", "split": "train"}
+{"id": "d055", "task": "Design a zero-downtime schema migration for a 2 TB table with foreign keys, replicas and a rollback requirement; prove the ordering is safe.", "expected_tier": "reasoning", "split": "train"}
+{"id": "d056", "task": "OOM kill이 컨테이너 limit보다 훨씬 낮은 사용량에서 발생한다. cgroup v2, 커널 메모리, page cache 관점에서 원인을 추적해줘.", "expected_tier": "reasoning", "split": "train"}
+{"id": "d057", "task": "Our TLS handshake fails intermittently only through the load balancer after a certificate rotation. Reason about SNI, session tickets and chain order to find the cause.", "expected_tier": "reasoning", "split": "test"}
+{"id": "d058", "task": "보안 취약점 분석: 이 인증 미들웨어의 토큰 검증이 서명 알고리즘 변경 공격에 취약한지 코드 경로를 따라가며 판단해줘.", "expected_tier": "reasoning", "split": "test"}
+{"id": "d059", "task": "Architect a retrieval pipeline that must stay correct when documents are updated mid-query; discuss consistency, caching and failure handling.", "expected_tier": "reasoning", "split": "test"}
+{"id": "d060", "task": "노드 드레인 중에만 간헐적으로 데이터가 유실된다. PDB, 종료 유예 시간, 볼륨 분리 순서를 근거로 근본 원인을 찾아줘.", "expected_tier": "reasoning", "split": "test"}
+{"id": "d061", "task": "Find the race in this queue consumer: duplicate processing appears only under rebalance. Work out the interleaving that causes it and propose a fix.", "expected_tier": "reasoning", "split": "test"}
+{"id": "d062", "task": "커널 패닉 덤프와 dmesg가 있다. 메모리 오류인지 드라이버 버그인지 구분하는 추론 과정을 단계적으로 보여줘.", "expected_tier": "reasoning", "split": "test"}
+{"id": "d063", "task": "Optimize this query plan: it regressed after statistics refresh. Analyze the cardinality estimates and the join order and justify a fix.", "expected_tier": "reasoning", "split": "test"}
+{"id": "d064", "task": "장애 시 자동 복구가 오히려 장애를 키운다. 재시도 폭풍과 서킷 브레이커, 백프레셔의 상호작용을 분석하고 설계를 개선해줘.", "expected_tier": "reasoning", "split": "test"}

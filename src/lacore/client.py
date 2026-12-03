@@ -1,0 +1,448 @@
+"""OpenAI-compatible client (stdlib only): chat (+streaming), embeddings, rerank, and a role Router.
+
+The client owns retries (no SDK-level retries), honors Retry-After (seconds or HTTP-date), reports
+overload to subscribers (so concurrency limiters react early), and never feeds the model's
+reasoning text back into history.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import email.utils
+import http.client
+import json
+import math
+import random
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .budget import chunk_text, estimate_tokens, has_images
+from .errors import FALLBACK, LLMError, Reason, classify
+from .models import DEFAULT_ROLE_MAP, Catalog
+from .redact import redact
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: urllib would re-send Authorization to the new host."""
+
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+_OVERLOAD = {Reason.RATE_LIMIT, Reason.OVERLOADED, Reason.TIMEOUT}
+
+
+@dataclass
+class ChatResult:
+    content: str
+    tool_calls: list[dict]
+    finish_reason: str
+    usage: dict
+    model: str
+    reasoning: str = ""          # kept for logging only; never re-sent
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):                 # some servers return content parts
+        return "".join(p.get("text", "") if isinstance(p, dict) and isinstance(p.get("text"), str) else
+                       (p if isinstance(p, str) else "") for p in content)
+    return ""
+
+
+def _clean_calls(calls) -> list[dict]:
+    out = []
+    for c in calls if isinstance(calls, list) else []:
+        fn = c.get("function") if isinstance(c, dict) else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name", ""), str):
+            continue
+        args = fn.get("arguments", "")
+        if not isinstance(args, (str, dict)):
+            args = ""
+        out.append({**c, "id": c.get("id") if isinstance(c.get("id"), str) else "", "type": "function",
+                    "function": {"name": fn.get("name", ""), "arguments": args}})
+    return out
+
+
+def _clean_usage(u) -> dict:
+    if not isinstance(u, dict):
+        return {}
+    scalars = {k: (int(v) if k in ("prompt_tokens", "completion_tokens", "total_tokens") else v)
+               for k, v in u.items()
+               if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0}
+    counted = ("prompt_tokens", "completion_tokens", "total_tokens")      # accounting keys must be plain numbers
+    return scalars | {k: v for k, v in u.items() if isinstance(v, dict) and k not in counted}
+
+
+def _retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(value)
+        return max(0.0, dt.timestamp() - time.time())
+    except (TypeError, ValueError):
+        return None
+
+
+class ChatClient:
+    def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 600.0,
+                 max_retries: int = 3, backoff_base: float = 2.0, backoff_max: float = 60.0,
+                 sleep: Callable[[float], None] = time.sleep, rng: random.Random | None = None,
+                 ca_file: str | None = None, verify_tls: bool = True):
+        """ca_file: PEM bundle of an internal CA (closed networks). verify_tls=False disables certificate
+        checks entirely: only for a throw-away test against a self-signed server, never in production."""
+        self.base_url = base_url.rstrip("/")
+        self._opener = _OPENER
+        if base_url.lower().startswith("https://") and (ca_file or not verify_tls):
+            ctx = (ssl.create_default_context(cafile=ca_file) if verify_tls
+                   else ssl._create_unverified_context())          # explicit opt-out, see docstring
+            self._opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+        self.api_key, self.timeout = api_key, timeout
+        self.max_retries, self.backoff_base, self.backoff_max = max_retries, backoff_base, backoff_max
+        self._sleep, self._rng = sleep, rng or random.Random()
+        self.overload_hooks: list[Callable[[Reason], None]] = []   # called on each 429/503/timeout
+
+    # -- transport -------------------------------------------------------
+    def _open(self, path: str, payload: dict, timeout: float | None):
+        req = urllib.request.Request(
+            self.base_url + path, data=None if payload is None else json.dumps(payload).encode("utf-8"),
+            method="GET" if payload is None else "POST",
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})})
+        try:
+            return self._opener.open(req, timeout=timeout or self.timeout)
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read(4096).decode("utf-8", "replace")[:2000]
+            finally:
+                e.close()
+            if 300 <= e.code < 400:
+                raise LLMError(Reason.BAD_REQUEST, f"redirect refused (status {e.code})", e.code) from None
+            ra = _retry_after(e.headers.get("Retry-After") if e.headers else None)
+            raise LLMError(classify(e.code, body), redact(body)[:300], e.code, ra) from None
+        except TimeoutError:
+            raise LLMError(Reason.TIMEOUT, "request timed out") from None
+        except urllib.error.URLError as e:
+            raise LLMError(Reason.NETWORK, str(e.reason)) from None
+        except (OSError, http.client.HTTPException) as e:
+            raise LLMError(Reason.NETWORK, f"{type(e).__name__}: {e}") from None
+
+    def _post(self, path: str, payload: dict, timeout: float | None = None) -> dict:
+        resp = self._open(path, payload, timeout)
+        try:
+            with resp:
+                return json.loads(_read_capped(resp).decode("utf-8"))
+        except TimeoutError:
+            raise LLMError(Reason.TIMEOUT, "response timed out") from None
+        except (OSError, http.client.HTTPException) as e:
+            raise LLMError(Reason.NETWORK, f"{type(e).__name__}: {e}") from None
+        except (ValueError, RecursionError) as e:            # JSONDecodeError/UnicodeDecodeError are ValueErrors
+            raise LLMError(Reason.SERVER, f"invalid response body: {type(e).__name__}") from None
+
+    def _delay(self, attempt: int, err: LLMError) -> float:
+        if err.retry_after is not None:
+            return min(err.retry_after, self.backoff_max)
+        return min(self.backoff_max, self.backoff_base * (2 ** attempt)) * (0.5 + self._rng.random() / 2)
+
+    def _with_retries(self, fn: Callable[[], Any], started: Callable[[], bool] = lambda: False) -> Any:
+        attempt = 0
+        while True:
+            try:
+                return fn()
+            except LLMError as e:
+                if started():
+                    e.partial = True          # text already reached the caller: no retry, no failover
+                    raise
+                if not e.retryable or attempt >= self.max_retries:
+                    raise
+                if e.reason in _OVERLOAD:
+                    for hook in list(self.overload_hooks):
+                        try:
+                            hook(e.reason)
+                        except Exception:
+                            pass
+                self._sleep(self._delay(attempt, e))
+                attempt += 1
+
+    # -- chat ------------------------------------------------------------
+    def chat(self, model: str, messages: list[dict], tools: list[dict] | None = None,
+             max_tokens: int | None = None, temperature: float | None = None,
+             extra: dict | None = None, timeout: float | None = None,
+             on_delta: Callable[[str], None] | None = None,
+             on_attempt: Callable[[], None] | None = None) -> ChatResult:
+        """`on_attempt` runs before EVERY HTTP attempt (retries included); whatever it raises
+        (e.g. BudgetExceeded) propagates unchanged: no retry, no wrapping, no failover."""
+        payload: dict[str, Any] = {"model": model, "messages": messages}
+        if tools:
+            payload["tools"] = tools
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if temperature is not None:
+            payload["temperature"] = temperature
+        payload.update(extra or {})
+        if on_delta is not None:
+            return self._chat_stream(payload, model, timeout, on_delta, on_attempt)
+
+        def once() -> ChatResult:
+            if on_attempt is not None:
+                on_attempt()
+            return self._parse(self._post("/chat/completions", payload, timeout), model)
+        return self._with_retries(once)
+
+    async def achat(self, *a, **kw) -> ChatResult:
+        """Async wrapper for FastAPI hosts; the sync path serves Flask/threaded hosts."""
+        return await asyncio.to_thread(self.chat, *a, **kw)
+
+    def _chat_stream(self, payload: dict, model: str, timeout: float | None,
+                     on_delta: Callable[[str], None],
+                     on_attempt: Callable[[], None] | None = None) -> ChatResult:
+        payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        state = {"emitted": False}
+
+        def once() -> ChatResult:
+            if on_attempt is not None:
+                on_attempt()
+            resp = self._open("/chat/completions", payload, timeout)
+            try:
+                with resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/event-stream" not in ctype:      # server ignored stream=true
+                        data = json.loads(_read_capped(resp).decode("utf-8"))
+                        res = self._parse(data, model)
+                        if res.content:
+                            state["emitted"] = True
+                            on_delta(res.content)
+                        return res
+                    return self._read_stream(resp, model, on_delta, state)
+            except TimeoutError:
+                raise LLMError(Reason.TIMEOUT, "stream stalled") from None
+            except (OSError, http.client.HTTPException) as e:
+                raise LLMError(Reason.NETWORK, f"{type(e).__name__}: {e}") from None
+            except (ValueError, RecursionError) as e:
+                raise LLMError(Reason.SERVER, f"invalid stream body: {type(e).__name__}") from None
+
+        return self._with_retries(once, started=lambda: state["emitted"])
+
+    @staticmethod
+    def _read_stream(resp, model: str, on_delta, state) -> ChatResult:
+        content, reasoning, finish, usage, done = [], [], "", {}, False
+        calls: dict[int, dict] = {}
+        total = 0
+        for raw in resp:
+            total += len(raw)
+            if total > MAX_RESPONSE_BYTES:
+                raise LLMError(Reason.SERVER, f"stream larger than {MAX_RESPONSE_BYTES} bytes")
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if body == "[DONE]":
+                done = True
+                break
+            try:
+                chunk = json.loads(body)
+            except (json.JSONDecodeError, RecursionError):
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("error"):                       # in-band error: not an empty success
+                err = chunk["error"]
+                msg = err.get("message") if isinstance(err, dict) else err
+                from .redact import redact
+                raise LLMError(Reason.SERVER, "stream error: " + redact(str(msg))[:300])
+            if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                usage = chunk["usage"]
+            choices = chunk.get("choices")
+            for ch in choices if isinstance(choices, list) else []:
+                if not isinstance(ch, dict):
+                    continue
+                d = ch.get("delta")
+                d = d if isinstance(d, dict) else {}
+                piece = _text_of(d.get("content"))
+                if piece:
+                    content.append(piece)
+                    state["emitted"] = True
+                    on_delta(piece)
+                r = d.get("reasoning_content") or d.get("reasoning")
+                if isinstance(r, str) and r:
+                    reasoning.append(r)
+                tcs = d.get("tool_calls")
+                for tc in tcs if isinstance(tcs, list) else []:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = tc.get("index")
+                    if not isinstance(idx, int) or isinstance(idx, bool):
+                        if calls and not tc.get("id"):
+                            idx = max(calls)                        # no index, no id: continuation of the last call
+                        else:
+                            idx = (max(calls) + 1) if calls else 0  # a new call announces itself with an id
+                    slot = calls.setdefault(idx, {"id": "", "type": "function",
+                                                                  "function": {"name": "", "arguments": ""}})
+                    slot["id"] = tc.get("id") or slot["id"]
+                    fn = tc.get("function")
+                    fn = fn if isinstance(fn, dict) else {}
+                    nm, ar = fn.get("name"), fn.get("arguments")
+                    slot["function"]["name"] += nm if isinstance(nm, str) else ""
+                    slot["function"]["arguments"] += ar if isinstance(ar, str) else ""
+                    # Not "emitted": nothing was shown or executed, so a retry cannot duplicate output.
+                if isinstance(ch.get("finish_reason"), str) and ch["finish_reason"]:
+                    finish = ch["finish_reason"]
+        if not done and not finish:      # connection closed mid-answer: never report a cut-off stream as success
+            raise LLMError(Reason.NETWORK, "stream ended before the model finished")
+        return ChatResult("".join(content), _clean_calls([calls[i] for i in sorted(calls)]),
+                          finish if isinstance(finish, str) else "", _clean_usage(usage), model, "".join(reasoning))
+
+    @staticmethod
+    def _parse(data: dict, model: str) -> ChatResult:
+        try:
+            ch = data["choices"][0]
+            msg = ch.get("message") or {}
+            if not isinstance(msg, dict) or not isinstance(msg.get("tool_calls") or [], list):
+                raise TypeError("bad message")
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise LLMError(Reason.SERVER, "response has no choices") from None
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        fin = ch.get("finish_reason")
+        return ChatResult(
+            content=_text_of(msg.get("content")), tool_calls=_clean_calls(msg.get("tool_calls")),
+            finish_reason=fin if isinstance(fin, str) else "", usage=_clean_usage(data.get("usage")),
+            model=model, reasoning=reasoning if isinstance(reasoning, str) else "", raw=data)
+
+    # -- embeddings / rerank --------------------------------------------
+    def embed(self, texts: list[str], model: str = "BAAI/bge-m3", batch_size: int = 32,
+              max_input_tokens: int = 7000, timeout: float | None = None) -> list[list[float]]:
+        """One vector per input text. Over-long inputs are truncated to the model limit (use
+        `chunk_text` first when you need every part embedded)."""
+        out: list[list[float]] = []
+        for i in range(0, len(texts), batch_size):
+            batch = [t if estimate_tokens(t) <= max_input_tokens else chunk_text(t, max_input_tokens)[0]
+                     for t in texts[i:i + batch_size]]
+            data = self._with_retries(lambda b=batch: self._post("/embeddings", {"model": model, "input": b}, timeout))
+            rows = data.get("data")
+            if not isinstance(rows, list) or len(rows) != len(batch):
+                raise LLMError(Reason.SERVER, "embedding response does not match the request")
+            if not all(isinstance(r, dict) and isinstance(r.get("embedding"), list) for r in rows):
+                raise LLMError(Reason.SERVER, "embedding response rows are malformed")
+            out += [r["embedding"] for r in sorted(
+                rows, key=lambda r: r.get("index") if isinstance(r.get("index"), int) else 0)]
+        return out
+
+    def models_raw(self, timeout: float | None = None) -> dict:
+        """GET /models as a dict ({} when the body is not a JSON object)."""
+        resp = self._open("/models", None, timeout or 15)
+        try:
+            with resp:
+                data = json.loads(_read_capped(resp).decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise LLMError(Reason.SERVER, "invalid /models body") from None
+        return data if isinstance(data, dict) else {}
+
+    def list_models(self, timeout: float | None = None) -> list[str]:
+        """Model ids the server reports at GET /models (empty list when the server does not expose it)."""
+        rows = self.models_raw(timeout).get("data")
+        return [r["id"] for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)]             if isinstance(rows, list) else []
+
+    def rerank(self, query: str, documents: list[str], model: str = "BAAI/bge-reranker-v2-m3",
+               top_n: int | None = None, timeout: float | None = None) -> list[tuple[int, float]]:
+        """[(document_index, score)] best first. Accepts Cohere-style {results:[{index,relevance_score}]}
+        and TEI-style [{index,score}] responses."""
+        payload: dict[str, Any] = {"model": model, "query": query, "documents": documents}
+        if top_n is not None:
+            payload["top_n"] = top_n
+        data = self._with_retries(lambda: self._post("/rerank", payload, timeout))
+        rows = data.get("results") if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            raise LLMError(Reason.SERVER, "rerank response has no results")
+        try:
+            pairs = [(int(r["index"]), float(r.get("relevance_score", r.get("score")))) for r in rows]
+        except (KeyError, TypeError, ValueError):
+            raise LLMError(Reason.SERVER, "rerank response is malformed") from None
+        pairs.sort(key=lambda p: -p[1])
+        return pairs[:top_n] if top_n else pairs
+
+
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024        # a chat/embedding response bigger than this is a misbehaving server
+
+
+def _read_capped(resp, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise LLMError(Reason.SERVER, f"response larger than {limit} bytes")
+    return data
+
+
+def strip_schema_keywords(tools: list[dict], keys=("pattern", "format")) -> list[dict]:
+    """Remove regex-like keywords some local servers cannot convert to grammars."""
+    def walk(node, names=False):
+        if isinstance(node, dict):
+            if names:                               # a "properties" mapping: keys are parameter names, keep them
+                return {k: walk(v) for k, v in node.items()}
+            return {k: walk(v, k in ("properties", "$defs", "definitions", "patternProperties"))
+                    for k, v in node.items() if k not in keys}
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        return node
+    return walk(copy.deepcopy(tools))
+
+
+class Router:
+    """role -> fallback chain of models; one place for failover and usage accounting."""
+
+    def __init__(self, client: ChatClient, catalog: Catalog | None = None,
+                 role_map: dict[str, tuple[str, ...]] | None = None):
+        self.client, self.catalog = client, catalog or Catalog()
+        self.role_map = role_map or DEFAULT_ROLE_MAP
+        self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}  # process-wide totals
+        self._lock = threading.Lock()
+
+    def chain(self, role: str) -> tuple[str, ...]:
+        if role not in self.role_map:
+            raise KeyError(f"unknown role {role!r}")
+        return self.role_map[role]
+
+    def chat(self, role: str, messages: list[dict], tools: list[dict] | None = None, **kw) -> ChatResult:
+        chain = self.chain(role)
+        if has_images(messages):
+            chain = tuple(m for m in chain if self.catalog.get(m).vision)
+            if not chain:
+                raise LLMError(Reason.BAD_REQUEST, f"role {role!r} has no vision-capable model for image input")
+        last: LLMError | None = None
+        for model in chain:
+            try:
+                res = self._one(model, messages, tools, **kw)
+            except LLMError as e:
+                last = e
+                if getattr(e, "partial", False):
+                    raise                    # output was already streamed: failing over would duplicate it
+                # Overflow is a per-conversation problem: the loop must compress, not switch model.
+                if e.reason in FALLBACK or e.retryable:
+                    continue
+                raise
+            u = res.usage
+            with self._lock:
+                self.usage["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+                self.usage["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                self.usage["calls"] += 1
+            return res
+        assert last is not None
+        raise last
+
+    def _one(self, model, messages, tools, **kw) -> ChatResult:
+        try:
+            return self.client.chat(model, messages, tools, **kw)
+        except LLMError as e:
+            if e.reason is Reason.GRAMMAR_SCHEMA and tools:
+                return self.client.chat(model, messages, strip_schema_keywords(tools), **kw)  # retry once
+            raise

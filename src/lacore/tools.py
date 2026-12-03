@@ -1,0 +1,227 @@
+"""Tool registry: read-only by default, schema-guided argument repair and validation."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .budget import truncate_to_tokens
+
+
+@dataclass
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict                  # JSON schema (object)
+    fn: Callable[..., Any]
+    readonly: bool = True
+    kind: str = "read"                # read | write | delete | send | pay | exec ...
+    # Meta tools (e.g. a deferred MCP "call by name") resolve the real tool from the arguments, so the
+    # policy gate and audit see the tool that will actually run: resolve(args) -> (ToolSpec, args) | None.
+    resolve: Callable[[dict], "tuple[ToolSpec, dict] | None"] | None = None
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    content: str
+
+
+class RegistryError(Exception):
+    pass
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+class ToolRegistry:
+    def __init__(self, allow_mutating: bool = False):
+        self._tools: dict[str, ToolSpec] = {}
+        self.allow_mutating = allow_mutating
+
+    def register(self, spec: ToolSpec) -> None:
+        if not spec.readonly and not self.allow_mutating:
+            raise RegistryError(f"{spec.name}: mutating tools need ToolRegistry(allow_mutating=True)")
+        if spec.name in self._tools:
+            raise RegistryError(f"duplicate tool {spec.name}")
+        self._tools[spec.name] = spec
+
+    def get(self, name: str) -> ToolSpec | None:
+        return self._tools.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def schemas(self) -> list[dict]:
+        return [{"type": "function", "function": {"name": t.name, "description": t.description,
+                                                   "parameters": t.parameters}} for t in self._tools.values()]
+
+    def repair_name(self, name: str) -> str | None:
+        """Exact, or equal after lower-casing and dropping separators (get-Page == get_page).
+        Deliberately NO fuzzy matching: a near-miss name can be a different verb (get_ vs set_)."""
+        if name in self._tools:
+            return name
+        n = _norm(name)
+        hits = [k for k in self._tools if _norm(k) == n]
+        return hits[0] if len(hits) == 1 else None
+
+    def call(self, spec: ToolSpec, args: dict, max_tokens: int) -> ToolResult:
+        try:
+            errs = validate_args(spec.parameters, args)
+        except Exception as e:                       # a hostile/malformed schema (e.g. from an MCP server)
+            return ToolResult(False, f"tool schema unusable ({type(e).__name__})")
+        if errs:
+            return ToolResult(False, "invalid arguments: " + "; ".join(errs[:8]))
+        try:
+            out = spec.fn(**args)
+        except Exception as e:  # tool failure is data for the model, not a crash
+            from .redact import redact
+            return ToolResult(False, redact(f"{type(e).__name__}: {e}")[:1000])
+        try:
+            text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
+        except (ValueError, TypeError, RecursionError) as e:    # circular / unserializable result
+            return ToolResult(False, f"tool result could not be serialized ({type(e).__name__})")
+        return ToolResult(True, truncate_to_tokens(text, max_tokens))
+
+
+def parse_args(raw: Any) -> tuple[dict | None, str]:
+    """Parse tool-call arguments. Returns (args, error). Repairs only trivial damage."""
+    if isinstance(raw, dict):
+        return raw, ""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}, ""
+    s = raw.strip() if isinstance(raw, str) else ""
+    for cand in (s, re.sub(r",\s*([}\]])", r"\1", s)):          # trailing commas
+        try:
+            v = json.loads(cand)
+            return (v, "") if isinstance(v, dict) else (None, "arguments are not a JSON object")
+        except json.JSONDecodeError:
+            pass
+    return None, "arguments are not valid JSON"
+
+
+def _try_json(s: str) -> Any:
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        return None
+
+
+def coerce_args(schema: dict, args: dict) -> dict:
+    """Conservative, schema-guided coercion; keeps the original value when unsure."""
+    schema = schema if isinstance(schema, dict) else {}
+    props = schema.get("properties") or {}
+    required = set(schema.get("required") or [])
+    # Models often send null for optional arguments: treat as omitted.
+    args = {k: v for k, v in args.items() if not (v is None and k not in required)}
+    out = dict(args)
+    for k, v in args.items():
+        sub = props.get(k)
+        sub = sub if isinstance(sub, dict) else {}            # JSON-schema allows `true`/`false` subschemas
+        t = sub.get("type")
+        try:
+            if t == "integer" and isinstance(v, str) and re.fullmatch(r"\s*-?\d+\s*", v):
+                out[k] = int(v)
+            elif t == "number" and isinstance(v, str) and re.fullmatch(r"\s*-?\d+(\.\d+)?\s*", v):
+                out[k] = float(v)
+            elif t == "boolean" and isinstance(v, str) and v.strip().lower() in ("true", "false"):
+                out[k] = v.strip().lower() == "true"
+            elif t in ("array", "object") and isinstance(v, str):
+                j = _try_json(v)
+                if t == "array" and isinstance(j, list) or t == "object" and isinstance(j, dict):
+                    out[k] = j
+                elif t == "array" and (sub.get("items") if isinstance(sub.get("items"), dict) else {}).get("type") == "string":
+                    out[k] = [v]             # bare string for a string-array -> one element
+            elif t == "array" and v is not None and not isinstance(v, list):
+                out[k] = [v]
+        except ValueError:
+            pass
+    return out
+
+
+_PY = {"string": str, "integer": int, "number": (int, float), "boolean": bool,
+       "array": list, "object": dict, "null": type(None)}
+
+
+def _type_ok(t: Any, v: Any) -> bool:
+    types = t if isinstance(t, list) else [t]
+    for x in types:
+        py = _PY.get(x)
+        if py is None:
+            return True                      # unknown type keyword: do not reject
+        if isinstance(v, py) and not (x in ("integer", "number") and isinstance(v, bool)):
+            return True
+    return False
+
+
+def _same(a, b) -> bool:
+    """JSON equality: True is not 1 and False is not 0, at every nesting level."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
+        return False
+    return a == b
+
+
+def validate_args(schema: dict, args: Any, path: str = "") -> list[str]:
+    """Recursive JSON-schema subset: type, required, properties, additionalProperties, enum, const,
+    items, minimum/maximum, minLength/maxLength, minItems/maxItems. Unknown keywords are ignored."""
+    errs: list[str] = []
+    where = path or "arguments"
+    if schema is True or schema is None:
+        return []
+    if schema is False:
+        return [f"'{where}' is not allowed"]
+    if not isinstance(schema, dict):
+        return []
+    if "type" in schema and not _type_ok(schema["type"], args):
+        return [f"'{where}' should be {schema['type']}"]
+    if "enum" in schema and not any(_same(args, v) for v in (schema["enum"] if isinstance(schema["enum"], list) else [])):
+        errs.append(f"'{where}' must be one of {schema['enum'][:10]}")
+    if "const" in schema and not _same(args, schema["const"]):
+        errs.append(f"'{where}' must equal {schema['const']!r}")
+    if isinstance(args, dict):
+        props = schema.get("properties") or {}
+        for r in (schema.get("required") or []):
+            if r not in args:
+                errs.append(f"missing required '{(path + '.' if path else '') + r}'")
+        extra = schema.get("additionalProperties")
+        for k, v in args.items():
+            sub = (path + "." if path else "") + k
+            if k in props:
+                errs += validate_args(props[k], v, sub)
+            elif isinstance(extra, dict):
+                errs += validate_args(extra, v, sub)
+            elif extra is not True and "properties" in schema:
+                errs.append(f"unknown argument '{sub}'")
+    elif isinstance(args, list):
+        if "minItems" in schema and len(args) < schema["minItems"]:
+            errs.append(f"'{where}' needs at least {schema['minItems']} items")
+        if "maxItems" in schema and len(args) > schema["maxItems"]:
+            errs.append(f"'{where}' allows at most {schema['maxItems']} items")
+        if len(args) > 10000:
+            errs.append(f"'{where}' has more than 10000 items")
+        elif schema.get("items") is False and args:
+            errs.append(f"'{where}' must be empty")
+        elif isinstance(schema.get("items"), dict):
+            for i, v in enumerate(args):
+                errs += validate_args(schema["items"], v, f"{where}[{i}]")
+                if len(errs) >= 20:
+                    break
+    elif isinstance(args, str):
+        if "minLength" in schema and len(args) < schema["minLength"]:
+            errs.append(f"'{where}' is shorter than {schema['minLength']}")
+        if "maxLength" in schema and len(args) > schema["maxLength"]:
+            errs.append(f"'{where}' is longer than {schema['maxLength']}")
+    elif isinstance(args, (int, float)) and not isinstance(args, bool):
+        if "minimum" in schema and args < schema["minimum"]:
+            errs.append(f"'{where}' must be >= {schema['minimum']}")
+        if "maximum" in schema and args > schema["maximum"]:
+            errs.append(f"'{where}' must be <= {schema['maximum']}")
+    return errs

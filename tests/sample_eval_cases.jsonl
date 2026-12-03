@@ -1,0 +1,6 @@
+{"id": "tr-ko", "task": "이 문장을 번역해줘: hello world", "expected_tier": "fast", "expect_contains": ["hello"]}
+{"id": "summ-en", "task": "Summarize this paragraph in one line.", "expected_tier": "fast"}
+{"id": "list-ko", "task": "서버 목록을 조회해서 나열해줘", "expected_tier": "fast", "tools": ["look"]}
+{"id": "rca-ko", "task": "장애 원인을 분석하고 설계를 비교해서 최적화 방안을 설계해줘", "expected_tier": "reasoning"}
+{"id": "design-en", "task": "Analyze the root cause, compare the trade-off of two architectures and design a migration.", "expected_tier": "reasoning"}
+{"id": "mid-en", "task": "Check the disk usage and then report anything unusual.", "expected_tier": "general", "expect_contains": ["fine"]}

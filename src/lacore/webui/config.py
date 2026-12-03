@@ -1,0 +1,156 @@
+"""The console's settings: what the person types on the web page, kept between runs (never the keys), and the
+vector database, saved MCP servers and benchmark that depend on it."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from .. import settings as S
+from ..bench import RUNNERS, compare, llm_judge, load_cases, make_runner, run_bench
+from ..client import Router
+from ..errors import LLMError
+from ..mcp import ServerConfig
+from ..redact import redact
+from ..vectordb import QdrantSearch, VectorDBError, vector_tool
+
+VECTOR_TOOL = "search_vector_db"
+SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb")
+
+
+def cases_path() -> Path:
+    for p in (Path.cwd() / "evals" / "synthetic_ko.jsonl",
+              Path(__file__).resolve().parents[3] / "evals" / "synthetic_ko.jsonl"):
+        if p.exists():
+            return p
+    return Path("evals/synthetic_ko.jsonl")
+
+
+class _LazyStore:
+    """Reads the settings at call time, so a change on the page applies to the next search."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def search(self, vector, limit):
+        return self.app.vector_store().search(vector, limit)
+
+
+class ConfigMixin:
+    """Needs: settings, settings_path, keys, catalog, registry, mcp, lock, bench_report."""
+
+    def persist(self) -> None:
+        if self.settings_path:
+            self.settings = S.save(self.settings_path, self.settings)
+        else:
+            self.settings = S.validate(self.settings)
+
+    def router(self) -> Router:
+        return Router(self.need_client(), self.catalog, role_map=S.role_map(self.settings))
+
+    # -- embeddings, rerank, vector database --------------------------------------------------------------
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        client = S.client_for(self.settings, "embedding", self.keys, max_retries=1)
+        return client.embed(texts, model=self.settings["embedding"]["model"])
+
+    def rerank(self, query: str, docs: list[str]):
+        client = S.client_for(self.settings, "rerank", self.keys, max_retries=1)
+        return client.rerank(query, docs, model=self.settings["rerank"]["model"])
+
+    def vector_store(self) -> QdrantSearch:
+        s = self.settings["vectordb"]
+        if not s["url"]:
+            raise ValueError("no vector database address is set")
+        key = S.api_key("vectordb", s, self.keys)
+        return QdrantSearch(s["url"], s["collection"], key, s["text_field"] or "text", s["source_field"] or "source",
+                            s["vector_name"], s["ca_file"] or None, not s["insecure"], timeout=30)
+
+    def refresh_vector_tool(self) -> None:
+        self.registry._tools.pop(VECTOR_TOOL, None)
+        s = self.settings["vectordb"]
+        if s["enabled"] and s["url"] and s["collection"]:
+            rerank = self.rerank if self.settings["rerank"]["enabled"] else None
+            self.registry.register(vector_tool(_LazyStore(self), self.embed, rerank, limit=s["limit"]))
+
+    def vector_test(self) -> dict:
+        try:
+            store = self.vector_store()
+            if not store.collection:
+                return {"ok": False, "collections": store.collections(), "problems": ["choose a collection"]}
+            return store.check(self.embed)
+        except (VectorDBError, LLMError, ValueError, OSError) as e:
+            return {"ok": False, "problems": [redact(str(e))[:400]]}
+
+    # -- settings page ------------------------------------------------------------------------------------
+    def settings_view(self) -> dict:
+        return {"settings": self.settings, "path": str(self.settings_path or ""),
+                "typed_keys": sorted(k for k, v in self.keys.items() if v),
+                "roles": {r: list(c) for r, c in S.role_map(self.settings).items()},
+                "server_models": list(self.server_models),
+                "mcp_connected": sorted(self.mcp.clients),
+                "runners": list(RUNNERS)}
+
+    def settings_update(self, body: dict) -> dict:
+        section, value = body.get("section"), body.get("value")
+        if section not in SECTIONS or not isinstance(value, dict):
+            raise ValueError(f"section must be one of {', '.join(SECTIONS)} with an object value")
+        with self.lock:
+            old = self.settings
+            clean = S.validate({**old, section: value})          # refuses before anything changes
+            if section in ("embedding", "rerank", "vectordb"):
+                field = "url" if section == "vectordb" else "base_url"
+                typed = body.get("key")
+                if isinstance(typed, str) and typed:
+                    self.keys[section] = typed
+                elif clean[section][field] != old[section][field] or clean[section]["api_key_env"]:
+                    self.keys.pop(section, None)                 # never carry a key to another address
+            self.settings = clean
+            self.persist()
+            if section == "models":
+                self.catalog = S.catalog(self.settings)
+            self.refresh_vector_tool()
+        return self.settings_view()
+
+    # -- saved MCP servers --------------------------------------------------------------------------------
+    def mcp_connect(self, name: str, token: str = "") -> dict:
+        entry = self.settings["mcp"].get(name)
+        if entry is None:
+            raise ValueError("no saved server with that name")
+        d = dict(entry)
+        deferred = bool(d.pop("deferred", False))
+        if token:
+            d["headers"] = {"Authorization": f"Bearer {token}"}      # memory only: not part of the saved entry
+            d.pop("bearer_env", None)
+        added = self.mcp.add_server(ServerConfig.from_dict(name, d), deferred=deferred)
+        return {"added": added, "report": self.mcp.report[-30:]}
+
+    def mcp_remove(self, name: str) -> dict:
+        self.mcp.remove(name)
+        with self.lock:
+            self.settings["mcp"].pop(name, None)
+            self.persist()
+        return {"ok": True}
+
+    # -- benchmark ----------------------------------------------------------------------------------------
+    def do_bench(self, job, body: dict) -> None:
+        router = self.router()
+        runners = [r for r in body.get("runners") or [] if r in RUNNERS] or ["baseline"]
+        path = str(body.get("cases") or "").strip() or str(cases_path())
+        cases = load_cases([path])
+        limit = int(body.get("limit") or 0)
+        cases = cases[:limit] if limit > 0 else cases
+        judge = llm_judge(router, "reasoning") if body.get("judge") else None
+        reports, comparisons = [], []
+        for name in runners:
+            if job.cancel.is_set():
+                break
+            report = run_bench(cases, make_runner(name, router), label=name, judge=judge,
+                               repeats=min(5, max(1, int(body.get("repeats") or 1))), save_answers=True,
+                               cancelled=job.cancel.is_set,
+                               on_record=lambda r, n=name: job.emit({"t": "record", "runner": n, "id": r["id"],
+                                                                    "pass": r.get("pass"), "seconds": r.get("seconds"),
+                                                                    "error": r.get("error")}))
+            reports.append(report)
+        if not job.cancel.is_set():
+            comparisons = [compare(reports[0], r) for r in reports[1:]]
+        self.bench_report = {"reports": reports, "comparisons": comparisons, "cancelled": job.cancel.is_set(),
+                             "fake_server": self.fake_server}
+        job.result = self.bench_report

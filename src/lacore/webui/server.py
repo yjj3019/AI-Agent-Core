@@ -1,0 +1,630 @@
+"""Local web test console for lacore.
+
+Purpose: let a person point lacore at the REAL model server and MCP servers, run the acceptance checks,
+chat with the adaptive agent (streaming, tool calls, approval prompts) and look at the audit log.
+
+Security model (it can start local processes for stdio MCP servers and reaches your internal network):
+  * binds to 127.0.0.1 only; the Host header must be loopback (blocks DNS rebinding);
+  * every /api call needs a random per-launch token (sent as X-Lacore-Token; printed in the start URL
+    fragment, so it is never sent to a server and never appears in logs);
+  * API keys are read from an environment variable (or typed in and kept in memory only); they are never
+    written to disk or returned by any endpoint. Other settings are saved in the user's profile.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import json
+import os
+import secrets
+import shlex
+import socket
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .. import __version__
+from .. import settings as S
+from ..accept import CHECKS, run_accept
+from ..attachments import AttachmentError, AttachmentSet
+from ..calib import evaluate as calib_evaluate
+from ..calib import load as calib_load
+from ..cancel import CancelToken
+from ..client import ChatClient, Router
+from ..errors import LLMError
+from ..goal import VerifiedAgent
+from ..mcp import MCPManager, ServerConfig
+from ..models import Catalog
+from ..multimodal import user_content
+from ..policy import PolicyGate
+from ..probe import probe_catalog
+from ..redact import redact
+from ..routing import AdaptiveAgent, AdaptiveResult, assess
+from ..tools import ToolRegistry, ToolSpec
+from .config import ConfigMixin
+
+MAX_BODY = 45 * 1024 * 1024          # base64 uploads are a third larger than the files
+MAX_CONVERSATIONS = 50
+_HTML = Path(__file__).with_name("index.html")
+_LOOPBACK = {"127.0.0.1", "localhost", "[::1]"}
+
+
+class Job:
+    def __init__(self, kind: str):
+        self.id = secrets.token_hex(6)
+        self.kind, self.status, self.events, self.result = kind, "running", [], None
+        self.cancel = CancelToken()
+        self.adaptive: AdaptiveResult | None = None
+        self.conv: str | None = None
+        self.question: str | None = None               # set when the person asked for the answer to be checked
+        self.registry: ToolRegistry | None = None      # the tools this run saw: a resume must use the same ones
+        self.lock = threading.Lock()
+
+    def emit(self, ev: dict) -> None:
+        with self.lock:
+            self.events.append(ev)
+
+    def view(self, since: int) -> dict:
+        with self.lock:
+            return {"id": self.id, "kind": self.kind, "status": self.status, "events": self.events[since:],
+                    "next": len(self.events), "result": self.result}
+
+
+def _trace(messages: list[dict], start: int) -> list[dict]:
+    out = []
+    for m in messages[start:]:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for c in m["tool_calls"]:
+                f = c.get("function") or {}
+                out.append({"kind": "call", "name": f.get("name"), "args": str(f.get("arguments"))[:400]})
+        elif m.get("role") == "tool":
+            out.append({"kind": "result", "text": str(m.get("content"))[:400]})
+    return out
+
+
+class App(ConfigMixin):
+    def __init__(self, base_url: str = "", api_key_env: str = "", ca_file: str = "", settings_path=None):
+        """settings_path: where the page's settings are kept; None keeps them in memory only."""
+        self.token = secrets.token_urlsafe(24)
+        self.settings_path = Path(settings_path) if settings_path else None
+        self.settings = S.load(self.settings_path) if self.settings_path else S.validate({})
+        for k, v in (("base_url", base_url), ("api_key_env", api_key_env), ("ca_file", ca_file)):
+            if v:
+                self.settings["model"][k] = v
+        self.settings = S.validate(self.settings)
+        self.keys: dict[str, str] = {}               # typed-in keys by endpoint: memory only
+        self.server_models: list[str] = []
+        self.fake_server = False
+        self.bench_report: dict | None = None
+        self.client: ChatClient | None = None
+        self.catalog = S.catalog(self.settings)
+        self.registry = ToolRegistry(allow_mutating=True)
+        self.notes: list[str] = []
+        self._demo_tools()
+        self.gate = PolicyGate(approver=lambda spec, args: "pending")
+        self.mcp = MCPManager(self.registry)
+        self.state_key = secrets.token_bytes(32)
+        self.jobs: dict[str, Job] = {}
+        self.convs: dict[str, list[dict]] = {}
+        self.attached: dict[str, AttachmentSet] = {}
+        self.accept_report: dict | None = None
+        self.probe_report: dict | None = None
+        self.lock = threading.RLock()
+        self.refresh_vector_tool()
+
+    @property
+    def cfg(self) -> dict:
+        return self.settings["model"]
+
+    def close(self) -> None:
+        self.mcp.close()
+        with self.lock:
+            stores, self.attached = list(self.attached.values()), {}
+        for s in stores:
+            s.close()
+
+    # -- demo tools: lets you exercise tool calls and the approval flow without any MCP server ---------
+    def _demo_tools(self) -> None:
+        r = self.registry
+        r.register(ToolSpec("add_numbers", "Add two integers.", {"type": "object", "properties": {
+            "a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]},
+            lambda a, b: str(a + b), readonly=True))
+        r.register(ToolSpec("get_time", "Current local time.", {"type": "object", "properties": {}},
+                            lambda: time.strftime("%Y-%m-%d %H:%M:%S"), readonly=True))
+        r.register(ToolSpec("write_note", "Save a note in memory (needs human approval).", {
+            "type": "object", "properties": {"text": {"type": "string", "maxLength": 500}}, "required": ["text"]},
+            lambda text: (self.notes.append(text) or f"saved note #{len(self.notes)}"), readonly=False, kind="write"))
+
+    # -- connection ------------------------------------------------------------------------------------
+    def connect(self, body: dict) -> dict:
+        url = str(body.get("base_url") or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError("base_url must start with http:// or https://")
+        typed = body.get("api_key")
+        with self.lock:
+            old = self.settings
+            clean = S.validate({**old, "model": {
+                "base_url": url, "api_key_env": str(body.get("api_key_env") or "").strip(),
+                "ca_file": str(body.get("ca_file") or ""), "insecure": bool(body.get("insecure")),
+                "timeout": float(body.get("timeout") or 300)}})
+            if isinstance(typed, str) and typed.strip():
+                self.keys["model"] = typed.strip()
+            elif clean["model"]["base_url"] != old["model"]["base_url"] or clean["model"]["api_key_env"]:
+                self.keys.pop("model", None)         # never carry a typed key to another address
+            self.settings = clean
+            self.persist()
+        self.client, self.server_models, self.fake_server = None, [], False
+        self.client = S.client_for(self.settings, "model", self.keys, max_retries=1)
+        source = "typed" if self.keys.get("model") else "env" if self.cfg["api_key_env"] else "none"
+        info: dict = {"ok": True, "key_source": source}
+        try:
+            raw = self.client.models_raw(timeout=20)
+            ids = [r["id"] for r in raw.get("data", []) if isinstance(r, dict) and isinstance(r.get("id"), str)]
+            self.server_models, self.fake_server = ids, bool(raw.get("lacore_fake"))
+            info.update(models=ids, fake=bool(raw.get("lacore_fake")),
+                        unknown=[m for m in ids if not self.catalog.get(m).known],
+                        missing=[m for m, p in self.catalog.profiles.items() if m not in ids])
+        except LLMError as e:
+            note = " 키를 보내지 않았습니다: '키 직접 입력' 칸에 키를 넣으세요." if source == "none" and e.reason.value == "auth" else ""
+            info.update(ok=False, error=f"{e.reason.value}: {redact(str(e))[:300]}{note}", models=[])
+        return info
+
+    def need_client(self) -> ChatClient:
+        if self.client is None:
+            raise ValueError("connect to a model server first (Connect tab)")
+        return self.client
+
+    # -- jobs --------------------------------------------------------------------------------------------
+    def start(self, kind: str, target, *args) -> Job:
+        job = Job(kind)
+        with self.lock:
+            for old in [k for k, j in self.jobs.items() if j.status != "running"][:-30]:
+                del self.jobs[old]                    # keep the last 30 finished jobs
+            self.jobs[job.id] = job
+
+        def runner() -> None:
+            try:
+                target(job, *args)
+                with job.lock:
+                    if job.status == "running":
+                        job.status = "done"
+            except Exception as e:                    # surface any failure to the UI, never kill the server
+                job.result = {"error": f"{type(e).__name__}: {redact(str(e))[:400]}"}
+                with job.lock:
+                    job.status = "error"
+        threading.Thread(target=runner, daemon=True).start()
+        return job
+
+    def _agent(self, registry: ToolRegistry | None = None) -> AdaptiveAgent:
+        return AdaptiveAgent(self.router(), registry or self.registry, self.gate,
+                             state_key=self.state_key, max_calls=120, vision_fallback_role="fast")
+
+    # -- attachments -------------------------------------------------------------------------------------
+    def attach(self, conv: str, files: list) -> list[str]:
+        """[{name, data: base64}] -> notes for the person. A refused file is reported, the others are kept."""
+        notes: list[str] = []
+        with self.lock:
+            store = self.attached.get(conv)
+            if store is None:
+                while len(self.attached) >= MAX_CONVERSATIONS:
+                    self.attached.pop(next(iter(self.attached))).close()
+                store = self.attached[conv] = AttachmentSet()
+        for f in files[:10]:
+            name = str(f.get("name") or "file") if isinstance(f, dict) else "file"
+            try:
+                raw = str(f["data"])
+                data = base64.b64decode(raw.split(",", 1)[1] if raw.startswith("data:") else raw, validate=True)
+                notes += store.add(name, data)
+            except (AttachmentError, ValueError, KeyError, TypeError, binascii.Error) as e:
+                notes.append(f"{name}: 첨부하지 못함 - {redact(str(e))[:200]}")
+        return notes
+
+    def registry_for(self, conv: str) -> ToolRegistry:
+        store = self.attached.get(conv)
+        if store is None or not store.documents:
+            return self.registry
+        reg = ToolRegistry(allow_mutating=True)
+        for n in self.registry.names():
+            reg.register(self.registry.get(n))
+        for spec in store.tools(self.router()):
+            if reg.get(spec.name) is None:
+                reg.register(spec)
+        return reg
+
+    def _finish_run(self, job: Job, adaptive: AdaptiveResult | None, r, conv: str, start: int) -> None:
+        if adaptive is not None:
+            job.adaptive = adaptive
+        elif job.adaptive is not None:               # resumed run: keep the tiers of the original attempt
+            job.adaptive = AdaptiveResult(r, job.adaptive.tiers, job.adaptive.reasons, r.usage, job.adaptive.limits)
+        ad = job.adaptive
+        self.convs[conv] = r.messages
+        job.result = {"final": r.final, "stop_reason": r.stop_reason, "iterations": r.iterations,
+                      "usage": r.usage, "mutated": r.mutated, "tiers": ad.tiers if ad else [],
+                      "reasons": ad.reasons if ad else [], "pending": r.pending,
+                      "error_reason": r.error_reason.value if r.error_reason else None,
+                      "trace": _trace(r.messages, start), "conv": conv}
+        with job.lock:
+            job.status = "needs_approval" if r.stop_reason == "needs_approval" else "done"
+
+    def chat(self, job: Job, body: dict) -> None:
+        text = str(body.get("message") or "").strip()
+        files = body.get("files") if isinstance(body.get("files"), list) else []
+        if not text and not files:
+            raise ValueError("empty message")
+        text = text or "첨부한 파일을 분석해 주세요."
+        conv = str(body.get("conv") or secrets.token_hex(4))
+        notes = self.attach(conv, files) if files else []
+        images = [i for i in (body.get("images") or []) if isinstance(i, str)][:4]
+        task = self.attached[conv].content(text) if conv in self.attached else text
+        if images:
+            extra = user_content("", images)
+            task = (task if isinstance(task, list) else [{"type": "text", "text": task}]) + extra
+        history = self.convs.get(conv)
+        hint = body.get("hint") if body.get("hint") in ("fast", "general", "team", "reasoning", "escalation") else None
+        job.conv = conv
+        start = len(history or [])
+        job.registry = self.registry_for(conv)
+        job.question = text if body.get("verify") else None
+        agent = self._agent(job.registry)
+        res = agent.run(task, system=str(body.get("system") or "") or None, history=history, session_id=conv,
+                        hint=hint, cancel=job.cancel, on_delta=self._stream(job))
+        r, verification = self._checked(job, res.result, res.tiers, res.limits, conv)
+        res.result = r
+        self._finish_run(job, res, r, conv, start)
+        job.result.update(attachment_notes=notes, verification=verification)
+
+    @staticmethod
+    def _stream(job: Job):
+        """A draft that is still to be checked is not shown: the person sees only the checked answer."""
+        return None if job.question is not None else (lambda t: job.emit({"t": "delta", "text": t}))
+
+    def _checked(self, job: Job, r, tiers: list, limits, conv: str):
+        if job.question is None or not r.ok:
+            return r, None
+        checker = VerifiedAgent(self.router(), job.registry, self.gate,
+                                role=tiers[-1], state_key=self.state_key, vision_fallback_role="fast")
+        v = checker.check(job.question, r, session_id=conv, cancel=job.cancel, limits=limits)
+        v.result.usage = v.usage
+        return v.result, {"status": v.status, "issues": v.issues, "revisions": v.revisions}
+
+    def approve(self, job: Job, src: Job, decisions: dict) -> None:
+        if src.adaptive is None or src.adaptive.result.stop_reason != "needs_approval":
+            raise ValueError("that job is not waiting for approval")
+        conv = src.conv or "default"
+        start = len(self.convs.get(conv, []))
+        job.registry, job.question = src.registry, src.question
+        agent = self._agent(src.registry)
+        r = agent.resume(src.adaptive, decisions, conv, cancel=job.cancel, on_delta=self._stream(job))
+        r, verification = self._checked(job, r, src.adaptive.tiers, src.adaptive.limits, conv)
+        job.conv, job.adaptive = conv, src.adaptive
+        self._finish_run(job, None, r, conv, start)
+        job.result.update(verification=verification)
+
+    def do_accept(self, job: Job, body: dict) -> None:
+        client = self.need_client()
+        models = [m for m in (body.get("models") or []) if isinstance(m, str)] or None
+        checks = [c for c in (body.get("checks") or []) if c in CHECKS] or None
+        rep = run_accept(client, self.catalog, models=models, checks=checks, role_map=S.role_map(self.settings),
+                         embed_model=self.settings["embedding"]["model"], rerank_model=self.settings["rerank"]["model"],
+                         embed_client=S.client_for(self.settings, "embedding", self.keys, max_retries=1),
+                         rerank_client=S.client_for(self.settings, "rerank", self.keys, max_retries=1),
+                         long_tokens=int(body.get("long_tokens") or 30000), timeout=float(body.get("timeout") or 180),
+                         on_result=lambda r: job.emit({"t": "result", "r": r}), cancel=job.cancel)
+        self.accept_report = rep
+        job.result = rep
+
+    def do_probe(self, job: Job, body: dict) -> None:
+        client = self.need_client()
+        ids = [m for m in (body.get("models") or []) if isinstance(m, str)]
+        res = probe_catalog(client, ids, vision=True, timeout=float(body.get("timeout") or 90))
+        self.probe_report = res
+        job.result = res
+
+    def apply_probe(self) -> list[str]:
+        applied = []
+        for mid, caps in ((self.probe_report or {}).get("models") or {}).items():
+            p = self.catalog.get(mid)
+            self.catalog.profiles[mid] = p.with_(
+                native_tools=caps["native_tools"] if isinstance(caps.get("native_tools"), bool) else p.native_tools,
+                vision=caps["vision"] if isinstance(caps.get("vision"), bool) else p.vision)
+            applied.append(mid)
+        return applied
+
+    # -- MCP ---------------------------------------------------------------------------------------------
+    def mcp_add(self, b: dict) -> dict:
+        name = str(b.get("name") or "").strip()
+        if not name:
+            raise ValueError("name is required")
+        d: dict = {"timeout": float(b.get("timeout") or 30), "assume_readonly": bool(b.get("assume_readonly")),
+                   "allow_write": bool(b.get("allow_write")), "verify_tls": not b.get("insecure")}
+        if b.get("url"):
+            d["url"] = str(b["url"])
+            if b.get("bearer_env"):
+                d["bearer_env"] = str(b["bearer_env"])
+            if b.get("ca_file"):
+                d["ca_file"] = str(b["ca_file"])
+        elif b.get("command"):
+            if not str(b["command"]).strip():
+                raise ValueError("empty command")
+            parts = shlex.split(str(b["command"]), posix=(os.name != "nt"))
+            d["command"] = [x[1:-1] if len(x) > 1 and x[0] == x[-1] and x[0] in "\"'" else x for x in parts]
+        else:
+            raise ValueError("give a url (HTTP MCP) or a command (stdio MCP)")
+        if str(b.get("env") or "").strip():
+            pairs = [line.split("=", 1) for line in str(b["env"]).splitlines() if line.strip()]
+            if any(len(p) != 2 for p in pairs) or not d.get("command"):
+                raise ValueError("environment lines are NAME=value and belong to a command (stdio) server")
+            d["env"] = {k.strip(): v.strip() for k, v in pairs}
+        if b.get("read_tools"):
+            d["read_tools"] = [t.strip() for t in str(b["read_tools"]).split(",") if t.strip()]
+        entry = S.mcp_entry({**d, "deferred": bool(b.get("deferred"))})     # refuses secrets before anything runs
+        with self.lock:
+            self.settings["mcp"][name] = entry
+            self.persist()
+        return self.mcp_connect(name, str(b.get("token") or ""))
+
+    def tools(self) -> list[dict]:
+        return [{"name": s.name, "kind": s.kind, "readonly": s.readonly, "description": s.description[:200],
+                 "parameters": s.parameters}
+                for s in (self.registry.get(n) for n in self.registry.names()) if s is not None] + \
+               [{"name": s.name, "kind": s.kind, "readonly": True, "description": s.description[:200],
+                 "parameters": s.parameters, "deferred": True} for s in self.mcp.catalog.values()]
+
+    def mcp_call(self, b: dict) -> dict:
+        name = str(b.get("tool") or "")
+        spec = self.registry.get(name) or self.mcp.catalog.get(name)
+        if spec is None:
+            raise ValueError("unknown tool")
+        if not spec.readonly:
+            raise ValueError("this direct test call only runs read-only tools; use the Chat tab for tools that write")
+        args = b.get("args") if isinstance(b.get("args"), dict) else {}
+        res = self.registry.call(spec, args, 4000)
+        return {"ok": res.ok, "content": res.content}
+
+    def audit(self) -> list[dict]:
+        return [{"ts": time.strftime("%H:%M:%S", time.localtime(e.ts)), "session": e.session, "tool": e.tool,
+                 "kind": e.kind, "decision": e.decision, "reason": e.reason, "args": e.args[:200]}
+                for e in list(self.gate.events)[-300:]]
+
+    def report(self) -> dict:
+        calib = None
+        try:
+            calib = {k: {"n": v["n"], "exact": v["exact"], "within_one": v["within_one"]}
+                     for k, v in calib_evaluate(calib_load(str(_calib_path()))).items()}
+        except (OSError, ValueError):
+            pass
+        cfg = {k: v for k, v in self.cfg.items()}
+        return {"lacore_version": __version__, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "connection": cfg,
+                "probe": self.probe_report, "acceptance": self.accept_report, "difficulty_calibration": calib,
+                "mcp": self.mcp.report[-50:],
+                "benchmark": None if not self.bench_report else {
+                    "summaries": {r["label"]: r["summary"] for r in self.bench_report["reports"]},
+                    "comparisons": self.bench_report["comparisons"], "fake_server": self.bench_report["fake_server"]},
+                "note": "api keys are never included; a report whose acceptance.fake_server is true is NOT a validation"}
+
+
+def _calib_path() -> Path:
+    for p in (Path.cwd() / "calib" / "difficulty_ko_en.jsonl",
+              Path(__file__).resolve().parents[3] / "calib" / "difficulty_ko_en.jsonl"):
+        if p.exists():
+            return p
+    return Path("calib/difficulty_ko_en.jsonl")
+
+
+def make_handler(app: App):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, status: int, body, ctype: str = "application/json") -> None:
+            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, default=str).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype != "application/json" else ""))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                                                        "connect-src 'self'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _guard(self) -> bool:
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").endswith("]") \
+                else (self.headers.get("Host") or "")
+            if host not in _LOOPBACK:
+                self._send(403, {"error": "bad host"})
+                return False
+            return True
+
+        def _authed(self) -> bool:
+            if not secrets.compare_digest(self.headers.get("X-Lacore-Token", ""), app.token):
+                self._send(401, {"error": "missing or wrong token (open the URL printed at startup)"})
+                return False
+            return True
+
+        def do_GET(self):
+            if not self._guard():
+                return
+            u = urlparse(self.path)
+            if u.path == "/favicon.ico":
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if u.path in ("/", "/index.html"):
+                return self._send(200, _HTML.read_bytes(), "text/html")
+            if not self._authed():
+                return
+            q = parse_qs(u.query)
+            try:
+                if u.path == "/api/state":
+                    return self._send(200, {"version": __version__, "cfg": dict(app.cfg),
+                                            "connected": app.client is not None, "checks": list(CHECKS),
+                                            "roles": {r: list(c) for r, c in Router(ChatClient("http://x"),
+                                                                                  app.catalog).role_map.items()},
+                                            "profiles": {m: {"window": p.context_window, "reasoning": p.reasoning,
+                                                             "vision": p.vision, "native_tools": p.native_tools,
+                                                             "kind": p.kind} for m, p in app.catalog.profiles.items()}})
+                if u.path == "/api/settings":
+                    return self._send(200, app.settings_view())
+                if u.path == "/api/job":
+                    j = app.jobs.get((q.get("id") or [""])[0])
+                    if j is None:
+                        return self._send(404, {"error": "unknown job"})
+                    return self._send(200, j.view(int((q.get("since") or ["0"])[0])))
+                if u.path == "/api/tools":
+                    return self._send(200, {"tools": app.tools(), "report": app.mcp.report[-40:]})
+                if u.path == "/api/audit":
+                    return self._send(200, {"events": app.audit()})
+                if u.path == "/api/report":
+                    return self._send(200, app.report())
+            except Exception as e:
+                return self._send(500, {"error": f"{type(e).__name__}: {redact(str(e))[:300]}"})
+            self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self._guard() or not self._authed():
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_BODY:
+                return self._send(413, {"error": "body too large"})
+            try:
+                b = json.loads(self.rfile.read(n) or b"{}")
+                if not isinstance(b, dict):
+                    raise ValueError("body must be a JSON object")
+                p = urlparse(self.path).path
+                if p == "/api/connect":
+                    return self._send(200, app.connect(b))
+                if p == "/api/chat":
+                    app.need_client()
+                    return self._send(200, {"job": app.start("chat", app.chat, b).id})
+                if p == "/api/approve":
+                    src = app.jobs.get(str(b.get("job") or ""))
+                    if src is None:
+                        raise ValueError("unknown job")
+                    dec = b.get("decisions") if isinstance(b.get("decisions"), dict) else {}
+                    dec = {str(k): str(v) for k, v in dec.items() if v in ("once", "session", "deny")}
+                    return self._send(200, {"job": app.start("chat", app.approve, src, dec).id})
+                if p == "/api/cancel":
+                    j = app.jobs.get(str(b.get("job") or ""))
+                    if j:
+                        j.cancel.set()
+                    return self._send(200, {"ok": bool(j)})
+                if p == "/api/accept":
+                    app.need_client()
+                    return self._send(200, {"job": app.start("accept", app.do_accept, b).id})
+                if p == "/api/probe":
+                    app.need_client()
+                    return self._send(200, {"job": app.start("probe", app.do_probe, b).id})
+                if p == "/api/probe/apply":
+                    return self._send(200, {"applied": app.apply_probe()})
+                if p == "/api/difficulty":
+                    d = assess(str(b.get("text") or ""))
+                    chain = Router(ChatClient("http://x"), app.catalog).chain(d.tier)
+                    return self._send(200, {"score": round(d.score, 3), "tier": d.tier, "reasons": list(d.reasons),
+                                            "models": list(chain)})
+                if p == "/api/calibrate":
+                    rows = calib_load(str(_calib_path()))
+                    return self._send(200, calib_evaluate(rows))
+                if p == "/api/mcp/add":
+                    return self._send(200, app.mcp_add(b))
+                if p == "/api/mcp/connect":
+                    return self._send(200, app.mcp_connect(str(b.get("name") or ""), str(b.get("token") or "")))
+                if p == "/api/mcp/remove":
+                    return self._send(200, app.mcp_remove(str(b.get("name") or "")))
+                if p == "/api/settings":
+                    return self._send(200, app.settings_update(b))
+                if p == "/api/vectordb/test":
+                    return self._send(200, app.vector_test())
+                if p == "/api/bench":
+                    app.need_client()
+                    return self._send(200, {"job": app.start("bench", app.do_bench, b).id})
+                if p == "/api/mcp/call":
+                    return self._send(200, app.mcp_call(b))
+                if p == "/api/reset":
+                    app.convs.pop(str(b.get("conv") or ""), None)
+                    with app.lock:
+                        old = app.attached.pop(str(b.get("conv") or ""), None)
+                    if old:
+                        old.close()
+                    return self._send(200, {"ok": True})
+            except (ValueError, KeyError, TypeError) as e:
+                return self._send(400, {"error": redact(str(e))[:400]})
+            except Exception as e:
+                return self._send(500, {"error": f"{type(e).__name__}: {redact(str(e))[:300]}"})
+            self._send(404, {"error": "not found"})
+    return H
+
+
+DEFAULT_PORT = 8765
+
+
+class _Server(ThreadingHTTPServer):
+    allow_reuse_address = False          # on Windows SO_REUSEADDR lets another process share the port: refuse that
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):          # and keep a later program from binding over this one
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def serve(app: App, port: int = 8765) -> ThreadingHTTPServer:
+    srv = _Server(("127.0.0.1", port), make_handler(app))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def serve_free(app: App, port: int | None = None, first: int = DEFAULT_PORT, tries: int = 20) -> ThreadingHTTPServer:
+    """An explicit port is used or refused. Without one: the first free port from `first`, else any free port.
+    The program that already holds a port is never touched."""
+    if port is not None:
+        return serve(app, port)
+    for candidate in range(first, first + tries):
+        try:
+            return serve(app, candidate)
+        except OSError:
+            continue
+    return serve(app, 0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m lacore.webui", description="lacore local test console")
+    ap.add_argument("--port", type=int, help=f"default {DEFAULT_PORT}, or the next free one if that is taken")
+    ap.add_argument("--base-url", default="", help="prefill the Connect form, e.g. http://host:8000/v1")
+    ap.add_argument("--api-key-env", default="", help="NAME of the env var that holds the API key")
+    ap.add_argument("--ca-file", default="")
+    ap.add_argument("--settings", default="", help="settings file (default: in your user profile)")
+    ap.add_argument("--no-settings", action="store_true", help="keep settings in memory only")
+    ap.add_argument("--open", action="store_true", help="open the browser")
+    a = ap.parse_args(argv)
+    path = None if a.no_settings else (a.settings or S.default_path())
+    app = App(a.base_url, a.api_key_env, a.ca_file, settings_path=path)
+    try:
+        srv = serve_free(app, a.port)
+    except OSError as e:
+        print(f"cannot listen on port {a.port or DEFAULT_PORT} ({e}). Another program may be using it: "
+              "choose a different one with --port", file=sys.stderr)
+        app.close()
+        return 1
+    if a.port is None and srv.server_port != DEFAULT_PORT:
+        print(f"port {DEFAULT_PORT} is in use by another program; using {srv.server_port}")
+    url = f"http://127.0.0.1:{srv.server_port}/#{app.token}"
+    print(f"settings: {path or 'memory only'}")
+    print(f"lacore test console: {url}\n(the part after # is a one-time access token; Ctrl+C to stop)")
+    if a.open:
+        webbrowser.open(url)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        srv.shutdown()
+        app.close()
+    return 0

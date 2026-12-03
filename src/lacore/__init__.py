@@ -1,0 +1,38 @@
+"""lacore: a local-LLM agent core (stdlib only, Python >= 3.11)."""
+from .budget import ContextBudget, RunBudget, estimate_tokens, truncate_to_tokens
+from .cancel import CancelToken
+from .attachments import AttachmentError, AttachmentSet
+from .context import PlanBoard, ResultVault, llm_summarizer
+from .client import ChatClient, ChatResult, Router
+from .delegate import AdaptiveLimiter, Delegator, LimitedRouter, SubResult, SubTask
+from .errors import LLMError, Reason
+from .goal import Contract, GateResult, GoalLoop, VerifiedAgent, command_gate, independent_verify
+from .knowledge import KnowledgeBase, citation_gate
+from .learn import Notes, Reviewer, SkillStore
+from .loop import AgentLoop, RunResult
+from .mcp import MCPClient, MCPError, MCPManager, ServerConfig, connect_all, load_config
+from .memory import MemoryStore, SessionStore, SkillLibrary, memory_tools, skill_tool
+from .models import Catalog, ModelProfile
+from .policy import Decision, PolicyGate
+from .proactive import Scheduler, Suggestions, Watcher
+from .assist import ask_tool, smart_approver
+from .vectordb import QdrantSearch, VectorDBError, vector_tool
+from .multimodal import ImageError, caption_images, image_part, user_content
+from .redact import redact
+from .routing import AdaptiveAgent, AdaptiveResult, Difficulty, ModelSelector, assess, llm_classifier
+from .team import AgentTeam, TeamResult
+from .textcall import extract_text_tool_calls
+from .tools import ToolRegistry, ToolSpec
+
+__all__ = [
+    "QdrantSearch", "VectorDBError", "vector_tool", "AttachmentError", "AttachmentSet", "Contract", "GateResult", "GoalLoop", "KnowledgeBase", "Notes", "PlanBoard",
+    "ResultVault", "Reviewer", "Scheduler", "SkillStore", "Suggestions", "VerifiedAgent", "Watcher", "ask_tool",
+    "citation_gate", "command_gate", "independent_verify", "llm_summarizer", "smart_approver",
+    "AdaptiveAgent", "AdaptiveLimiter", "AdaptiveResult", "AgentLoop", "AgentTeam", "CancelToken",
+    "Catalog", "MemoryStore", "SessionStore", "SkillLibrary", "memory_tools", "skill_tool", "ChatClient", "ImageError", "caption_images", "image_part", "user_content", "ChatResult", "ContextBudget", "Decision", "Delegator", "Difficulty",
+    "LLMError", "LimitedRouter", "MCPClient", "MCPError", "MCPManager", "ModelProfile", "ModelSelector",
+    "PolicyGate", "Reason", "Router", "RunBudget", "RunResult", "ServerConfig", "SubResult", "SubTask",
+    "TeamResult", "ToolRegistry", "ToolSpec", "assess", "connect_all", "estimate_tokens",
+    "extract_text_tool_calls", "llm_classifier", "load_config", "redact", "truncate_to_tokens",
+]
+__version__ = "0.2.0"

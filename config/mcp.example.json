@@ -1,0 +1,21 @@
+{
+  "_comment": "Example only. Endpoints below are placeholders. Never put tokens in this file: use bearer_env / ${ENV}.",
+  "servers": {
+    "redhat": {
+      "url": "https://REDHAT-MCP.example.internal/mcp",
+      "bearer_env": "REDHAT_MCP_TOKEN",
+      "assume_readonly": true,
+      "timeout": 30,
+      "ca_file": "/etc/pki/ca-trust/source/anchors/internal-ca.pem"
+    },
+    "confluence": {
+      "command": ["REPLACE-WITH-CONFLUENCE-MCP-SERVER-COMMAND"],
+      "env": {
+        "CONFLUENCE_URL": "${CONFLUENCE_URL}",
+        "CONFLUENCE_TOKEN": "${CONFLUENCE_TOKEN}"
+      },
+      "read_tools": ["REPLACE-WITH-READ-ONLY-TOOL-NAMES"],
+      "timeout": 60
+    }
+  }
+}
