@@ -30,14 +30,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .budget import ContextBudget, RunBudget, has_images
+from .budget import ContextBudget, RunBudget, has_images, estimate_tokens
 from .cancel import RUN_CONTEXT, CancelToken
 from .client import Router
 from .compress import compress
 from .errors import BudgetExceeded, LLMError, Reason
 from .multimodal import caption_images, chain_supports_vision
 from .policy import Decision, PolicyGate
-from .textcall import escape_tool_result, extract_text_tool_calls, tools_prompt
+from .textcall import INVALID_CALL, escape_tool_result, extract_text_tool_calls, tools_prompt
 from .tools import ToolRegistry, ToolSpec, coerce_args, parse_args, validate_args
 
 _NEW_USAGE = lambda: {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
@@ -78,6 +78,41 @@ class RunResult:
                 "mutated": self.mutated, "pending": self.pending, "resume_state": self.resume_state}
 
 
+FOLD_SEP = "\n\n\u2063\n\n"          # invisible separator: lets learn.grounded tell folded turns apart
+
+
+def _schema_tokens(schemas) -> int:
+    """Tool definitions ride along on every request but are not in the message list."""
+    if not schemas:
+        return 0
+    try:
+        return estimate_tokens(json.dumps(schemas, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parts(c) -> list:
+    return list(c) if isinstance(c, list) else [{"type": "text", "text": str(c or "")}]
+
+
+def _fold_content(old, new):
+    """Join two user messages into one without turning content parts into a repr string."""
+    if isinstance(old, str) and isinstance(new, str):
+        return f"{old}{FOLD_SEP}{new}"
+    return [*_parts(old), {"type": "text", "text": FOLD_SEP.strip("\n")}, *_parts(new)]
+
+
+def _append_user(msgs: list, text: str) -> None:
+    """Add a loop-written user line without creating two user turns in a row (strict chat templates)."""
+    last = msgs[-1] if msgs else None
+    if last and last.get("role") == "user" and isinstance(last.get("content"), str):
+        msgs[-1] = {**last, "content": f"{last['content']}\n\n{text}"}
+    elif last and last.get("role") == "user" and isinstance(last.get("content"), list):
+        msgs[-1] = {**last, "content": [*last["content"], {"type": "text", "text": text}]}
+    else:
+        msgs.append({"role": "user", "content": text})
+
+
 @dataclass
 class _Run:
     msgs: list[dict]
@@ -89,6 +124,7 @@ class _Run:
     it: int = 0
     strikes: int = 0
     retried_empty: bool = False
+    cut: int = 0                # consecutive generations cut off while writing a tool call
     nudge: str | None = None                  # one-shot, request-only text (see AgentLoop.empty_nudge)
     mutated: bool = False
     fails: int = 0              # consecutive tool batches in which nothing succeeded (denied / errored)
@@ -177,7 +213,14 @@ class AgentLoop:
                 msgs.insert(0, {"role": "system", "content": (f"{system}\n\n" if system else "") + extra})
         elif system and not (msgs and msgs[0].get("role") == "system"):
             msgs.insert(0, {"role": "system", "content": system})
-        msgs.append({"role": "user", "content": user_message})
+        last = msgs[-1] if msgs else None
+        if last and last.get("role") == "user" and not (isinstance(last.get("content"), str)
+                                                          and last["content"].startswith("<tool_result ")):
+            # a failed or cancelled earlier turn left its question as the last message: two user turns in a row
+            # break strict chat templates and make lenient ones answer the old question again.
+            msgs[-1] = {**last, "content": _fold_content(last.get("content"), user_message)}
+        else:
+            msgs.append({"role": "user", "content": user_message})
         return self._drive(_Run(msgs, session_id, cancel or self.cancel, limits or self.limits,
                                 on_delta or self.on_delta))
 
@@ -306,7 +349,8 @@ class AgentLoop:
             if st.cancel.is_set():
                 return self._done(st, "", "cancelled")
             try:
-                st.msgs = self._compress(st, self.budget.compress_at)
+                st.msgs = self._compress(st, max(self.budget.compress_at - _schema_tokens(schemas),
+                                                 self.budget.compress_at // 2))
                 undo = self._apply_nudge(st)
                 try:
                     res = self._call(st, schemas)
@@ -348,10 +392,15 @@ class AgentLoop:
                                   "tools_disabled_ignored" if ignored else ("truncated" if cut else "done"))
             # Truncated generation: arguments cannot be trusted.
             if res.finish_reason == "length":
+                st.cut += 1
                 st.msgs.append({"role": "assistant", "content": res.content})
-                st.msgs.append({"role": "user", "content": "Your previous tool call was cut off by the output "
-                                "limit and was not run. Retry with shorter arguments."})
+                if st.cut >= 3:                      # the same oversized call again and again burns whole generations
+                    return self._done(st, "Stopped: the tool call was cut off by the output limit three times in a row.",
+                                      "truncated")
+                _append_user(st.msgs, "Your previous tool call was cut off by the output "
+                             "limit and was not run. Retry with shorter arguments.")
                 continue
+            st.cut = 0
             calls = self._unique_ids(calls)
             before = len(st.msgs)
             outcome = self._exec_batch(calls, res.content, from_text, st, None)
@@ -364,7 +413,7 @@ class AgentLoop:
             if st.fails >= self.max_failures:
                 return self._done(st, "Stopped: tool calls kept being denied or failing.", "tool_failures")
         # Iteration budget exhausted: one grace call without tools, asking for a summary.
-        st.msgs.append({"role": "user", "content": "Iteration limit reached. Summarize progress and what remains."})
+        _append_user(st.msgs, "Iteration limit reached. Summarize progress and what remains.")
         try:
             res = self._call(st, None)
             st.msgs.append({"role": "assistant", "content": res.content})
@@ -489,6 +538,10 @@ class AgentLoop:
         fn = call.get("function") or {}
         if not isinstance(fn, dict):
             return "reply", "Malformed tool call.", False
+        if fn.get("name") == INVALID_CALL:
+            return "reply", ("Your <tool_call> block could not be used: it was not valid JSON, or had text after it. "
+                             'Resend ONLY the block, for example <tool_call>{"name": "...", "arguments": {...}}'
+                             "</tool_call>, with nothing after it."), False
         name = self.registry.repair_name(fn.get("name", ""))
         if name is None:
             return "reply", f"Unknown tool '{fn.get('name')}'. Available: {', '.join(self.registry.names())}", False
