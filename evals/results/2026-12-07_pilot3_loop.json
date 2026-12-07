@@ -1,0 +1,88 @@
+{
+ "schema": 1,
+ "label": "loop",
+ "finished_at": "2026-12-07T16:45:45+0900",
+ "cases_digest": "8ad7de8d7fc5",
+ "repeats": 1,
+ "summary": {
+  "runs": 3,
+  "scored": 3,
+  "passed": 3,
+  "errors": 0,
+  "by_tier": {
+   "synthetic": {
+    "runs": 3,
+    "scored": 3,
+    "passed": 3,
+    "errors": 0
+   }
+  },
+  "by_kind": {
+   "positive": {
+    "runs": 3,
+    "scored": 3,
+    "passed": 3,
+    "errors": 0
+   }
+  },
+  "calls": 3,
+  "tokens": 2401,
+  "seconds": 56.8
+ },
+ "records": [
+  {
+   "id": "syn-01",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 104,
+   "completion_tokens": 599,
+   "note": "done",
+   "seconds": 16.19,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-02",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 118,
+   "completion_tokens": 522,
+   "note": "done",
+   "seconds": 14.17,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-03",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 138,
+   "completion_tokens": 920,
+   "note": "done",
+   "seconds": 26.39,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  }
+ ]
+}

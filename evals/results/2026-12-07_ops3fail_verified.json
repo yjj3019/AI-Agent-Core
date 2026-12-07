@@ -1,0 +1,93 @@
+{
+ "schema": 1,
+ "label": "verified",
+ "finished_at": "2026-12-07T17:57:15+0900",
+ "cases_digest": "011f46c2f4e8",
+ "repeats": 1,
+ "summary": {
+  "runs": 3,
+  "scored": 3,
+  "passed": 1,
+  "errors": 0,
+  "by_tier": {
+   "pending": {
+    "runs": 3,
+    "scored": 3,
+    "passed": 1,
+    "errors": 0
+   }
+  },
+  "by_kind": {
+   "positive": {
+    "runs": 3,
+    "scored": 3,
+    "passed": 1,
+    "errors": 0
+   }
+  },
+  "calls": 10,
+  "tokens": 30154,
+  "seconds": 275.5
+ },
+ "records": [
+  {
+   "id": "ops-06",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 4,
+   "prompt_tokens": 2679,
+   "completion_tokens": 7831,
+   "note": "rejected",
+   "seconds": 87.89,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-09",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 4,
+   "prompt_tokens": 3946,
+   "completion_tokens": 8934,
+   "note": "rejected",
+   "seconds": 116.81,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0
+    ],
+    "asserted": 0
+   },
+   "pass": false
+  },
+  {
+   "id": "ops-21",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 2,
+   "prompt_tokens": 1346,
+   "completion_tokens": 5418,
+   "note": "unverified",
+   "seconds": 70.77,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "pass": false
+  }
+ ],
+ "note": "pending (unreviewed) cases; rules tightened after the first run (post hoc); answers removed"
+}

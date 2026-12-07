@@ -132,6 +132,20 @@ class MemoryStore:
             self._write(notes)
         return note["id"]
 
+    def add_checked(self, text: str, tags=()) -> dict:
+        """add() that reports what happened: written | unchanged (same text already stored, nothing added) |
+        unknown (the write did not read back). The caller should not claim success on unknown."""
+        clean = redact(str(text)).strip()
+        if not clean:
+            raise ValueError("empty note")
+        with self._lock:                                  # re-entrant: check, write and readback are one step
+            same = next((n for n in self._read() if n.get("text") == clean), None)
+            if same:
+                return {"id": same["id"], "outcome": "unchanged"}
+            nid = self.add(text, tags)
+            ok = any(n.get("id") == nid for n in self._read())
+        return {"id": nid, "outcome": "written" if ok else "unknown"}
+
     def search(self, query: str, limit: int = 5) -> list[dict]:
         q = _tokens(query)
         scored = []

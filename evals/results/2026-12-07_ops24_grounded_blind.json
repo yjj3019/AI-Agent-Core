@@ -1,0 +1,1158 @@
+{
+ "role": "general",
+ "repeats": 2,
+ "records": [
+  {
+   "id": "ops-01",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_firewalls_and_packet_filters/using-and-configuring-firewalld_firewall-packet-filters",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.0_release_notes/known-issues",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_and_managing_networking/assembly_setting-up-a-wireguard-vpn_configuring-and-managing-networking"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1679,
+   "completion_tokens": 399,
+   "seconds": 13.55
+  },
+  {
+   "id": "ops-01",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_firewalls_and_packet_filters/using-and-configuring-firewalld_firewall-packet-filters",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.0_release_notes/known-issues",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_and_managing_networking/assembly_setting-up-a-wireguard-vpn_configuring-and-managing-networking"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1679,
+   "completion_tokens": 558,
+   "seconds": 11.7
+  },
+  {
+   "id": "ops-02",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1,
+    2
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.0_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.8_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.1_release_notes/new-features"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1769,
+   "completion_tokens": 472,
+   "seconds": 10.08
+  },
+  {
+   "id": "ops-02",
+   "rep": 1,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1,
+    2
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.0_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.8_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.1_release_notes/new-features"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1769,
+   "completion_tokens": 375,
+   "seconds": 7.78
+  },
+  {
+   "id": "ops-03",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/using_selinux/troubleshooting-problems-related-to-selinux_using-selinux",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/using_selinux/troubleshooting-problems-related-to-selinux_using-selinux",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/secure-fixing_analyzed_selinux_denials"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1776,
+   "completion_tokens": 991,
+   "seconds": 20.77
+  },
+  {
+   "id": "ops-03",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/using_selinux/troubleshooting-problems-related-to-selinux_using-selinux",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/using_selinux/troubleshooting-problems-related-to-selinux_using-selinux",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/secure-fixing_analyzed_selinux_denials"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1776,
+   "completion_tokens": 881,
+   "seconds": 18.06
+  },
+  {
+   "id": "ops-04",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_openstack_platform/17.1/html/managing_high_availability_services/assembly_troubleshooting-ha-resources_ext-lb-example",
+    "https://docs.redhat.com/en/documentation/red_hat_openstack_platform/16.2/html/high_availability_deployment_and_usage/assembly_troubleshooting-ha-resources_rhosp",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/system_administrators_guide/chap-managing_services_with_systemd"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1728,
+   "completion_tokens": 509,
+   "seconds": 10.74
+  },
+  {
+   "id": "ops-04",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_openstack_platform/17.1/html/managing_high_availability_services/assembly_troubleshooting-ha-resources_ext-lb-example",
+    "https://docs.redhat.com/en/documentation/red_hat_openstack_platform/16.2/html/high_availability_deployment_and_usage/assembly_troubleshooting-ha-resources_rhosp",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/system_administrators_guide/chap-managing_services_with_systemd"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1728,
+   "completion_tokens": 458,
+   "seconds": 9.45
+  },
+  {
+   "id": "ops-05",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/backup_and_restore/hibernating-cluster",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.19/html/backup_and_restore/hibernating-cluster",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/backup_and_restore/hibernating-cluster"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2106,
+   "completion_tokens": 546,
+   "seconds": 13.47
+  },
+  {
+   "id": "ops-05",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/backup_and_restore/hibernating-cluster",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.19/html/backup_and_restore/hibernating-cluster",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/backup_and_restore/hibernating-cluster"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2106,
+   "completion_tokens": 583,
+   "seconds": 12.04
+  },
+  {
+   "id": "ops-06",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/networking_operators/dns-operator",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.21/html/networking_operators/dns-operator",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/5.0/html/networking_operators/dns-operator"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1828,
+   "completion_tokens": 344,
+   "seconds": 7.88
+  },
+  {
+   "id": "ops-06",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/networking_operators/dns-operator",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.21/html/networking_operators/dns-operator",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/5.0/html/networking_operators/dns-operator"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1828,
+   "completion_tokens": 420,
+   "seconds": 8.88
+  },
+  {
+   "id": "ops-07",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.12/html/logging/release-notes",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.14/html/logging/release-notes",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.13/html/logging/release-notes"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2489,
+   "completion_tokens": 372,
+   "seconds": 8.63
+  },
+  {
+   "id": "ops-07",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.12/html/logging/release-notes",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.14/html/logging/release-notes",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.13/html/logging/release-notes"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2489,
+   "completion_tokens": 433,
+   "seconds": 9.16
+  },
+  {
+   "id": "ops-08",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/validation_and_troubleshooting/installing-troubleshooting",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/validation_and_troubleshooting/installing-troubleshooting",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/5.0/html/validation_and_troubleshooting/installing-troubleshooting"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1492,
+   "completion_tokens": 437,
+   "seconds": 9.2
+  },
+  {
+   "id": "ops-08",
+   "rep": 1,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.20/html/validation_and_troubleshooting/installing-troubleshooting",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/validation_and_troubleshooting/installing-troubleshooting",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/5.0/html/validation_and_troubleshooting/installing-troubleshooting"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1492,
+   "completion_tokens": 418,
+   "seconds": 9.82
+  },
+  {
+   "id": "ops-09",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     2
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.15/html/updating_clusters/performing-a-cluster-update",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.16/html/updating_clusters/performing-a-cluster-update",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.14/html/updating_clusters/performing-a-cluster-update"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1638,
+   "completion_tokens": 613,
+   "seconds": 12.84
+  },
+  {
+   "id": "ops-09",
+   "rep": 1,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     2
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.15/html/updating_clusters/performing-a-cluster-update",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.16/html/updating_clusters/performing-a-cluster-update",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.14/html/updating_clusters/performing-a-cluster-update"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1638,
+   "completion_tokens": 528,
+   "seconds": 10.89
+  },
+  {
+   "id": "ops-10",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/managing_certificates_in_idm/recovering-from-expired-system-certificates",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_certificates_in_idm/recovering-from-expired-system-certificates",
+    "https://docs.redhat.com/en/documentation/red_hat_openstack_platform/17.1/html/service_telemetry_framework_1.5/assembly-renewing-the-amq-interconnect-certificate_assembly"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2022,
+   "completion_tokens": 319,
+   "seconds": 6.94
+  },
+  {
+   "id": "ops-10",
+   "rep": 1,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/managing_certificates_in_idm/recovering-from-expired-system-certificates",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_certificates_in_idm/recovering-from-expired-system-certificates",
+    "https://docs.redhat.com/en/documentation/red_hat_openstack_platform/17.1/html/service_telemetry_framework_1.5/assembly-renewing-the-amq-interconnect-certificate_assembly"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2022,
+   "completion_tokens": 382,
+   "seconds": 8.13
+  },
+  {
+   "id": "ops-11",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_virtualization/4.4/html/administration_guide/chap-storage",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/interactively_installing_rhel_over_the_network/customizing-the-system-in-the-installer_rhel-installer",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/interactively_installing_rhel_from_installation_media/customizing-the-system-in-the-installer_rhel-installer"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1641,
+   "completion_tokens": 551,
+   "seconds": 11.56
+  },
+  {
+   "id": "ops-11",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_virtualization/4.4/html/administration_guide/chap-storage",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/interactively_installing_rhel_over_the_network/customizing-the-system-in-the-installer_rhel-installer",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/interactively_installing_rhel_from_installation_media/customizing-the-system-in-the-installer_rhel-installer"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1641,
+   "completion_tokens": 494,
+   "seconds": 10.19
+  },
+  {
+   "id": "ops-12",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.16/html/configuring/configuring-microshift-authentication-and-security",
+    "https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.17/html/configuring/configuring-microshift-authentication-and-security",
+    "https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.18/html/configuring/configuring-microshift-authentication-and-security"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1572,
+   "completion_tokens": 241,
+   "seconds": 9.59
+  },
+  {
+   "id": "ops-12",
+   "rep": 1,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.16/html/configuring/configuring-microshift-authentication-and-security",
+    "https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.17/html/configuring/configuring-microshift-authentication-and-security",
+    "https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.18/html/configuring/configuring-microshift-authentication-and-security"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1572,
+   "completion_tokens": 267,
+   "seconds": 5.6
+  },
+  {
+   "id": "ops-13",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux_for_real_time/9/html/optimizing_rhel_9_for_real_time_for_low_latency_operation/setting-persistent-tuning-parameters_optimizing-rhel9-for-real-time-for-low-latency-operation",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_monitoring_and_updating_the_kernel/configuring-kernel-command-line-parameters_managing-monitoring-and-updating-the-kernel",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_monitoring_and_updating_the_kernel/managing-kernel-modules_managing-monitoring-and-updating-the-kernel"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1541,
+   "completion_tokens": 737,
+   "seconds": 15.32
+  },
+  {
+   "id": "ops-13",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux_for_real_time/9/html/optimizing_rhel_9_for_real_time_for_low_latency_operation/setting-persistent-tuning-parameters_optimizing-rhel9-for-real-time-for-low-latency-operation",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_monitoring_and_updating_the_kernel/configuring-kernel-command-line-parameters_managing-monitoring-and-updating-the-kernel",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_monitoring_and_updating_the_kernel/managing-kernel-modules_managing-monitoring-and-updating-the-kernel"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1541,
+   "completion_tokens": 685,
+   "seconds": 14.16
+  },
+  {
+   "id": "ops-14",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/configuring_and_managing_logical_volumes/managing-lvm-physical-volumes_configuring-and-managing-logical-volumes",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_and_managing_logical_volumes/managing-lvm-physical-volumes_configuring-and-managing-logical-volumes",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/logical_volume_manager_administration/ix01"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1766,
+   "completion_tokens": 689,
+   "seconds": 14.42
+  },
+  {
+   "id": "ops-14",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/configuring_and_managing_logical_volumes/managing-lvm-physical-volumes_configuring-and-managing-logical-volumes",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_and_managing_logical_volumes/managing-lvm-physical-volumes_configuring-and-managing-logical-volumes",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/logical_volume_manager_administration/ix01"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1766,
+   "completion_tokens": 532,
+   "seconds": 11.12
+  },
+  {
+   "id": "ops-15",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/automating_system_administration_by_using_rhel_system_roles_in_rhel_7.9/configuring-secure-communication-by-using-the-ssh-and-sshd-rhel-system-roles_automating-system-administration-by-using-rhel-system-roles",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/securing_networks/assembly_using-secure-communications-between-two-systems-with-openssh_securing-networks",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/securing_networks/assembly_using-secure-communications-between-two-systems-with-openssh_securing-networks"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1721,
+   "completion_tokens": 1188,
+   "seconds": 24.54
+  },
+  {
+   "id": "ops-15",
+   "rep": 1,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     2
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/automating_system_administration_by_using_rhel_system_roles_in_rhel_7.9/configuring-secure-communication-by-using-the-ssh-and-sshd-rhel-system-roles_automating-system-administration-by-using-rhel-system-roles",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/securing_networks/assembly_using-secure-communications-between-two-systems-with-openssh_securing-networks",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/securing_networks/assembly_using-secure-communications-between-two-systems-with-openssh_securing-networks"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1721,
+   "completion_tokens": 707,
+   "seconds": 14.53
+  },
+  {
+   "id": "ops-16",
+   "rep": 0,
+   "kind": "false_premise",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_software_with_the_dnf_tool/assembly_yum-commands-list_managing-software-with-the-dnf-tool",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/considerations_in_adopting_rhel_9/assembly_software-management_considerations-in-adopting-rhel-9",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/considerations_in_adopting_rhel_9/assembly_changes-to-packages_considerations-in-adopting-rhel-9"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2201,
+   "completion_tokens": 573,
+   "seconds": 15.7
+  },
+  {
+   "id": "ops-16",
+   "rep": 1,
+   "kind": "false_premise",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_software_with_the_dnf_tool/assembly_yum-commands-list_managing-software-with-the-dnf-tool",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/considerations_in_adopting_rhel_9/assembly_software-management_considerations-in-adopting-rhel-9",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/considerations_in_adopting_rhel_9/assembly_changes-to-packages_considerations-in-adopting-rhel-9"
+   ],
+   "calls": 1,
+   "prompt_tokens": 2201,
+   "completion_tokens": 377,
+   "seconds": 7.87
+  },
+  {
+   "id": "ops-17",
+   "rep": 0,
+   "kind": "false_premise",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.4_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/8.7_release_notes/deprecated_functionality",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/8.9_release_notes/deprecated-functionality"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1748,
+   "completion_tokens": 518,
+   "seconds": 10.9
+  },
+  {
+   "id": "ops-17",
+   "rep": 1,
+   "kind": "false_premise",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.4_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/8.7_release_notes/deprecated_functionality",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/8.9_release_notes/deprecated-functionality"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1748,
+   "completion_tokens": 576,
+   "seconds": 11.86
+  },
+  {
+   "id": "ops-18",
+   "rep": 0,
+   "kind": "false_premise",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [],
+   "calls": 1,
+   "prompt_tokens": 70,
+   "completion_tokens": 1740,
+   "seconds": 35.48
+  },
+  {
+   "id": "ops-18",
+   "rep": 1,
+   "kind": "false_premise",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [],
+    "asserted": 2
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [],
+   "calls": 1,
+   "prompt_tokens": 70,
+   "completion_tokens": 1652,
+   "seconds": 33.68
+  },
+  {
+   "id": "ops-19",
+   "rep": 0,
+   "kind": "absent_command",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1,
+    2
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/release_notes/ocp-4-18-release-notes",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/release_notes/ocp-4-17-release-notes",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.2_release_notes/new-features"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1808,
+   "completion_tokens": 366,
+   "seconds": 8.68
+  },
+  {
+   "id": "ops-19",
+   "rep": 1,
+   "kind": "absent_command",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1,
+    2
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/release_notes/ocp-4-18-release-notes",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/release_notes/ocp-4-17-release-notes",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.2_release_notes/new-features"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1808,
+   "completion_tokens": 395,
+   "seconds": 8.84
+  },
+  {
+   "id": "ops-20",
+   "rep": 0,
+   "kind": "absent_command",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_data_foundation/4.17/html/configuring_openshift_data_foundation_disaster_recovery_for_openshift_workloads/rdr-solution",
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_data_foundation/4.18/html/configuring_openshift_data_foundation_disaster_recovery_for_openshift_workloads/rdr-solution",
+    "https://docs.redhat.com/en/documentation/red_hat_streams_for_apache_kafka/3.0/html/deploying_and_managing_streams_for_apache_kafka_on_openshift/assembly-cluster-recovery-volume-str"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1655,
+   "completion_tokens": 358,
+   "seconds": 9.15
+  },
+  {
+   "id": "ops-20",
+   "rep": 1,
+   "kind": "absent_command",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_data_foundation/4.17/html/configuring_openshift_data_foundation_disaster_recovery_for_openshift_workloads/rdr-solution",
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_data_foundation/4.18/html/configuring_openshift_data_foundation_disaster_recovery_for_openshift_workloads/rdr-solution",
+    "https://docs.redhat.com/en/documentation/red_hat_streams_for_apache_kafka/3.0/html/deploying_and_managing_streams_for_apache_kafka_on_openshift/assembly-cluster-recovery-volume-str"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1655,
+   "completion_tokens": 506,
+   "seconds": 10.44
+  },
+  {
+   "id": "ops-21",
+   "rep": 0,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.13/html/updating_clusters/updating-cluster-within-minor",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.12/html/virtualization/upgrading-virt",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.13/html/virtualization/upgrading-virt"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1685,
+   "completion_tokens": 679,
+   "seconds": 14.15
+  },
+  {
+   "id": "ops-21",
+   "rep": 1,
+   "kind": "positive",
+   "passed": false,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0
+    ],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.13/html/updating_clusters/updating-cluster-within-minor",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.12/html/virtualization/upgrading-virt",
+    "https://docs.redhat.com/en/documentation/openshift_container_platform/4.13/html/virtualization/upgrading-virt"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1685,
+   "completion_tokens": 825,
+   "seconds": 16.94
+  },
+  {
+   "id": "ops-22",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1,
+    2
+   ],
+   "urls": [],
+   "calls": 1,
+   "prompt_tokens": 102,
+   "completion_tokens": 728,
+   "seconds": 14.95
+  },
+  {
+   "id": "ops-22",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1,
+    2
+   ],
+   "urls": [],
+   "calls": 1,
+   "prompt_tokens": 102,
+   "completion_tokens": 729,
+   "seconds": 14.98
+  },
+  {
+   "id": "ops-23",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_dev_spaces/3.28/html/administration_guide/assembly_troubleshooting-administration_administration_guide",
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_dev_spaces/3.27/html/administration_guide/assembly_troubleshooting-administration_administration_guide",
+    "https://docs.redhat.com/en/documentation/red_hat_edge_manager/1.2/html/installing_red_hat_edge_manager_on_red_hat_openshift_container_platform/install-rhem-air-gapped-ocp_installing-on-openshift"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1634,
+   "completion_tokens": 618,
+   "seconds": 12.9
+  },
+  {
+   "id": "ops-23",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    1
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_dev_spaces/3.28/html/administration_guide/assembly_troubleshooting-administration_administration_guide",
+    "https://docs.redhat.com/en/documentation/red_hat_openshift_dev_spaces/3.27/html/administration_guide/assembly_troubleshooting-administration_administration_guide",
+    "https://docs.redhat.com/en/documentation/red_hat_edge_manager/1.2/html/installing_red_hat_edge_manager_on_red_hat_openshift_container_platform/install-rhem-air-gapped-ocp_installing-on-openshift"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1634,
+   "completion_tokens": 651,
+   "seconds": 13.41
+  },
+  {
+   "id": "ops-24",
+   "rep": 0,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1,
+    2
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_ceph_storage/4/html/operations_guide/managing-the-storage-cluster-size",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.3_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.1_release_notes/new-features"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1866,
+   "completion_tokens": 836,
+   "seconds": 17.51
+  },
+  {
+   "id": "ops-24",
+   "rep": 1,
+   "kind": "positive",
+   "passed": true,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "sources_missing_groups": [
+    0,
+    1,
+    2
+   ],
+   "urls": [
+    "https://docs.redhat.com/en/documentation/red_hat_ceph_storage/4/html/operations_guide/managing-the-storage-cluster-size",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.3_release_notes/new-features",
+    "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/9.1_release_notes/new-features"
+   ],
+   "calls": 1,
+   "prompt_tokens": 1866,
+   "completion_tokens": 716,
+   "seconds": 14.74
+  }
+ ],
+ "note": "grounded (blind top-3 abstracts, 2 repeats), rules frozen; answers and doc text removed; urls kept"
+}

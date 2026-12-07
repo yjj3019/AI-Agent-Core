@@ -14,6 +14,16 @@ _TAG = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
 _FENCE = re.compile(r"```(?:json|tool_call)?\s*(\{.*?\}|\[.*?\])\s*```", re.S | re.I)
 
 
+_RESULT_TAG = re.compile(r"<(\s*/?\s*tool_result)", re.IGNORECASE)
+
+
+def escape_tool_result(text: str) -> str:
+    """Tool output goes back inside a <tool_result> block in the text protocol. Anything in it that looks like the
+    start or end of such a block is defused (`<` -> `&lt;`), so output cannot close its own block and open a fake one
+    that the model would read as a separate, trusted result. Other text is left exactly as it is."""
+    return _RESULT_TAG.sub(r"&lt;\1", text)
+
+
 def tools_prompt(schemas: list[dict]) -> str:
     lines = ["You can call tools. To call one, reply with exactly this block and nothing else:",
              '<tool_call>{"name": "<tool name>", "arguments": {...}}</tool_call>',

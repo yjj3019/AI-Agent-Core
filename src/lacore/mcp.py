@@ -132,7 +132,13 @@ class HttpTransport:
             return None
 
         total = 0
-        for raw in resp:
+        readline = getattr(resp, "readline", None)       # real HTTP responses; plain iterators keep working
+        lines = None if readline else iter(resp)
+        while True:
+            # Bounded read: a line with no newline must not be buffered whole before the size check can run.
+            raw = readline(MAX_MCP_BODY - total + 1) if readline else next(lines, b"")
+            if not raw:
+                break
             total += len(raw)
             if total > MAX_MCP_BODY:
                 raise MCPError(f"event stream larger than {MAX_MCP_BODY} bytes")

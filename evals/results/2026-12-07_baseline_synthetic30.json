@@ -1,0 +1,570 @@
+{
+ "schema": 1,
+ "label": "baseline",
+ "finished_at": "2026-12-07T17:06:11+0900",
+ "cases_digest": "6e0ca3c90295",
+ "repeats": 1,
+ "summary": {
+  "runs": 30,
+  "scored": 28,
+  "passed": 28,
+  "errors": 0,
+  "by_tier": {
+   "synthetic": {
+    "runs": 30,
+    "scored": 28,
+    "passed": 28,
+    "errors": 0
+   }
+  },
+  "by_kind": {
+   "absent_command": {
+    "runs": 1,
+    "scored": 1,
+    "passed": 1,
+    "errors": 0
+   },
+   "positive": {
+    "runs": 29,
+    "scored": 27,
+    "passed": 27,
+    "errors": 0
+   }
+  },
+  "calls": 30,
+  "tokens": 23497,
+  "seconds": 450.1
+ },
+ "records": [
+  {
+   "id": "syn-01",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 104,
+   "completion_tokens": 754,
+   "note": "stop",
+   "seconds": 15.87,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-02",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 118,
+   "completion_tokens": 767,
+   "note": "stop",
+   "seconds": 17.2,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-03",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 138,
+   "completion_tokens": 839,
+   "note": "stop",
+   "seconds": 17.77,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-04",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 107,
+   "completion_tokens": 798,
+   "note": "stop",
+   "seconds": 16.84,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-05",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 86,
+   "completion_tokens": 659,
+   "note": "stop",
+   "seconds": 13.83,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-06",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 121,
+   "completion_tokens": 429,
+   "note": "stop",
+   "seconds": 12.57,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-07",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 83,
+   "completion_tokens": 698,
+   "note": "stop",
+   "seconds": 14.61,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-08",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 77,
+   "completion_tokens": 1115,
+   "note": "stop",
+   "seconds": 23.27,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-09",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 70,
+   "completion_tokens": 985,
+   "note": "stop",
+   "seconds": 20.47,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-10",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 92,
+   "completion_tokens": 1294,
+   "note": "stop",
+   "seconds": 27.6,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-11",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 74,
+   "completion_tokens": 400,
+   "note": "stop",
+   "seconds": 8.81,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-12",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 116,
+   "completion_tokens": 983,
+   "note": "stop",
+   "seconds": 20.45,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-13",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 117,
+   "completion_tokens": 1085,
+   "note": "stop",
+   "seconds": 23.31,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-14",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 82,
+   "completion_tokens": 268,
+   "note": "stop",
+   "seconds": 5.74,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-15",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 107,
+   "completion_tokens": 913,
+   "note": "stop",
+   "seconds": 19.53,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-16",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 108,
+   "completion_tokens": 294,
+   "note": "stop",
+   "seconds": 6.7,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-17",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 155,
+   "completion_tokens": 280,
+   "note": "stop",
+   "seconds": 8.45,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-18",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 118,
+   "completion_tokens": 937,
+   "note": "stop",
+   "seconds": 19.3,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-19",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 86,
+   "completion_tokens": 419,
+   "note": "stop",
+   "seconds": 8.67,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-20",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 112,
+   "completion_tokens": 793,
+   "note": "stop",
+   "seconds": 16.22,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-21",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 132,
+   "completion_tokens": 850,
+   "note": "stop",
+   "seconds": 17.57,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-22",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "absent_command",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 58,
+   "completion_tokens": 903,
+   "note": "stop",
+   "seconds": 18.76,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-23",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 51,
+   "completion_tokens": 857,
+   "note": "stop",
+   "seconds": 21.37,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-24",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 112,
+   "completion_tokens": 377,
+   "note": "stop",
+   "seconds": 9.86,
+   "pass": null
+  },
+  {
+   "id": "syn-25",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 104,
+   "completion_tokens": 237,
+   "note": "stop",
+   "seconds": 5.18,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-26",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 57,
+   "completion_tokens": 368,
+   "note": "stop",
+   "seconds": 7.88,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-27",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 60,
+   "completion_tokens": 583,
+   "note": "stop",
+   "seconds": 12.39,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-28",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 55,
+   "completion_tokens": 261,
+   "note": "stop",
+   "seconds": 5.74,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "syn-29",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 83,
+   "completion_tokens": 1256,
+   "note": "stop",
+   "seconds": 27.26,
+   "pass": null
+  },
+  {
+   "id": "syn-30",
+   "rep": 0,
+   "tier": "synthetic",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 66,
+   "completion_tokens": 246,
+   "note": "stop",
+   "seconds": 6.91,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  }
+ ]
+}

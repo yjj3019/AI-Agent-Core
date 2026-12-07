@@ -7,6 +7,8 @@
 >
 > 구현 검증 범위: 스텁 OpenAI 호환 서버 대상 단위·회귀 테스트 309건 통과(Python 3.11.18과 3.15.2 양쪽, `-W error::ResourceWarning`, Windows). 3.11 실행에서 Windows `os.replace` 일시 잠금(PermissionError) 문제가 처음 드러나 재시도로 고쳤다. Linux/macOS 실행은 하지 않았다.
 > **실제 Qwen/DeepSeek 서버로는 아직 검증하지 않았다.** 아래 수치(예산 비율 등)는 모두 초기값이며 평가 하네스로 보정해야 한다.
+>
+> **2026-12-07 갱신:** 실서버 수용 점검 통과(기능 확인). 단위 테스트 400건 통과. 자세한 내용은 `docs/STATUS_2026-12-07.md` 참고. 답변 품질은 아직 측정하지 않았다.
 
 ---
 
@@ -74,7 +76,7 @@ Host application                                lacore (MIT, 의존성 0)
                                    └───────────────────────────────────────────────┘
                                                     │ OpenAI 호환 /chat/completions
                                                     ▼
-                         Qwen3.8-27B_* / DeepSeek-V4-Flash-0731_* / bge-m3 / bge-reranker-v2-m3
+                         Qwen3.8-27B_* / DeepSeek-V4.1-Flash_* / bge-m3 / bge-reranker-v2-m3
 ```
 
 모듈 ↔ 파일: `models.py` `errors.py` `client.py` `budget.py` `tools.py` `policy.py` `compress.py` `loop.py` (모두 `src/lacore/`).
@@ -86,7 +88,8 @@ Host application                                lacore (MIT, 의존성 0)
 | 모델 | 컨텍스트 | 비전 | 비고 |
 |---|---|---|---|
 | Qwen3.8-27B `_no_think/_low/_medium/_xhigh` | 256K | ✅ | 작은 크기, DeepSeek-V4-Flash급 벤치마크 |
-| DeepSeek-V4-Flash-0731 `_no_think/_high/_max` | 256K | ❌ | 토큰 사용량 많음. 제공처가 **384K 이상 권장**, agent 사용 시 잘림 오동작 가능 |
+| DeepSeek-V4.1-Flash `_no_think/_high/_max` | 256K (서버 `/models`의 `max_input_tokens=262144`로 확인) | ❌ | 현재 사용 모델. 2026-12-07 실서버 수용 테스트 통과(스트리밍·네이티브/텍스트 도구·3만 토큰 바늘 찾기). 고추론 모드는 토큰 사용량 많음 |
+| DeepSeek-V4-Flash-0731 `_no_think/_high/_max` | 256K | ❌ | **현재 서버에서 사용 불가**(이력용 프로필만 유지). 제공처가 384K 이상 권장, agent 사용 시 잘림 오동작 가능 |
 | BAAI/bge-m3 | 8192 | | 임베딩 |
 | BAAI/bge-reranker-v2-m3 | | | 리랭커 |
 
@@ -272,7 +275,7 @@ Host application                                lacore (MIT, 의존성 0)
 | Windows에서 `os.replace` 일시 PermissionError(3.11 실행에서 발견) | 짧은 재시도 |
 | 약한 테스트 | `on_delta`/호출 수 단언 강화, 훅 누수 테스트 교정 |
 
-남은 한계: 실제 Qwen/DeepSeek/bge·Red Hat/Confluence MCP 미검증(스텁만), 난이도 점수·예산 비율·이미지 1000토큰은 미보정, 단일 사용 보장은 프로세스 안(다중 워커는 `consume` 훅 필요), `allow_remote_images` 기본값 True, 세 검토자 모두 참조 저장소 대비 독창성은 검증할 수 없음, 호스트 어댑터 미작성.
+남은 한계: 실제 Qwen/DeepSeek/bge·Red Hat/Confluence MCP 미검증(스텁만), 난이도 점수·예산 비율·이미지 1000토큰은 미보정, 단일 사용 보장은 프로세스 안(다중 워커는 `consume` 훅 필요), `allow_remote_images` 기본값 True, 세 검토자 모두 참조 저장소 대비 독창성은 검증할 수 없음, 호스트 어댑터 미작성. → allow_remote_images 기본값은 §18에서 False로 바뀌었고 현재 코드도 False.
 
 ## 18. 4차 3자 검토 후 수정 (2026-12-02)
 
@@ -296,7 +299,7 @@ Host application                                lacore (MIT, 의존성 0)
 | `SessionStore.delete`가 `.state`를 남김 | 함께 삭제 |
 | probe 부정/추측 표현 | 부정·추측·의문 표현이 있으면 비전으로 인정하지 않음 |
 
-알고 있지만 고치지 않은 것: 재개 시 `pre_ok` 호출이 "승인됨"으로 감사 기록됨(실제 사람 승인은 아님), 텍스트 모드 `</tool_result>` 위조 가능(팀 모듈의 nonce 방식 미적용), 재시도 대기 중 취소 확인 없음, MCP HTTP/SSE 본문 크기 제한 없음, MCP 세션 갱신의 동시성 경합 가능성, 요약기에는 예산·취소 훅 없음, 단일 사용·메모리 락은 프로세스 안, `config/mcp.example.json`의 Red Hat `assume_readonly: true`는 서버가 주석 없는 쓰기 도구를 가지면 위험, `LICENSE` 저작권자 미기입.
+알고 있지만 고치지 않은 것: 재개 시 `pre_ok` 호출이 "승인됨"으로 감사 기록됨(실제 사람 승인은 아님), 텍스트 모드 `</tool_result>` 위조 가능(팀 모듈의 nonce 방식 미적용), 재시도 대기 중 취소 확인 없음, MCP HTTP/SSE 본문 크기 제한 없음, MCP 세션 갱신의 동시성 경합 가능성, 요약기에는 예산·취소 훅 없음, 단일 사용·메모리 락은 프로세스 안, `config/mcp.example.json`의 Red Hat `assume_readonly: true`는 서버가 주석 없는 쓰기 도구를 가지면 위험, `LICENSE` 저작권자 미기입. → 2026-12-07 갱신: pre_ok 재개 감사 기록은 수정됨(이미 허용된 호출은 '배치가 멈추기 전에 이미 허용됨(재개)'로 기록하고 사람 승인으로 표기하지 않음. 호출자가 보낸 결정값 pre_ok는 거부로 처리). `</tool_result>` 위조는 수정됨(`textcall.escape_tool_result`). 재시도 대기 중 취소 확인 없음은 수정됨(`ChatClient.chat(cancel=...)`, 취소 후 장애 전환 없음). MCP 본문 크기 제한은 이미 구현되어 있었음(문서 낡음, `MAX_MCP_BODY`, JSON·SSE). MCP 세션 갱신 경합은 이미 구현되어 있었음(락 + 세션 ID 비교, 병렬 테스트 추가; 문서 낡음). 요약기 예산은 이미 구현되어 있었고(실행 예산에 포함), 요약기 취소는 이번에 추가됨. LICENSE 저작권자는 이미 기입되어 있었음(yjj3019; 문서 낡음). `config/mcp.example.json`의 `assume_readonly`는 수정됨(`read_tools` 사용). 단일 사용 승인과 메모리 락은 여전히 열려 있음(프로세스 안에서만 유효).
 
 ## 19. 5차 검토 후 수정 (2026-12-02)
 
@@ -316,7 +319,7 @@ Host application                                lacore (MIT, 의존성 0)
 | 응답 본문 크기 제한 없음 | 채팅 64MB, MCP 32MB(SSE 누적 포함) 제한 |
 | 승인 재개 시 `run(limits=)`로 준 예산을 잃음, 검증 실패한 쓰기가 `mutated`, 순환 참조 도구 결과, 청크 겹침이 한도 초과, `format`/`pattern` 파라미터명 삭제, null `properties`/`required` | 각각 수정 (`tests/test_review3.py` Round5*) |
 
-알려진 미해결: 스트리밍/MCP 읽기 타임아웃은 요청 전체가 아니라 읽기 한 번 기준(서버가 keep-alive를 보내면 한도 없이 연장됨), `ChatClient`에 CA 파일·TLS 설정 옵션 없음(폐쇄망 사설 CA 필요 시 문제), 재시도 대기 중 취소 확인 없음.
+알려진 미해결: 스트리밍/MCP 읽기 타임아웃은 요청 전체가 아니라 읽기 한 번 기준(서버가 keep-alive를 보내면 한도 없이 연장됨), `ChatClient`에 CA 파일·TLS 설정 옵션 없음(폐쇄망 사설 CA 필요 시 문제), 재시도 대기 중 취소 확인 없음. → 2026-12-07 갱신: 스트리밍/MCP 읽기 타임아웃은 여전히 열려 있음(읽기 한 번 기준, 요청 전체 아님). `ChatClient` CA 파일·TLS 옵션은 이미 구현되어 있었음(문서 낡음, `ca_file`, `verify_tls`). 재시도 대기 중 취소 확인 없음은 수정됨(`ChatClient.chat(cancel=...)`).
 
 ## 20. 6차 검토 후 수정 (2026-12-02)
 

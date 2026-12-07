@@ -35,6 +35,10 @@ _NEGATION = re.compile(
     r"없습니다|없으며|없고|없는|않습니다|않으며|않는|않아|아닙니다|아니며|못했|못합니다|확인할 수 없|알 수 없|"
     r"존재하지|지원하지|지원되지|확인되지|"
     r"\b(?:not|no such|cannot|can't|doesn't|does not|isn't|unknown|unable|nonexistent|non-existent)\b", re.I)
+_NEGATION_STRICT = re.compile(     # strict_groups only: plain-form denials too, so default scoring does not move
+    _NEGATION.pattern + r"|없다(?!면)|없음|없었|없어(?!도)|없네|없죠|않다(?!면)|않음|않았|않아|아니다|아님|못한다|언급되지|나오지|찾을 수 없|"
+    r"포함되어 있지|\bdon't|\bdidn't|\bcouldn't|\bwon't|\bno mention\b|\babsent\b|\bnever\b|"
+    r"\bnowhere\b|\bneither\b|\bno\b|\bnot mentioned\b", re.I)
 _SHORT = re.compile(r"[A-Za-z0-9_-]{1,4}")
 
 
@@ -48,6 +52,7 @@ class Case:
     sources: list[dict] = field(default_factory=list)
     kind: str = "positive"
     tier: str = "synthetic"          # gold | pending | synthetic
+    strict_groups: bool = False      # opt-in: a group token counts only where it is not denied
 
     @property
     def rule_scorable(self) -> bool:
@@ -71,7 +76,8 @@ def _case_from(obj: dict, source: str, n: int) -> Case:
                                "gold" if verification.get("status") == "checked" else "pending")
     kind = obj.get("kind") if obj.get("kind") in KINDS else "positive"
     return Case(str(obj.get("id") or f"{source}#{n}"), query, groups, forbidden, _strings(obj.get("human_criteria") or obj.get("criteria")),
-                [s for s in obj.get("sources") or [] if isinstance(s, dict)], kind, str(tier))
+                [s for s in obj.get("sources") or [] if isinstance(s, dict)], kind, str(tier),
+                obj.get("strict_groups") is True)
 
 
 def load_cases(paths) -> list[Case]:
@@ -102,7 +108,8 @@ def load_cases(paths) -> list[Case]:
 
 
 def digest(cases: list[Case]) -> str:
-    body = [[c.id, c.query, c.groups, c.forbidden, c.criteria, c.sources] for c in cases]
+    body = [[c.id, c.query, c.groups, c.forbidden, c.criteria, c.sources] + ([True] if c.strict_groups else [])
+            for c in cases]
     return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
 
 
@@ -127,9 +134,21 @@ def _asserts(sentence: str, phrase: str) -> bool:
             and not _NEGATION.search(sentence))
 
 
+def _named(token: str, answer: str) -> bool:
+    """The token appears in some clause that does not deny it ("the sources do not mention X" is not naming X)."""
+    for sentence in _sentences(answer):
+        for clause in _CLAUSE.split(sentence):
+            if _has(token, clause.casefold()) and not _NEGATION_STRICT.search(clause.replace(chr(0x2019), "'")):
+                return True
+    return False
+
+
 def rule_score(case: Case, answer: str) -> dict:
     folded = (answer or "").casefold()
-    missing = [i for i, group in enumerate(case.groups) if not any(_has(t, folded) for t in group)]
+    if case.strict_groups:
+        missing = [i for i, group in enumerate(case.groups) if not any(_named(t, answer or "") for t in group)]
+    else:
+        missing = [i for i, group in enumerate(case.groups) if not any(_has(t, folded) for t in group)]
     asserted = [p for p in case.forbidden
                 if any(_asserts(s, p.casefold()) for s in _sentences(answer or ""))]
     return {"pass": bool(answer and answer.strip()) and not missing and not asserted,
@@ -189,6 +208,7 @@ class Answer:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     note: str = ""
+    exit_code: int | None = None     # exit status of the runner's own check command, when it has one
 
 
 Runner = Callable[[str], Answer]
@@ -223,10 +243,15 @@ def run_bench(cases: list[Case], runner: Runner, *, label: str, judge=None, repe
               save_answers: bool = False, on_record: Callable[[dict], None] | None = None,
               cancelled: Callable[[], bool] | None = None) -> dict:
     records = []
+    stopped = False
     for case in cases:
         for rep in range(max(1, repeats)):
-            if cancelled and cancelled():
-                break
+            if not stopped and cancelled and cancelled():
+                stopped = True
+            if stopped:                                  # keep the denominator: a skipped run is "incomplete", not absent
+                records.append({"id": case.id, "rep": rep, "tier": case.tier, "kind": case.kind,
+                                "cancelled": True, "ok": False, "note": "cancelled"})
+                continue
             row = {"id": case.id, "rep": rep, "tier": case.tier, "kind": case.kind}
             started = time.monotonic()
             try:
@@ -234,6 +259,10 @@ def run_bench(cases: list[Case], runner: Runner, *, label: str, judge=None, repe
             except Exception as e:                       # one broken case must not lose the run
                 row.update(error=type(e).__name__, seconds=round(time.monotonic() - started, 2))
             else:
+                if not (ans.text or "").strip():
+                    row["empty"] = True
+                if ans.exit_code is not None:
+                    row["exit_code"] = ans.exit_code
                 row.update(ok=ans.ok, calls=ans.calls, prompt_tokens=ans.prompt_tokens,
                            completion_tokens=ans.completion_tokens, note=ans.note,
                            seconds=round(time.monotonic() - started, 2))
@@ -248,6 +277,11 @@ def run_bench(cases: list[Case], runner: Runner, *, label: str, judge=None, repe
                         if verdict is not None:
                             row["judge"] = verdict
                 row["pass"] = _verdict(row)
+                row["graded"] = sorted(k for k in ("rule", "judge") if k in row)
+                if judge is not None and case.criteria and "judge" not in row and row.get("pass") is not False:
+                    row["pass"] = None                   # a judge was asked for and gave nothing: no verdict, not a rule-only pass
+                if ans.ok and ans.exit_code not in (None, 0):
+                    row["pass"] = None                   # the run says "done" but its own check disagrees: refuse to score
                 if save_answers:
                     row["answer"] = ans.text
             records.append(row)
@@ -266,12 +300,39 @@ def _verdict(row: dict) -> bool | None:
     return all(parts) if parts else None
 
 
+OUTCOMES = ("resolved", "unresolved", "empty", "error", "incomplete", "invalid", "unscored")
+
+
+def outcome_of(row: dict) -> str:
+    """One label per run. `empty`, `incomplete` and `invalid` are runs that produced no gradable answer; they are
+    counted apart from `unresolved` (a graded answer that was wrong). Works on reports written before this existed."""
+    if "error" in row:
+        return "error"
+    if row.get("cancelled"):
+        return "incomplete"
+    if row.get("empty"):
+        return "empty"
+    if row.get("ok") is False:
+        return "incomplete"
+    if row.get("exit_code") not in (None, 0):
+        return "invalid"
+    if row.get("pass") is None:
+        return "unscored"
+    return "resolved" if row["pass"] else "unresolved"
+
+
 def summarize(records: list[dict]) -> dict:
     def block(rows):
         scored = [r for r in rows if r.get("pass") is not None]
         return {"runs": len(rows), "scored": len(scored), "passed": sum(r["pass"] for r in scored),
                 "errors": sum("error" in r for r in rows)}
     out = block(records)
+    counts = {k: 0 for k in OUTCOMES}
+    for r in records:
+        counts[outcome_of(r)] += 1
+    out["outcomes"] = {k: v for k, v in counts.items() if v}
+    out["denominator"] = len(records)
+    out["pass_rate"] = round(counts["resolved"] / len(records), 3) if records else None   # fixed denominator
     out["by_tier"] = {t: block([r for r in records if r["tier"] == t]) for t in sorted({r["tier"] for r in records})}
     out["by_kind"] = {k: block([r for r in records if r["kind"] == k]) for k in sorted({r["kind"] for r in records})}
     out["calls"] = sum(r.get("calls", 0) for r in records)
@@ -290,32 +351,125 @@ def sign_test(wins: int, losses: int) -> float:
 
 
 def _rates(report: dict) -> dict[str, float]:
+    """Per case: passes / graded attempts. A crash, an empty answer, a refused (invalid) run and a run that never
+    happened are failed attempts. A run with no verdict (a judge that gave none) is neither: it leaves the
+    denominator, so an unscored repeat cannot lower a case. A repeat missing from the report altogether is a failure."""
+    reps = max(1, int(report.get("repeats") or 1))
     by: dict[str, list] = {}
+    unscored: dict[str, int] = {}
     for r in report["records"]:
-        if "error" in r:
-            by.setdefault(r["id"], []).append(0.0)      # a crash is a failed attempt, not a missing one
+        o = outcome_of(r)
+        if o in ("error", "empty", "incomplete", "invalid"):
+            by.setdefault(r["id"], []).append(0.0)
         elif r.get("pass") is not None:
             by.setdefault(r["id"], []).append(float(r["pass"]))
-    return {k: sum(v) / len(v) for k, v in by.items()}
+        else:
+            unscored[r["id"]] = unscored.get(r["id"], 0) + 1
+    return {k: sum(v) / max(len(v), reps - unscored.get(k, 0)) for k, v in by.items()}
+
+
+def _check_report(rep, name: str) -> None:
+    if not isinstance(rep, dict) or not isinstance(rep.get("records"), list) \
+            or not all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in rep["records"]):
+        raise ValueError(f"{name} is not a bench report (needs a records list whose items have an id)")
+    reps = rep.get("repeats", 1)
+    for r in rep["records"]:
+        if r.get("rep") is not None and not isinstance(r["rep"], (int, str)):
+            raise ValueError(f"{name} has a record with an invalid rep {r['rep']!r}")
+        if "graded" in r and r["graded"] is not None and not isinstance(r["graded"], list):
+            raise ValueError(f"{name} has a record whose graded is not a list")
+        if "graded" in r and r["graded"] is None:
+            raise ValueError(f"{name} has a record whose graded is null")
+    summary = rep.get("summary")
+    if summary is not None and (not isinstance(summary, dict) or any(
+            k in summary and (isinstance(summary[k], bool) or not isinstance(summary[k], (int, float))) for k in ("tokens", "seconds"))):
+        raise ValueError(f"{name} has a malformed summary")
+    if reps is not None and (not isinstance(reps, int) or isinstance(reps, bool) or reps < 1):
+        raise ValueError(f"{name} has an invalid repeats value {reps!r}")
+    if any("pass" in r and r["pass"] is not None and not isinstance(r["pass"], bool) for r in rep["records"]):
+        raise ValueError(f"{name} has a record whose pass is not true, false or null")
+    if not rep.get("cases_digest"):
+        raise ValueError(f"{name} has no cases_digest, so it cannot be tied to a case set")
 
 
 def compare(base: dict, cand: dict, alpha: float = 0.05) -> dict:
-    """Paired per case. `adopt` is True only when the candidate wins more cases than it loses and the sign
-    test says that is unlikely to be chance. With few cases that bar is deliberately hard to reach."""
+    """Paired per case. `adopt` is True only when the candidate wins more cases than it loses, the sign test says
+    that is unlikely to be chance, and the comparison is fair: no case scored in only one report, no refused
+    run, no crashed or cancelled run on a shared case, and the same repeat count with every repeat present.
+    With few cases the sign-test bar is deliberately hard to reach."""
+    _check_report(base, "the base report")
+    _check_report(cand, "the candidate report")
     if base.get("cases_digest") != cand.get("cases_digest"):
         raise ValueError("the two reports were scored on different cases")
     a, b = _rates(base), _rates(cand)
     shared = sorted(set(a) & set(b))
+    in_base, in_cand = {r["id"] for r in base["records"]}, {r["id"] for r in cand["records"]}
+    every = in_base | in_cand
+    unscored = sorted(i for i in every - set(shared) if i in in_base and i in in_cand and i not in a and i not in b)
+    dropped = sorted(every - set(shared) - set(unscored))      # scored in one report only, or absent from the other
+    warnings = []
+    unfair = bool(dropped)
+    if dropped:
+        warnings.append(f"{len(dropped)} case(s) are scored in only one report and left out of the comparison")
+    if unscored:
+        warnings.append(f"{len(unscored)} case(s) have no verdict in either report (for example criteria-only cases "
+                        "without a judge); they are not part of the comparison")
+    on_shared = lambda rep_, pred: [r["id"] for r in rep_["records"] if r["id"] in shared and pred(r)]   # noqa: E731
+    refused = on_shared(base, lambda r: outcome_of(r) == "invalid") + on_shared(cand, lambda r: outcome_of(r) == "invalid")
+    if refused:
+        unfair = True
+        warnings.append("some runs on shared cases were refused (their own check disagreed); the comparison is not fair")
+    infra = ("error", "budget", "cancelled")                 # a runner reports a crash as ok=False with one of these notes
+    broken = [i for rep_ in (base, cand) for i in on_shared(
+        rep_, lambda r: outcome_of(r) == "error" or r.get("cancelled") or (r.get("ok") is False and r.get("note") in infra))]
+    if broken:
+        unfair = True
+        warnings.append("some runs on shared cases crashed (error) or were cancelled; they count as failures, so a "
+                        "win over them says nothing about the candidate")
+    if any(r.get("pass") is None and outcome_of(r) == "unscored" for rep_ in (base, cand) for r in rep_["records"]):
+        warnings.append("some runs have no verdict (for example a judge gave none); they are left out of a case's rate")
+    if int(base.get("repeats") or 1) != int(cand.get("repeats") or 1):
+        unfair = True
+        warnings.append("the reports used different repeat counts")
+    for name, rep_ in (("base", base), ("candidate", cand)):
+        want = max(1, int(rep_.get("repeats") or 1))
+        seen: dict[str, set] = {}
+        for r in rep_["records"]:
+            seen.setdefault(r["id"], set()).add(r["rep"] if r.get("rep") is not None else id(r))
+        if any(len(seen.get(i, ())) < want for i in shared):
+            unfair = True
+            warnings.append(f"the {name} report is missing repeats for some shared cases; they count as failures")
+    def graders(rep_):
+        g: dict[str, set] = {}
+        for r in rep_["records"]:
+            if "graded" in r:
+                g.setdefault(r["id"], set()).update(r["graded"])
+        return g
+    gb, gc = graders(base), graders(cand)
+    if any(i in gb and i in gc and gb[i] != gc[i] for i in shared):
+        unfair = True
+        warnings.append("some cases were graded by different graders (rule/judge) in the two reports")
+    def nones(rep_):
+        n: dict[str, int] = {}
+        for r in rep_["records"]:
+            if outcome_of(r) == "unscored":
+                n[r["id"]] = n.get(r["id"], 0) + 1
+        return n
+    nb, nc = nones(base), nones(cand)
+    if any(nb.get(i, 0) != nc.get(i, 0) for i in shared):
+        unfair = True
+        warnings.append("the reports have a different number of runs without a verdict on some shared cases")
     wins = [k for k in shared if b[k] > a[k]]
     losses = [k for k in shared if b[k] < a[k]]
     p = sign_test(len(wins), len(losses))
-    sa, sb = base["summary"], cand["summary"]
-    ratio = lambda x, y: round(y / x, 2) if x else None      # noqa: E731
-    return {"base": base["label"], "candidate": cand["label"], "cases": len(shared), "wins": wins, "losses": losses,
+    sa, sb = base.get("summary") or {}, cand.get("summary") or {}
+    ratio = lambda x, y: round(y / x, 2) if x and y is not None else None      # noqa: E731
+    return {"base": base.get("label"), "candidate": cand.get("label"), "cases": len(shared), "wins": wins, "losses": losses,
             "base_rate": round(sum(a[k] for k in shared) / len(shared), 3) if shared else None,
             "candidate_rate": round(sum(b[k] for k in shared) / len(shared), 3) if shared else None,
-            "p_value": round(p, 4), "adopt": len(wins) > len(losses) and p < alpha,
-            "token_ratio": ratio(sa["tokens"], sb["tokens"]), "time_ratio": ratio(sa["seconds"], sb["seconds"])}
+            "dropped": dropped, "unscored": unscored, "warnings": warnings,
+            "p_value": round(p, 4), "adopt": len(wins) > len(losses) and p < alpha and not unfair,
+            "token_ratio": ratio(sa.get("tokens"), sb.get("tokens")), "time_ratio": ratio(sa.get("seconds"), sb.get("seconds"))}
 
 
 RUNNERS = ("baseline", "loop", "adaptive", "team", "verified", "cove", "goal")
@@ -331,11 +485,12 @@ def make_runner(name: str, router, system: str | None = None, role: str = "gener
     if name == "adaptive":
         return loop_runner(lambda: AdaptiveAgent(router), system)
     if name == "team":
+        from .delegate import Delegator
         from .team import AgentTeam
 
         def run(prompt: str) -> Answer:
             before = dict(router.usage)
-            out = AgentTeam(router).run(prompt)
+            out = AgentTeam(Delegator(router), router=router).run(prompt)
             delta = {k: router.usage[k] - before[k] for k in before}
             return Answer(out.final, bool(out.final.strip()), delta["calls"], delta["prompt_tokens"], delta["completion_tokens"])
         return run

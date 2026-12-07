@@ -43,18 +43,23 @@ DEFAULT_CATALOG: dict[str, ModelProfile] = {
         # mid-answer, so these carry verbose_reasoning=True.
         ModelProfile("deepseek-ai/DeepSeek-V4-Flash-0731_high", 256 * _K, "high", verbose_reasoning=True),
         ModelProfile("deepseek-ai/DeepSeek-V4-Flash-0731_max", 256 * _K, "max", verbose_reasoning=True),
+        # V4.1: window taken from the server's /models (max_input_tokens=262144); tools verified by probe.
+        ModelProfile("deepseek-ai/DeepSeek-V4.1-Flash_no_think", 256 * _K, "no_think", native_tools=True),
+        ModelProfile("deepseek-ai/DeepSeek-V4.1-Flash_high", 256 * _K, "high", native_tools=True, verbose_reasoning=True),
+        ModelProfile("deepseek-ai/DeepSeek-V4.1-Flash_max", 256 * _K, "max", native_tools=True, verbose_reasoning=True),
         ModelProfile("BAAI/bge-m3", 8192, kind="embedding"),
         ModelProfile("BAAI/bge-reranker-v2-m3", 8192, kind="rerank"),
     ]
 }
 
 DEFAULT_ROLE_MAP: dict[str, tuple[str, ...]] = {
-    "fast": ("Qwen/Qwen3.8-27B_no_think", "deepseek-ai/DeepSeek-V4-Flash-0731_no_think"),
+    # DeepSeek-V4-Flash-0731 is no longer served; V4.1-Flash replaces it (verified 2026-12-07, see DESIGN.md).
+    "fast": ("Qwen/Qwen3.8-27B_no_think", "deepseek-ai/DeepSeek-V4.1-Flash_no_think"),
     "general": ("Qwen/Qwen3.8-27B_low", "Qwen/Qwen3.8-27B_no_think"),
     "team": ("Qwen/Qwen3.8-27B_medium", "Qwen/Qwen3.8-27B_low"),
-    "review": ("Qwen/Qwen3.8-27B_xhigh", "deepseek-ai/DeepSeek-V4-Flash-0731_high"),
-    "reasoning": ("Qwen/Qwen3.8-27B_xhigh", "deepseek-ai/DeepSeek-V4-Flash-0731_high"),
-    "escalation": ("deepseek-ai/DeepSeek-V4-Flash-0731_max", "Qwen/Qwen3.8-27B_xhigh"),
+    "review": ("Qwen/Qwen3.8-27B_xhigh", "deepseek-ai/DeepSeek-V4.1-Flash_high"),
+    "reasoning": ("Qwen/Qwen3.8-27B_xhigh", "deepseek-ai/DeepSeek-V4.1-Flash_high"),
+    "escalation": ("deepseek-ai/DeepSeek-V4.1-Flash_max", "Qwen/Qwen3.8-27B_xhigh"),
 }
 
 

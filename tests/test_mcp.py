@@ -152,6 +152,23 @@ class HttpMcpTests(unittest.TestCase):
         self.assertEqual(self.srv.sessions, 2)
         self.assertEqual(self.srv.calls[-1][2], "sess-2")
 
+    def test_parallel_calls_on_an_expired_session_renew_it_once_and_all_succeed(self):
+        import threading
+        _, reg = self.manager()
+        self.srv.expire_once = True
+        spec = reg.get("mcp__redhat__search_pages")
+        results, lock = [], threading.Lock()
+
+        def one(i):
+            out = reg.call(spec, {"q": f"p{i}"}, 1000)
+            with lock:
+                results.append(out.ok)
+        ts = [threading.Thread(target=one, args=(i,)) for i in range(6)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(results, [True] * 6)
+        self.assertEqual(self.srv.sessions, 2, "the session must be renewed once, not once per caller")
+
     def test_missing_token_env_is_a_clear_error(self):
         del os.environ["TEST_MCP_TOKEN"]
         with self.assertRaises(MCPError) as cm:

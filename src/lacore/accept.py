@@ -41,11 +41,11 @@ def _rec(cid: str, title: str, status: str, detail: str = "", ms: int = 0, model
     return r
 
 
-def _timed(fn: Callable[[], tuple[bool, str]], cid: str, title: str, model: str | None = None) -> dict:
+def _timed(fn: Callable[[], tuple[bool | None, str]], cid: str, title: str, model: str | None = None) -> dict:
     t0 = time.monotonic()
     try:
         ok, detail = fn()
-        status = "pass" if ok else "fail"
+        status = "skip" if ok is None else ("pass" if ok else "fail")   # None = not applicable on this server
     except LLMError as e:
         status, detail = "error", f"{e.reason.value}: {e}"
     except Exception as e:                           # a check must never take the harness down
@@ -135,7 +135,7 @@ def run_accept(client: ChatClient, catalog: Catalog | None = None, *, models: It
                 return p["native_tools"] is True, f"native_tools={p['native_tools']}"
             emit(_timed(tn, "tools_native", "native tool calling", mid))
         if "tools_text" in want and not stop():
-            def tt(m=mid) -> tuple[bool, str]:
+            def tt(m=mid) -> tuple[bool | None, str]:
                 reg = ToolRegistry()
                 _adder(reg)
                 cat = Catalog()
@@ -143,7 +143,23 @@ def run_accept(client: ChatClient, catalog: Catalog | None = None, *, models: It
                 router = Router(client, cat, role_map={"x": (m,)})
                 res = AgentLoop(router, reg, role="x", max_iterations=6, text_tool_calls=True).run(
                     "Use the add_numbers tool to add 1234 and 4321, then state the sum.")
-                return "5555" in res.final.replace(",", ""), f"stop={res.stop_reason} final={res.final[:80]!r}"
+                if "5555" in res.final.replace(",", ""):
+                    return True, f"stop={res.stop_reason} final={res.final[:80]!r}"
+                # The model generated tokens but the server returned empty content: the server's own tool-call
+                # parser removed the <tool_call> block from the text. That is a server property, not a model
+                # failure; it only matters when native tool calling does not work either.
+                swallowed = (res.stop_reason == "empty" and not res.final
+                             and (res.usage or {}).get("completion_tokens", 0) > 0)
+                native_ok = any(x["id"] == "tools_native" and x.get("model") == m and x["status"] == "pass"
+                                for x in results)
+                if swallowed and native_ok:
+                    return None, ("server strips <tool_call> text from content (generated "
+                                  f"{res.usage.get('completion_tokens')} tokens, empty reply); native tool calling "
+                                  "passes, so use that path for this model")
+                if swallowed:
+                    return False, ("server strips <tool_call> text from content AND native tool calling did not "
+                                   "pass: this model cannot call tools on this server")
+                return False, f"stop={res.stop_reason} final={res.final[:80]!r}"
             emit(_timed(tt, "tools_text", "text-format tool calling (fallback path)", mid))
         if "vision" in want and prof.vision and not stop():
             def vi(m=mid) -> tuple[bool, str]:
@@ -183,20 +199,36 @@ def run_accept(client: ChatClient, catalog: Catalog | None = None, *, models: It
 
     if "concurrency" in want and chat_ids and not stop():
         def cc() -> tuple[bool, str]:
-            m, n, lat, errs = chat_ids[0], 4, [], []
+            m, n, lat, errs, lock = chat_ids[0], 4, [], [], threading.Lock()
+
+            def call() -> int:
+                t0 = time.monotonic()
+                client.chat(m, [{"role": "user", "content": "Say OK."}], max_tokens=1024, temperature=0,
+                            timeout=timeout)
+                return int((time.monotonic() - t0) * 1000)
 
             def one() -> None:
-                t0 = time.monotonic()
                 try:
-                    client.chat(m, [{"role": "user", "content": "Say OK."}], max_tokens=1024, temperature=0,
-                                timeout=timeout)
-                    lat.append(int((time.monotonic() - t0) * 1000))
+                    ms = call()
+                    with lock:
+                        lat.append(ms)
                 except LLMError as e:
-                    errs.append(e.reason.value)
+                    with lock:
+                        errs.append(e.reason.value)
+                except Exception as e:                  # a thread must never vanish without a trace
+                    with lock:
+                        errs.append(type(e).__name__)
+            base = call()                               # single-request baseline to tell queueing from slowness
             ts = [threading.Thread(target=one) for _ in range(n)]
             [t.start() for t in ts]
             [t.join() for t in ts]
-            return not errs, f"{n} parallel requests; latencies ms={sorted(lat)}; errors={errs}"
+            lat.sort()
+            if len(lat) + len(errs) != n:
+                errs.append("missing_result")
+            note = ""
+            if lat and lat[-1] > max(3 * base, 2000):   # informational: the server queued or throttled a request
+                note = f"; slowest {lat[-1]}ms is {lat[-1] / max(base, 1):.0f}x the single-request baseline (queueing?)"
+            return not errs, f"{n} parallel requests; baseline={base}ms; latencies ms={lat}; errors={errs}{note}"
         emit(_timed(cc, "concurrency", "4 parallel requests (subagent fan-out)", chat_ids[0]))
 
     if "adaptive" in want and not stop():
@@ -222,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--api-key-env")
     ap.add_argument("--ca-file")
+    ap.add_argument("--embed-model", help="embedding model id served at --base-url (for the embed check)")
+    ap.add_argument("--rerank-model", help="rerank model id served at --base-url (for the rerank check)")
     ap.add_argument("--models", default="")
     ap.add_argument("--checks", default="")
     ap.add_argument("--long-tokens", type=int, default=30000)
@@ -239,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
     elif a.base_url:
         key = os.environ.get(a.api_key_env) if a.api_key_env else None
         client = ChatClient(a.base_url, api_key=key, timeout=a.timeout, max_retries=1, ca_file=a.ca_file)
+        extra = {k: v for k, v in (("embed_model", a.embed_model), ("rerank_model", a.rerank_model)) if v}
     else:
         ap.error("--base-url or --settings is required")
     models = [m.strip() for m in a.models.split(",") if m.strip()] or None

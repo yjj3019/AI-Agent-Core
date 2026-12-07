@@ -64,6 +64,16 @@ def _url(value, field: str) -> str:
     return value
 
 
+def _bool(v, what: str) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().lower() in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+        return v.strip().lower() in ("true", "1", "yes", "on")
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    raise ValueError(f"{what} must be true or false, not {v!r}")
+
+
 def _section(name: str, value) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be an object")
@@ -79,7 +89,7 @@ def _section(name: str, value) -> dict:
         elif k == "api_key_env":
             out[k] = _env_name(v, f"{name}.{k}")
         elif isinstance(default, bool):
-            out[k] = bool(v)
+            out[k] = default if v is None or v == "" else _bool(v, f"{name}.{k}")
         elif isinstance(default, (int, float)):
             out[k] = type(default)(v)
         else:
@@ -97,9 +107,16 @@ def validate(data: dict) -> dict:
         raise ValueError(f"unknown settings sections: {sorted(set(data) - set(DEFAULTS)) if isinstance(data, dict) else data!r}")
     out = {n: _section(n, data.get(n, {})) for n in ("model", "embedding", "rerank", "vectordb")}
     out["roles"] = {}
+    for section in ("roles", "models", "mcp"):
+        if not isinstance(data.get(section) or {}, dict):
+            raise ValueError(f"{section} must be an object")
     for role, chain in (data.get("roles") or {}).items():
         if role not in DEFAULT_ROLE_MAP:
             raise ValueError(f"unknown role {role!r}")
+        if chain is None:
+            continue
+        if not isinstance(chain, (list, tuple)):
+            raise ValueError(f"roles.{role} must be a list of model ids")
         ids = [str(m).strip() for m in chain if str(m).strip()]
         if ids:
             out["roles"][role] = ids
@@ -107,7 +124,7 @@ def validate(data: dict) -> dict:
     for mid, m in (data.get("models") or {}).items():
         if not isinstance(m, dict) or set(m) - {"context_window", "vision", "native_tools"}:
             raise ValueError(f"model entry {mid!r} takes context_window, vision, native_tools")
-        entry = {k: bool(m[k]) for k in ("vision", "native_tools") if k in m}
+        entry = {k: _bool(m[k], f"models.{mid}.{k}") for k in ("vision", "native_tools") if k in m}
         if m.get("context_window"):
             entry["context_window"] = max(2048, int(m["context_window"]))
         if entry:
@@ -122,6 +139,9 @@ def mcp_entry(entry: dict) -> dict:
     if not isinstance(entry, dict) or set(entry) - MCP_KEYS:
         raise ValueError(f"unknown MCP keys: {sorted(set(entry) - MCP_KEYS) if isinstance(entry, dict) else entry!r}")
     e = dict(entry)
+    for flag in ("allow_write", "assume_readonly", "verify_tls", "deferred"):
+        if flag in e:
+            e[flag] = _bool(e[flag], f"mcp.{flag}")
     if "url" in e:
         e["url"] = _url(e["url"], "mcp.url")
     if "bearer_env" in e:

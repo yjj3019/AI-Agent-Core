@@ -37,7 +37,7 @@ from .compress import compress
 from .errors import BudgetExceeded, LLMError, Reason
 from .multimodal import caption_images, chain_supports_vision
 from .policy import Decision, PolicyGate
-from .textcall import extract_text_tool_calls, tools_prompt
+from .textcall import escape_tool_result, extract_text_tool_calls, tools_prompt
 from .tools import ToolRegistry, ToolSpec, coerce_args, parse_args, validate_args
 
 _NEW_USAGE = lambda: {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
@@ -62,6 +62,7 @@ class RunResult:
     mutated: bool = False                     # a non-read-only tool was executed
     pending: list[dict] = field(default_factory=list)   # for needs_approval: what awaits a human
     resume_state: dict | None = field(default=None, repr=False)
+    diagnosis: str = ""                       # human-readable hint for stop reasons like "empty"; "" when none
 
     @property
     def ok(self) -> bool:
@@ -88,6 +89,7 @@ class _Run:
     it: int = 0
     strikes: int = 0
     retried_empty: bool = False
+    nudge: str | None = None                  # one-shot, request-only text (see AgentLoop.empty_nudge)
     mutated: bool = False
     fails: int = 0              # consecutive tool batches in which nothing succeeded (denied / errored)
     deleg: object = None        # budget handed to delegate_task when the run has no limits of its own
@@ -104,7 +106,7 @@ class AgentLoop:
                  on_delta: Callable[[str], None] | None = None, vision_fallback_role: str | None = None,
                  state_key: bytes | None = None, allow_remote_images: bool = False, max_failures: int = 6,
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
-                 max_repeats: int = 8, vault=None):
+                 max_repeats: int = 8, vault=None, empty_nudge: str | None = None):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -134,6 +136,7 @@ class AgentLoop:
         self.allow_remote_images, self.max_failures = allow_remote_images, max_failures
         self.approval_ttl, self._consume = approval_ttl, consume
         self.max_repeats = max_repeats
+        self.empty_nudge = empty_nudge          # opt-in: sent once as a user message when a reply comes back empty
         self.vault = vault                      # context.ResultVault: pruned tool output stays readable
         if vault is not None and self.registry.get("recall_result") is None:
             self.registry.register(vault.tool())
@@ -255,6 +258,45 @@ class AgentLoop:
         finally:
             RUN_CONTEXT.reset(tok)
 
+    @staticmethod
+    def _apply_nudge(st: "_Run") -> Callable[[], None]:
+        """Put the one-shot nudge into the next request only and return the function that takes it out again.
+        It is folded into a trailing user turn (a text part for list content), so roles still alternate; after an
+        assistant or tool turn it is appended as its own user message. The text carries an invisible random mark and
+        the undo removes only text with that mark, so compression that rewrote the list in between cannot leave it
+        in history, and identical text written by the user, a tool or the model is never touched."""
+        text, st.nudge = st.nudge, None
+        if not text:
+            return lambda: None
+        mark = "".join(secrets.choice("\u200b\u200c") for _ in range(24))
+        sent = text + mark
+        last = st.msgs[-1] if st.msgs else None
+        if last is not None and last.get("role") == "user" and isinstance(last.get("content"), str) \
+                and not last["content"].startswith("<tool_result "):
+            st.msgs[-1] = {**last, "content": last["content"] + "\n\n" + sent}
+        elif last is not None and last.get("role") == "user" and isinstance(last.get("content"), list):
+            st.msgs[-1] = {**last, "content": [*last["content"], {"type": "text", "text": sent}]}
+        else:
+            st.msgs.append({"role": "user", "content": sent})
+
+        def undo() -> None:
+            out = []
+            for m in st.msgs:
+                c = m.get("content")
+                if isinstance(c, str) and sent in c:
+                    if c == sent:
+                        continue                            # the message was only the nudge: we appended it
+                    m = {**m, "content": c.replace("\n\n" + sent, "").replace(sent, "")}
+                elif isinstance(c, list):
+                    kept = [p for p in c if not (isinstance(p, dict) and p.get("type") == "text" and p.get("text") == sent)]
+                    if len(kept) != len(c):
+                        if not kept:
+                            continue
+                        m = {**m, "content": kept}
+                out.append(m)
+            st.msgs[:] = out
+        return undo
+
     # -- main loop -----------------------------------------------------------
     def _drive(self, st: _Run) -> RunResult:
         schemas = self._schemas()
@@ -265,7 +307,11 @@ class AgentLoop:
                 return self._done(st, "", "cancelled")
             try:
                 st.msgs = self._compress(st, self.budget.compress_at)
-                res = self._call(st, schemas)
+                undo = self._apply_nudge(st)
+                try:
+                    res = self._call(st, schemas)
+                finally:
+                    undo()
             except _BudgetStop as e:
                 return self._done(st, str(e), "budget")
             except LLMError as e:
@@ -285,8 +331,18 @@ class AgentLoop:
                     # Thinking models can spend the whole output budget on reasoning and return nothing.
                     if not st.retried_empty:
                         st.retried_empty = True
+                        st.nudge = self.empty_nudge or None
                         continue
-                    return self._done(st, "", "truncated" if cut else "empty")
+                    out = self._done(st, "", "truncated" if cut else "empty")
+                    gen = (res.usage or {}).get("completion_tokens") or 0
+                    if not cut and gen and use_text:
+                        out.diagnosis = (f"the model generated {gen} tokens but the server returned no text: its tool-call "
+                                         "parser probably removed the <tool_call> block. Use native tool calling for "
+                                         "this model (native_tools=True) instead of the text protocol.")
+                    elif not cut and gen:
+                        out.diagnosis = (f"the server reported {gen} generated tokens but returned no text "
+                                         "(reasoning only, or output filtered by the server)")
+                    return out
                 st.msgs.append({"role": "assistant", "content": res.content})
                 return self._done(st, res.content,
                                   "tools_disabled_ignored" if ignored else ("truncated" if cut else "done"))
@@ -351,7 +407,7 @@ class AgentLoop:
     def _call(self, st: _Run, schemas):
         # max_tokens = output reserve keeps prompt + output inside the window; a server that
         # rejects it as too large surfaces as CONTEXT_OVERFLOW and triggers compression below.
-        kw: dict = {"max_tokens": self.budget.output_reserve}
+        kw: dict = {"max_tokens": self.budget.output_reserve, "cancel": st.cancel}
         hook = self._attempt_hook(st)
         if hook is not None:
             kw["on_attempt"] = hook
@@ -403,9 +459,12 @@ class AgentLoop:
                 why = self.gate.hard_deny(spec, args) if self.gate.hard_deny else None
             except Exception as e:                  # same fail-closed rule as PolicyGate.check
                 why = f"hard_deny failed: {type(e).__name__}"
-            if why or override not in ("once", "session"):
+            if why or override not in ("once", "session", "pre_ok"):
                 self.gate.record(session, spec, args, Decision.DENY, why or "user denied")
                 return ("reply", f"Tool call refused by policy: {why or 'user denied'}", True)
+            if override == "pre_ok":                # policy allowed it earlier; no human decided anything here
+                self.gate.record(session, spec, args, Decision.ALLOW, "allowed before the batch stopped (resumed)")
+                return ("run",)
             if override == "session":
                 self.gate.grant(session, spec.name)
             self.gate.record(session, spec, args, Decision.ALLOW, f"approved:{override} (resumed)")
@@ -494,9 +553,11 @@ class AgentLoop:
             if decisions is None:
                 return None
             if cid in (pending_ids or ()):
-                return decisions.get(cid, "deny")
+                d = decisions.get(cid, "deny")
+                return d if d in ("once", "session") else "deny"    # "pre_ok" is internal: a caller cannot send it
             if cid in (pre_ok or ()):
-                return "once"                        # already allowed before the batch stopped: never ask twice
+                return "pre_ok"                      # already allowed by policy before the batch stopped: never ask
+                #                                      twice, and never log it as a human approval
             return "deny"                            # not asked and not pre-approved: a human never saw it
         if st.limits is None and st.deleg is None:          # create before any worker thread starts
             st.deleg = RunBudget(max_calls=300)
@@ -533,7 +594,7 @@ class AgentLoop:
         if from_text:     # text protocol: no tool role; results come back in one user turn
             st.msgs.append({"role": "assistant", "content": content})
             st.msgs.append({"role": "user", "content": "\n\n".join(
-                f"<tool_result id={c['id']} name={c['function']['name']}>\n{t}\n</tool_result>"
+                f"<tool_result id={c['id']} name={c['function']['name']}>\n{escape_tool_result(str(t))}\n</tool_result>"
                 for c, t in zip(calls, texts))})
         else:
             st.msgs.append({"role": "assistant", "content": content or None, "tool_calls": calls})
