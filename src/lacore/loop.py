@@ -131,6 +131,7 @@ class _Run:
     deleg: object = None        # budget handed to delegate_task when the run has no limits of its own
     seen: str = ""              # signature of the last tool batch (calls AND results)
     repeats: int = 0            # how many times in a row that signature came back
+    run_id: str | None = None   # checkpoint key (None = no checkpointing for this run)
 
 
 class AgentLoop:
@@ -142,7 +143,8 @@ class AgentLoop:
                  on_delta: Callable[[str], None] | None = None, vision_fallback_role: str | None = None,
                  state_key: bytes | None = None, allow_remote_images: bool = False, max_failures: int = 6,
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
-                 max_repeats: int = 8, vault=None, empty_nudge: str | None = None):
+                 max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
+                 repair_history: str | None = None, checkpoint=None):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -172,6 +174,8 @@ class AgentLoop:
         self.allow_remote_images, self.max_failures = allow_remote_images, max_failures
         self.approval_ttl, self._consume = approval_ttl, consume
         self.max_repeats = max_repeats
+        self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
+        self.checkpoint = checkpoint            # opt-in resume.CheckpointStore: one row per tool batch (run(run_id=...))
         self.empty_nudge = empty_nudge          # opt-in: sent once as a user message when a reply comes back empty
         self.vault = vault                      # context.ResultVault: pruned tool output stays readable
         if vault is not None and self.registry.get("recall_result") is None:
@@ -196,11 +200,14 @@ class AgentLoop:
     # -- public API --------------------------------------------------------
     def run(self, user_message, system: str | None = None, history: list[dict] | None = None,
             session_id: str = "default", cancel=None, limits: RunBudget | None = None,
-            on_delta: Callable[[str], None] | None = None) -> RunResult:
-        """One conversation turn. `user_message` may be a str or content parts (see multimodal.py).
+            on_delta: Callable[[str], None] | None = None, run_id: str | None = None) -> RunResult:
+        """One conversation turn. run_id: with a checkpoint store configured, state is saved under this id. `user_message` may be a str or content parts (see multimodal.py).
         cancel/limits/on_delta override the constructor defaults for this call only."""
         from .multimodal import validate_content_parts      # raw content parts reach the model server: validate
         msgs: list[dict] = list(history or [])
+        if self.repair_history and msgs:
+            from .resume import repair_history as _repair
+            msgs = _repair(msgs, self.repair_history)[0]
         for m in msgs + [{"role": "user", "content": user_message}]:
             if isinstance(m.get("content"), list):                 # every role: tool/assistant parts reach the server too
                 validate_content_parts(m["content"], allow_remote=self.allow_remote_images)
@@ -221,8 +228,35 @@ class AgentLoop:
             msgs[-1] = {**last, "content": _fold_content(last.get("content"), user_message)}
         else:
             msgs.append({"role": "user", "content": user_message})
-        return self._drive(_Run(msgs, session_id, cancel or self.cancel, limits or self.limits,
-                                on_delta or self.on_delta))
+        st = _Run(msgs, session_id, cancel or self.cancel, limits or self.limits, on_delta or self.on_delta)
+        st.run_id = run_id if self.checkpoint is not None else None
+        res = self._drive(st)
+        self._save_checkpoint(st, done=True, stop=res.stop_reason)
+        return res
+
+    def _save_checkpoint(self, st: "_Run", done: bool = False, stop: str = "") -> None:
+        """Write the run's state after a tool batch (and once more at the end). A failed write follows the store's
+        explicit on_error setting: "raise" stops the run, "ignore" keeps going and leaves store.last_error."""
+        if self.checkpoint is None or not st.run_id:
+            return
+        self.checkpoint.save(st.run_id, st.it, {"messages": st.msgs, "usage": dict(st.usage), "iterations": st.it,
+                                                  "session": st.session, "mutated": st.mutated, "stop": stop}, done=done)
+
+    def resume_checkpoint(self, run_id: str, note: str = "", system: str | None = None, **kw) -> RunResult:
+        """Continue a run from its last checkpoint: tool calls that never got a result are filled in (and marked as
+        possibly applied), then the model is told to carry on. A run that already finished is not re-run."""
+        if self.checkpoint is None:
+            raise ValueError("no checkpoint store configured")
+        row = self.checkpoint.latest(run_id)
+        if row is None:
+            raise KeyError(f"no checkpoint for run {run_id!r}")
+        if row["done"] and row["state"].get("stop") not in ("cancelled", "budget", "error", "max_iterations"):
+            raise ValueError(f"run {run_id!r} already finished ({row['state'].get('stop') or 'done'})")
+        from .resume import repair_history as _repair
+        hist, _ = _repair(row["state"]["messages"], "interrupted")
+        kw.setdefault("session_id", row["state"].get("session") or "default")
+        return self.run(note or "Continue from where you stopped. Do not repeat steps that already completed.",
+                        system, hist, run_id=run_id, **kw)
 
     async def arun(self, *a, **kw) -> RunResult:
         return await asyncio.to_thread(self.run, *a, **kw)
@@ -406,6 +440,7 @@ class AgentLoop:
             outcome = self._exec_batch(calls, res.content, from_text, st, None)
             if outcome is not None:
                 return outcome
+            self._save_checkpoint(st)
             if self.max_repeats and self._repeated(st, calls, before) >= self.max_repeats:
                 return self._done(st, "Stopped: the same tool call kept returning the same result.", "tool_repeat")
             if st.strikes >= self.max_strikes:

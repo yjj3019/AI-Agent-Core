@@ -20,7 +20,7 @@ from typing import Callable
 from .redact import redact
 from .tools import ToolSpec
 
-__all__ = ["Decision", "PolicyGate", "AuditEvent", "redact", "CONFIRM_KINDS"]
+__all__ = ["Decision", "PolicyGate", "AuditEvent", "ExecEnv", "redact", "CONFIRM_KINDS"]
 
 
 class Decision(enum.Enum):
@@ -44,6 +44,35 @@ class AuditEvent:
     args: str
 
 
+_ISOLATION_VALUES = ("isolated", "shared", "unknown")
+
+
+@dataclass(frozen=True)
+class ExecEnv:
+    """What the HOST says about where code-running tools execute. lacore builds no sandbox; this only reports
+    what the host declares, so a report never claims more isolation than was declared. "unknown" is not isolated.
+    level(): "full" when filesystem, network and processes are all isolated; "partial" when at least one is;
+    otherwise "none"."""
+    filesystem: str = "unknown"
+    network: str = "unknown"
+    processes: str = "unknown"
+    note: str = ""
+
+    def __post_init__(self):
+        for f in ("filesystem", "network", "processes"):
+            if getattr(self, f) not in _ISOLATION_VALUES:
+                raise ValueError(f"{f} must be one of {_ISOLATION_VALUES}")
+
+    def level(self) -> str:
+        vals = [self.filesystem, self.network, self.processes]
+        n = sum(v == "isolated" for v in vals)
+        return "full" if n == 3 else "partial" if n else "none"
+
+    def report(self) -> dict:
+        return {"level": self.level(), "filesystem": self.filesystem, "network": self.network,
+                "processes": self.processes, "note": self.note}
+
+
 # approver(tool, args) -> "once" | "session" | "deny" | "pending"
 Approver = Callable[[ToolSpec, dict], str]
 
@@ -52,8 +81,13 @@ class PolicyGate:
     """Thread-safe; one instance may be shared by many sessions (state is keyed by session id)."""
 
     def __init__(self, approver: Approver | None = None, hard_deny: Callable[[ToolSpec, dict], str | None] | None = None,
-                 audit_path: str | None = None, max_events: int = 10000):
+                 audit_path: str | None = None, max_events: int = 10000,
+                 reviewer: "Callable[[ToolSpec, dict], tuple[bool, str]] | None" = None, env: "ExecEnv | None" = None):
+        """reviewer(spec, args) -> (ok, reason): an optional extra check for calls that would need approval. It can
+        only deny (never approve); an exception denies. env: the host's declaration of its execution isolation;
+        it is added to the audit reason of exec-kind calls."""
         self.approver, self.hard_deny, self.audit_path = approver, hard_deny, audit_path
+        self.reviewer, self.env = reviewer, env
         self.events: deque[AuditEvent] = deque(maxlen=max_events)
         self._session_allowed: set[tuple[str, str]] = set()   # (session_id, tool): never shared across sessions
         self._lock = threading.Lock()
@@ -73,6 +107,13 @@ class PolicyGate:
                 return self._rec(session, spec, args, Decision.DENY, f"hard deny: {why}")
         if spec.readonly and spec.kind == "read":
             return self._rec(session, spec, args, Decision.ALLOW, "read-only")
+        if self.reviewer is not None:                   # deny-only; runs for every call that is not plainly read-only
+            try:
+                ok, why = self.reviewer(spec, args)
+            except Exception as e:
+                ok, why = False, f"reviewer failed: {type(e).__name__}"
+            if not ok:
+                return self._rec(session, spec, args, Decision.DENY, f"auto review: {why}")
         with self._lock:
             allowed = (session, spec.name) in self._session_allowed
         if allowed:
@@ -97,6 +138,8 @@ class PolicyGate:
         return self._rec(session, spec, args, decision, reason)
 
     def _rec(self, session, spec, args, decision, reason):
+        if self.env is not None and spec.kind == "exec":
+            reason = f"{reason} [isolation: {self.env.level()}]"
         ev = AuditEvent(time.time(), session, spec.name, spec.kind, decision.value, redact(reason),
                         redact(json.dumps(args, ensure_ascii=False, default=str))[:1000])
         with self._lock:                  # list append + file write are serialized together

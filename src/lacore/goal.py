@@ -334,12 +334,16 @@ class GoalLoop:
     def __init__(self, router: Router, registry: ToolRegistry | None = None, gate: PolicyGate | None = None,
                  role: str = "general", judge_role: str = "reasoning", gates: Sequence[Gate] = (), max_turns: int = 20,
                  gate_retries: int = 3, judge_failures: int = 3, stall_turns: int = 2,
-                 on_turn: Callable[[dict], None] | None = None, **loop_kwargs):
+                 on_turn: Callable[[dict], None] | None = None, gate_budgets: dict[str, int] | None = None,
+                 **loop_kwargs):
         self.router, self.registry, self.policy = router, registry or ToolRegistry(), gate or PolicyGate()
         self.role, self.judge_role = role, judge_role
         self.gates, self.max_turns = list(gates), max(1, max_turns)
         self.gate_retries, self.judge_failures, self.stall_turns = gate_retries, judge_failures, stall_turns
         self.on_turn, self.loop_kwargs = on_turn, loop_kwargs
+        # Opt-in per-check repair budgets {gate name: repairs allowed}. When given, a check that is not listed gets 0
+        # (its first failure ends the goal as "blocked"); None keeps the single gate_retries rule for every check.
+        self.gate_budgets = None if gate_budgets is None else {str(k): max(0, int(v)) for k, v in gate_budgets.items()}
 
     def _loop(self) -> AgentLoop:
         return AgentLoop(self.router, self.registry, self.policy, role=self.role, **self.loop_kwargs)
@@ -416,8 +420,15 @@ class GoalLoop:
                     gr = GateResult(False, f"check raised {type(e).__name__}", f"gate{i}")
                 if not gr.ok:
                     n = state["gate_fails"][i] = state["gate_fails"].get(i, 0) + 1
-                    verdict, reason = "gate", f"the check '{gr.name}' failed (attempt {n}/{self.gate_retries}):\n{gr.feedback}"
-                    if n >= self.gate_retries:
+                    if self.gate_budgets is not None:
+                        allowed = self.gate_budgets.get(gr.name, 0)
+                        verdict = "gate"
+                        reason = f"the check '{gr.name}' failed (repair {min(n, allowed)}/{allowed} used):\n{gr.feedback}"
+                        exhausted = n > allowed
+                    else:
+                        verdict, reason = "gate", f"the check '{gr.name}' failed (attempt {n}/{self.gate_retries}):\n{gr.feedback}"
+                        exhausted = n >= self.gate_retries
+                    if exhausted:
                         return self._record(state, out, "blocked", answer, reason, "gate")
                     break
             if verdict is None:
