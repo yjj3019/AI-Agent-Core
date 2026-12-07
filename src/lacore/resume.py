@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from .redact import redact_json_text
+from .redact import _walk, redact
 
 CAUSES = {
     "interrupted": "The run was interrupted before this tool call finished, so no result was recorded.",
@@ -59,6 +59,39 @@ def repair_history(messages: list[dict], cause: str = "interrupted") -> tuple[li
     return out, filled
 
 
+def _scrub(state: dict) -> dict:
+    """Redact secrets without breaking structure: tool-call arguments stay valid JSON, system turns are left alone
+    (rewriting them would change the prompt the loop later compares against), other text goes through redact()."""
+    def text(c):
+        if isinstance(c, str):
+            return redact(c)
+        if isinstance(c, list):
+            return [{**p, "text": redact(p["text"])} if isinstance(p, dict) and isinstance(p.get("text"), str) else p
+                    for p in c]
+        return c
+
+    def msg(m):
+        if not isinstance(m, dict) or m.get("role") == "system":
+            return m
+        out = {**m, "content": text(m.get("content"))}
+        calls = []
+        for tc in m.get("tool_calls") or []:
+            fn = dict((tc.get("function") or {})) if isinstance(tc, dict) else {}
+            a = fn.get("arguments")
+            if isinstance(a, str):
+                try:
+                    fn["arguments"] = json.dumps(_walk(json.loads(a)), ensure_ascii=False)
+                except ValueError:
+                    fn["arguments"] = redact(a)
+            calls.append({**tc, "function": fn} if isinstance(tc, dict) else tc)
+        if calls:
+            out["tool_calls"] = calls
+        return out
+    rest = {k: v for k, v in state.items() if k != "messages"}
+    return {**json.loads(redact(json.dumps(rest, ensure_ascii=False, default=str))),
+            "messages": [msg(m) for m in state.get("messages", [])]}
+
+
 class CheckpointStore:
     """Thread-safe SQLite store: (run_id, step) -> JSON state. Secrets are redacted before they reach the disk."""
 
@@ -84,12 +117,16 @@ class CheckpointStore:
             c.close()
 
     def save(self, run_id: str, step: int, state: dict, done: bool = False) -> bool:
-        """True when written. A failure follows on_error: raise, or record in last_error and return False."""
+        """`step` is informational (the loop iteration); rows are numbered by a per-run sequence.
+        True when written. A failure follows on_error: raise, or record in last_error and return False."""
         try:
-            text = redact_json_text(json.dumps(state, ensure_ascii=False, default=str))
+            text = json.dumps(_scrub(state), ensure_ascii=False, default=str)
             with self._lock, self._conn() as c:
-                c.execute("INSERT OR REPLACE INTO ckpt (run_id, step, ts, done, state) VALUES (?,?,?,?,?)",
-                          (str(run_id), int(step), time.time(), 1 if done else 0, text))
+                # the row number is a per-run sequence, NOT the loop iteration: a resumed run starts its own
+                # iteration count at 1 and must never overwrite or be pruned below the rows it continues from
+                seq = (c.execute("SELECT COALESCE(MAX(step), 0) FROM ckpt WHERE run_id=?", (str(run_id),)).fetchone()[0]) + 1
+                c.execute("INSERT INTO ckpt (run_id, step, ts, done, state) VALUES (?,?,?,?,?)",
+                          (str(run_id), seq, time.time(), 1 if done else 0, text))
                 c.execute("DELETE FROM ckpt WHERE run_id=? AND step <= "
                           "(SELECT MAX(step) FROM ckpt WHERE run_id=?) - ?", (str(run_id), str(run_id), self.keep_steps))
             self.last_error = None

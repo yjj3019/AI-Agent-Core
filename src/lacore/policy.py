@@ -107,7 +107,7 @@ class PolicyGate:
                 return self._rec(session, spec, args, Decision.DENY, f"hard deny: {why}")
         if spec.readonly and spec.kind == "read":
             return self._rec(session, spec, args, Decision.ALLOW, "read-only")
-        if self.reviewer is not None:                   # deny-only; runs for every call that is not plainly read-only
+        if self.reviewer is not None and (spec.readonly is False or spec.kind in CONFIRM_KINDS):   # deny-only
             try:
                 ok, why = self.reviewer(spec, args)
             except Exception as e:
@@ -138,9 +138,10 @@ class PolicyGate:
         return self._rec(session, spec, args, decision, reason)
 
     def _rec(self, session, spec, args, decision, reason):
+        shown = reason
         if self.env is not None and spec.kind == "exec":
-            reason = f"{reason} [isolation: {self.env.level()}]"
-        ev = AuditEvent(time.time(), session, spec.name, spec.kind, decision.value, redact(reason),
+            shown = f"{reason} [isolation: {self.env.level()}]"   # audit only: the model never sees it
+        ev = AuditEvent(time.time(), session, spec.name, spec.kind, decision.value, redact(shown),
                         redact(json.dumps(args, ensure_ascii=False, default=str))[:1000])
         with self._lock:                  # list append + file write are serialized together
             self.events.append(ev)

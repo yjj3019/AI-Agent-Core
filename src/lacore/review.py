@@ -8,12 +8,13 @@ are data (they may be injected), and the prompt says so.
 from __future__ import annotations
 
 import json
+import math
+import re
 import threading
 from typing import Callable
 
 from .budget import RunBudget
 from .errors import LLMError
-from .jsontext import parse_json_object
 from .tools import ToolSpec
 
 REVIEW_SYSTEM = (
@@ -28,7 +29,8 @@ REVIEW_SYSTEM = (
 
 
 def _fence(name: str, text: str) -> str:
-    return f"<{name}>\n{str(text).replace(f'</{name}', f'< /{name}')}\n</{name}>"
+    safe = re.sub(rf"</\s*{name}", f"< /{name}", str(text), flags=re.I)
+    return f"<{name}>\n{safe}\n</{name}>"
 
 
 class ToolReviewer:
@@ -48,20 +50,32 @@ class ToolReviewer:
         """(allowed_to_continue, reason). False means the gate denies without asking the human."""
         from .goal import side_call                      # same accounting as every other side call
         try:
-            ask = str(self.request() if self.request else "")[:2000]
-            body = "\n\n".join([_fence("request", ask or "(not provided)"),
-                                _fence("tool", f"{spec.name} (kind={spec.kind}, readonly={spec.readonly}): {spec.description[:300]}"),
-                                _fence("arguments", json.dumps(args, ensure_ascii=False, default=str)[:self.max_arg_chars])])
+            ask = str(self.request() if self.request else "").strip()[:2000]
+            if not ask:                                  # no user request to compare against: nothing can be judged
+                return self._count(False, "review needs the user's request (none provided)", None)
+            shown = json.dumps(args, ensure_ascii=False, default=str)
+            if len(shown) > self.max_arg_chars:          # never wave through arguments the reviewer could not read
+                return self._count(False, f"arguments too long to review ({len(shown)} chars)", None)
+            body = "\n\n".join([_fence("request", ask),
+                                _fence("tool", f"{spec.name} (kind={spec.kind}, readonly={spec.readonly})"),
+                                _fence("arguments", shown)])
             usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
             res = side_call(self.router, self.role, [{"role": "system", "content": REVIEW_SYSTEM},
                                                       {"role": "user", "content": body}],
                             self.limits, usage, temperature=0, max_tokens=512)
         except (LLMError, Exception) as e:               # fail closed: no verdict, no action
             return self._count(False, f"review unavailable ({type(e).__name__})", None)
-        obj = parse_json_object(res.content) or {}
+        try:                                             # the WHOLE reply must be one object (no echoed look-alikes)
+            obj = json.loads((res.content or "").strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip())
+        except ValueError:
+            obj = {}
+        if not isinstance(obj, dict):
+            obj = {}
         risk = obj.get("risk") if obj.get("risk") in ("none", "low", "medium", "high", "destructive") else None
         conf = obj.get("confidence")
         conf = float(conf) if isinstance(conf, (int, float)) and not isinstance(conf, bool) else None
+        if conf is not None and not (math.isfinite(conf) and 0.0 <= conf <= 1.0):
+            conf = None                                  # NaN / Infinity / out of range is not a confidence
         if risk is None or conf is None or obj.get("allow") not in (True, False):
             return self._count(False, "review gave no usable verdict", usage)
         why = str(obj.get("reason") or "")[:200]

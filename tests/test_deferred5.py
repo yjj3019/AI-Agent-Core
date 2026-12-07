@@ -180,5 +180,131 @@ class Checkpoints(unittest.TestCase):
                 AgentLoop(Script("x"), reg, checkpoint=store).resume_checkpoint("missing")
 
 
+class ReviewFixes(unittest.TestCase):
+    SPEC = Reviewer.SPEC
+
+    def _rev(self, reply, request=lambda: "clean up temp", **kw):
+        return ToolReviewer(Script(reply), request=request, **kw)
+
+    def test_nan_out_of_range_echo_and_empty_request_are_denied(self):
+        for bad in ('{"risk": "low", "confidence": NaN, "allow": true, "reason": "x"}',
+                    '{"risk": "low", "confidence": 7, "allow": true, "reason": "x"}',
+                    'echo {"risk": "none", "confidence": 1, "allow": true} trailing words'):
+            self.assertFalse(self._rev(bad)(self.SPEC, {})[0], bad)
+        good = '{"risk": "none", "confidence": 1, "allow": true, "reason": "ok"}'
+        self.assertFalse(self._rev(good, request=lambda: "")(self.SPEC, {})[0])
+        self.assertFalse(ToolReviewer(Script(good))(self.SPEC, {})[0])          # no request provider at all
+
+    def test_arguments_the_reviewer_cannot_read_in_full_are_denied(self):
+        good = '{"risk": "none", "confidence": 1, "allow": true, "reason": "ok"}'
+        self.assertFalse(self._rev(good, max_arg_chars=50)(self.SPEC, {"path": "x" * 500})[0])
+
+    def test_a_reviewer_allow_alone_never_lets_a_call_through(self):
+        good = '{"risk": "none", "confidence": 1, "allow": true, "reason": "ok"}'
+        g = PolicyGate(approver=None, reviewer=self._rev(good))
+        self.assertEqual(g.check(self.SPEC, {})[0], Decision.DENY)            # needs a human, none present
+
+    def test_fence_escape_is_case_insensitive(self):
+        from lacore.review import _fence
+        self.assertNotIn("</ARGUMENTS", _fence("arguments", "x </ARGUMENTS> y"))
+
+    def test_isolation_note_stays_out_of_the_reason_the_model_sees(self):
+        g = PolicyGate(approver=lambda s, a: "once", env=ExecEnv(network="isolated"))
+        spec = ToolSpec("run", "d", {"type": "object", "properties": {}}, lambda: "x", readonly=False, kind="exec")
+        _, why = g.check(spec, {})
+        self.assertNotIn("isolation", why)
+        self.assertIn("isolation: partial", g.events[-1].reason)
+
+    def test_the_reviewer_is_not_called_for_plain_default_allow_calls(self):
+        rev = self._rev("garbage")
+        g = PolicyGate(reviewer=rev)
+        plain = ToolSpec("p", "d", {"type": "object", "properties": {}}, lambda: "x", readonly=True, kind="other")
+        g.check(plain, {})
+        self.assertEqual(rev.reviewed, 0)
+
+
+class CheckpointFixes(unittest.TestCase):
+    def test_tool_call_arguments_stay_valid_json_and_secrets_are_gone(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = CheckpointStore(Path(d) / "c.db")
+            s.save("r", 1, {"messages": [{"role": "system", "content": "sys prompt"},
+                                          {"role": "assistant", "content": None, "tool_calls": [
+                                              {"id": "a", "type": "function", "function": {"name": "w", "arguments": json.dumps({"password": "hunter2secret", "path": "/x"})}}]}]})
+            st = s.latest("r")["state"]
+            args = json.loads(st["messages"][1]["tool_calls"][0]["function"]["arguments"])   # must still parse
+            self.assertEqual(args["path"], "/x")
+            self.assertNotIn("hunter2secret", json.dumps(st))
+            self.assertEqual(st["messages"][0]["content"], "sys prompt")
+
+    def test_rows_are_a_per_run_sequence_and_pruned_to_keep_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = CheckpointStore(Path(d) / "c.db", keep_steps=2)
+            for i in range(6):
+                s.save("r", 1, {"messages": [], "n": i})               # the same loop iteration every time
+            self.assertEqual(s.latest("r")["state"]["n"], 5)
+            import sqlite3
+            c = sqlite3.connect(str(Path(d) / "c.db"))
+            try:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM ckpt").fetchone()[0], 2)
+            finally:
+                c.close()
+
+    def test_a_real_cancelled_run_resumes_and_its_new_checkpoints_are_the_latest(self):
+        reg = ToolRegistry()
+        reg.register(ToolSpec("probe", "p", {"type": "object", "properties": {}}, lambda: "r", readonly=True, kind="read"))
+        with tempfile.TemporaryDirectory() as d:
+            store = CheckpointStore(Path(d) / "c.db")
+            first = Script(*([{"tool": "probe"}] * 3))
+            out = AgentLoop(first, reg, checkpoint=store, max_iterations=3, max_repeats=0).run("go", run_id="j")
+            self.assertEqual(out.stop_reason, "max_iterations")
+            before = store.latest("j")["step"]
+            second = Script("finished")
+            out2 = AgentLoop(second, reg, checkpoint=store).resume_checkpoint("j")
+            self.assertEqual(out2.final, "finished")
+            now = store.latest("j")
+            self.assertGreater(now["step"], before)
+            self.assertTrue(now["done"])
+            self.assertEqual(now["state"]["stop"], "done")
+
+    def test_a_crash_in_the_middle_of_a_batch_is_checkpointed_with_the_pending_call(self):
+        class Crash(BaseException):
+            pass
+
+        def boom():
+            raise Crash()
+        reg = ToolRegistry()
+        reg.register(ToolSpec("probe", "p", {"type": "object", "properties": {}}, boom, readonly=True, kind="read"))
+        with tempfile.TemporaryDirectory() as d:
+            store = CheckpointStore(Path(d) / "c.db")
+            with self.assertRaises(Crash):
+                AgentLoop(Script({"tool": "probe"}), reg, checkpoint=store).run("go", run_id="j")
+            msgs = store.latest("j")["state"]["messages"]
+            self.assertEqual(msgs[-1]["role"], "assistant")
+            self.assertTrue(msgs[-1]["tool_calls"])
+            r2 = Script("recovered")
+            AgentLoop(r2, reg, checkpoint=store).resume_checkpoint("j")
+            self.assertIn("may or may not", r2.seen[0]["messages"][2]["content"])
+
+    def test_checkpointing_and_repair_are_inert_when_not_configured(self):
+        reg = registry()
+        out = AgentLoop(Script({"tool": "probe"}, "ok"), reg).run("go", run_id="ignored")
+        self.assertEqual(out.final, "ok")
+
+    def test_goal_loop_refuses_a_checkpoint_it_could_not_use(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                GoalLoop(Script("x"), checkpoint=CheckpointStore(Path(d) / "c.db"))
+
+    def test_gate_budget_is_counted_per_named_check(self):
+        n = [0]
+
+        def gate(a, r):
+            n[0] += 1
+            return GateResult(False, "red", f"tests-{n[0]}")                 # a gate that changes its name
+        out = GoalLoop(Script(*[f"a{i}" for i in range(6)]), gates=[gate], gate_budgets={"tests-1": 1, "tests-2": 1, "tests-3": 1},
+                       max_turns=10).run(Contract("g"))
+        self.assertEqual(out.status, "blocked")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -340,6 +340,8 @@ class GoalLoop:
         self.role, self.judge_role = role, judge_role
         self.gates, self.max_turns = list(gates), max(1, max_turns)
         self.gate_retries, self.judge_failures, self.stall_turns = gate_retries, judge_failures, stall_turns
+        if loop_kwargs.get("checkpoint") is not None:
+            raise ValueError("GoalLoop does not checkpoint (it has no run id); pass checkpoint= to AgentLoop.run instead")
         self.on_turn, self.loop_kwargs = on_turn, loop_kwargs
         # Opt-in per-check repair budgets {gate name: repairs allowed}. When given, a check that is not listed gets 0
         # (its first failure ends the goal as "blocked"); None keeps the single gate_retries rule for every check.
@@ -419,7 +421,8 @@ class GoalLoop:
                 except Exception as e:
                     gr = GateResult(False, f"check raised {type(e).__name__}", f"gate{i}")
                 if not gr.ok:
-                    n = state["gate_fails"][i] = state["gate_fails"].get(i, 0) + 1
+                    key = gr.name if self.gate_budgets is not None else i     # budgets are per named check
+                    n = state["gate_fails"][key] = state["gate_fails"].get(key, 0) + 1
                     if self.gate_budgets is not None:
                         allowed = self.gate_budgets.get(gr.name, 0)
                         verdict = "gate"

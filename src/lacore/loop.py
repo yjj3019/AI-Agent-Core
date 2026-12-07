@@ -231,16 +231,20 @@ class AgentLoop:
         st = _Run(msgs, session_id, cancel or self.cancel, limits or self.limits, on_delta or self.on_delta)
         st.run_id = run_id if self.checkpoint is not None else None
         res = self._drive(st)
-        self._save_checkpoint(st, done=True, stop=res.stop_reason)
+        try:
+            self._save_checkpoint(st, done=True, stop=res.stop_reason)
+        except Exception:                          # on_error="raise" must not throw away a finished answer
+            pass
         return res
 
-    def _save_checkpoint(self, st: "_Run", done: bool = False, stop: str = "") -> None:
+    def _save_checkpoint(self, st: "_Run", done: bool = False, stop: str = "", extra: list | None = None) -> None:
         """Write the run's state after a tool batch (and once more at the end). A failed write follows the store's
         explicit on_error setting: "raise" stops the run, "ignore" keeps going and leaves store.last_error."""
         if self.checkpoint is None or not st.run_id:
             return
-        self.checkpoint.save(st.run_id, st.it, {"messages": st.msgs, "usage": dict(st.usage), "iterations": st.it,
-                                                  "session": st.session, "mutated": st.mutated, "stop": stop}, done=done)
+        self.checkpoint.save(st.run_id, st.it, {"messages": list(st.msgs) + list(extra or []), "usage": dict(st.usage),
+                                                  "iterations": st.it, "session": st.session, "mutated": st.mutated,
+                                                  "stop": stop}, done=done)
 
     def resume_checkpoint(self, run_id: str, note: str = "", system: str | None = None, **kw) -> RunResult:
         """Continue a run from its last checkpoint: tool calls that never got a result are filled in (and marked as
@@ -254,6 +258,9 @@ class AgentLoop:
             raise ValueError(f"run {run_id!r} already finished ({row['state'].get('stop') or 'done'})")
         from .resume import repair_history as _repair
         hist, _ = _repair(row["state"]["messages"], "interrupted")
+        for k in ("history", "user_message", "run_id"):
+            if k in kw:
+                raise TypeError(f"resume_checkpoint() does not accept {k}=")
         kw.setdefault("session_id", row["state"].get("session") or "default")
         return self.run(note or "Continue from where you stopped. Do not repeat steps that already completed.",
                         system, hist, run_id=run_id, **kw)
@@ -437,6 +444,8 @@ class AgentLoop:
             st.cut = 0
             calls = self._unique_ids(calls)
             before = len(st.msgs)
+            # saved BEFORE the tools run: a crash mid-batch then resumes with "this call may have applied"
+            self._save_checkpoint(st, extra=[{"role": "assistant", "content": res.content or None, "tool_calls": calls}])
             outcome = self._exec_batch(calls, res.content, from_text, st, None)
             if outcome is not None:
                 return outcome
