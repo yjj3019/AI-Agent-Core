@@ -72,8 +72,13 @@ def truncate_to_tokens(text: str, max_tokens: int) -> str:
     if tok <= max_tokens:
         return text
     keep = min(len(text), max(8, int(len(text) * max_tokens / tok)))
-    head = keep * 2 // 3
-    tail = keep - head
+    while True:
+        head = keep * 2 // 3
+        tail = keep - head
+        kept = text[:head] + (text[-tail:] if tail else "")
+        if keep <= 8 or estimate_tokens(kept) <= max_tokens:   # mixed CJK/ASCII text can overshoot a pure ratio
+            break
+        keep = max(8, int(keep * 0.85))
     return f"{text[:head]}\n...[truncated ~{tok - max_tokens} tokens]...\n{text[-tail:] if tail else ''}"
 
 
@@ -86,6 +91,8 @@ def chunk_text(text: str, max_tokens: int, overlap_tokens: int = 0) -> list[str]
     for line in text.splitlines(keepends=True):
         while estimate_tokens(line) > max_tokens:       # a single huge line: hard split by chars
             n = max(1, int(len(line) * max_tokens / estimate_tokens(line)))
+            while n > 1 and estimate_tokens(line[:n]) > max_tokens:   # ratio is wrong for mixed CJK/ASCII
+                n = max(1, int(n * 0.85))
             pieces.append(line[:n])
             line = line[n:]
         pieces.append(line)

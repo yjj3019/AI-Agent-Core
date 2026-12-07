@@ -366,6 +366,9 @@ class GoalLoop:
         if outcome.status != "needs_approval" or outcome.pending is None:
             raise ValueError("this goal is not waiting for approval")
         state = dict(outcome.state)
+        state["usage"] = dict(state["usage"])
+        for k in _ZERO:                              # resume() re-seeds the pending run's usage; do not count it twice
+            state["usage"][k] -= ((outcome.pending.resume_state or {}).get("usage") or outcome.pending.usage).get(k, 0)
         limits = limits or RunBudget(max_calls=200)
         r = self._loop().resume(outcome.pending, decisions, state["session"], cancel=cancel, limits=limits)
         return self._drive(state, cancel, limits, first=r)

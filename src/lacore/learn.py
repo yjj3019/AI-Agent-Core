@@ -116,6 +116,22 @@ def _norm(s: str) -> str:
     return " ".join(str(s).split()).casefold()
 
 
+_LOOP_MADE = ("Your previous tool call", "Iteration limit reached", "A check of your answer", "Continue towards the goal")
+
+
+def _typed_part(c: str) -> str:
+    """The part of a user turn the person could have typed: a folded-in model summary and turns the loop itself
+    wrote (verifier problems, goal continuations) are not theirs."""
+    from .compress import _PIN, SUMMARY_LABEL
+    at = c.find(SUMMARY_LABEL)
+    if at >= 0:                  # keep what came before the summary and the verbatim pinned question after it
+        rest = c[at:]
+        p = rest.rfind(_PIN)
+        c = c[:at] + "\n" + (rest[p + len(_PIN):] if p >= 0 else "")
+    parts = [p for p in c.split("\u2063") if not p.strip().startswith(_LOOP_MADE)]   # run() folds with U+2063
+    return "\n".join(parts)
+
+
 def grounded(quote: str, messages: list[dict], min_chars: int = 8, user_only: bool = False) -> bool:
     """True when `quote` literally occurs in something the user said or a tool returned. Model text does not count.
     user_only: only words the person typed count (not tool output, not the content of attached files)."""
@@ -126,10 +142,10 @@ def grounded(quote: str, messages: list[dict], min_chars: int = 8, user_only: bo
         c = content_text(m.get("content"))
         typed = m.get("role") == "user" and not c.startswith("[") and not c.startswith("<tool_result ")
         if user_only:
-            if typed and q in _norm(ATTACHMENT_BLOCK.sub(" ", c)):
+            if typed and q in _norm(_typed_part(ATTACHMENT_BLOCK.sub(" ", c))):
                 return True
         elif m.get("role") == "tool" or (m.get("role") == "user" and not c.startswith("[")):
-            if q in _norm(c):
+            if q in _norm(_typed_part(c) if m.get("role") == "user" else c):
                 return True
     return False
 

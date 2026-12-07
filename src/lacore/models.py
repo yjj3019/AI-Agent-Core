@@ -10,6 +10,7 @@ supply their own via ``Catalog.from_file`` instead of editing this module.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field, replace
 
 ROLES = ("fast", "general", "reasoning", "review", "team", "escalation")
@@ -63,6 +64,9 @@ DEFAULT_ROLE_MAP: dict[str, tuple[str, ...]] = {
 }
 
 
+_NOT_CHAT = re.compile(r"embed|bge-|e5-|rerank", re.I)
+
+
 @dataclass
 class Catalog:
     profiles: dict[str, ModelProfile] = field(default_factory=lambda: dict(DEFAULT_CATALOG))
@@ -73,6 +77,33 @@ class Catalog:
 
     def register(self, profile: ModelProfile) -> None:
         self.profiles[profile.id] = profile
+
+    def learn_windows(self, raw: dict) -> dict[str, int]:
+        """Register ids that the server lists with a context length (vLLM max_model_len, context_length) and that
+        the catalog does not know, so an operator's own model is not sized as an 8K guess. A catalog entry or an
+        explicit setting always wins. Returns {id: window} for what was learned."""
+        learned: dict[str, int] = {}
+        rows = raw.get("data") if isinstance(raw, dict) else None
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            have = self.profiles.get(row["id"])
+            if (have is not None and (have.known or have.context_window != self.default_window)) \
+                    or _NOT_CHAT.search(row["id"]):         # an explicit window in settings is never overridden
+                continue                                  # catalog entries win; embedding/rerank ids are not chat models
+            for key in ("max_model_len", "context_length", "max_context_length"):
+                v = row.get(key)
+                if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+                    continue
+                try:
+                    n = int(v)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if 512 <= n <= 4 * 1024 * _K:
+                    self.register(have.with_(context_window=n, known=True) if have else ModelProfile(row["id"], n))
+                    learned[row["id"]] = n
+                    break
+        return learned
 
     # -- files ------------------------------------------------------------
     @classmethod

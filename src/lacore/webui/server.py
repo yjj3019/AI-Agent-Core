@@ -166,8 +166,9 @@ class App(ConfigMixin):
             raw = self.client.models_raw(timeout=20)
             ids = [r["id"] for r in raw.get("data", []) if isinstance(r, dict) and isinstance(r.get("id"), str)]
             self.server_models, self.fake_server = ids, bool(raw.get("lacore_fake"))
-            info.update(models=ids, fake=bool(raw.get("lacore_fake")),
-                        unknown=[m for m in ids if not self.catalog.get(m).known],
+            unknown = [m for m in ids if not self.catalog.get(m).known]
+            learned = self.catalog.learn_windows(raw) if not raw.get("lacore_fake") else {}
+            info.update(models=ids, fake=bool(raw.get("lacore_fake")), unknown=[m for m in unknown if m not in learned], learned_windows=learned,
                         missing=[m for m, p in self.catalog.profiles.items() if m not in ids])
         except LLMError as e:
             note = " 키를 보내지 않았습니다: '키 직접 입력' 칸에 키를 넣으세요." if source == "none" and e.reason.value == "auth" else ""
@@ -242,7 +243,10 @@ class App(ConfigMixin):
         elif job.adaptive is not None:               # resumed run: keep the tiers of the original attempt
             job.adaptive = AdaptiveResult(r, job.adaptive.tiers, job.adaptive.reasons, r.usage, job.adaptive.limits)
         ad = job.adaptive
+        self.convs.pop(conv, None)
         self.convs[conv] = r.messages
+        while len(self.convs) > MAX_CONVERSATIONS:      # least recently used goes first
+            del self.convs[next(iter(self.convs))]
         job.result = {"final": r.final, "stop_reason": r.stop_reason, "iterations": r.iterations,
                       "usage": r.usage, "mutated": r.mutated, "tiers": ad.tiers if ad else [],
                       "reasons": ad.reasons if ad else [], "pending": r.pending,

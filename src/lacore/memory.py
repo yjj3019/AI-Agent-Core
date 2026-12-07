@@ -45,8 +45,18 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
+_PARTICLES = "은는이가을를의에도로와과"
+
+
 def _tokens(s: str) -> set[str]:
-    return set(re.findall(r"\w+", s.lower()))
+    """Whole words plus Hangul bigrams, so "백업은" is found by "백업" (Korean particles stick to the stem)."""
+    out = set(re.findall(r"\w+", s.lower()))
+    for w in re.findall(r"[가-힣]{3,}", s):
+        grams = [w[i:i + 2] for i in range(len(w) - 1)]
+        if w[-1] in _PARTICLES:
+            grams.pop()                                   # "업은" in "백업은" is a stem + particle, not a word
+        out.update(grams)
+    return out
 
 
 # ---------------------------------------------------------------- notes
@@ -141,6 +151,14 @@ class MemoryStore:
         with self._lock:                                  # re-entrant: check, write and readback are one step
             same = next((n for n in self._read() if n.get("text") == clean), None)
             if same:
+                new = list(dict.fromkeys(redact(str(t)) for t in tags if redact(str(t)) not in same.get("tags", [])))
+                if new:                                   # same text, new tags: keep them instead of dropping
+                    notes = self._read()
+                    for n in notes:
+                        if n.get("id") == same["id"]:
+                            n["tags"] = [*n.get("tags", []), *new]
+                    self._write(notes)
+                    return {"id": same["id"], "outcome": "updated"}
                 return {"id": same["id"], "outcome": "unchanged"}
             nid = self.add(text, tags)
             ok = any(n.get("id") == nid for n in self._read())

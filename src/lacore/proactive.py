@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -113,8 +114,9 @@ class Scheduler:
         with self._lock:
             return list(self._load()["jobs"].values())
 
-    def tick(self) -> list[tuple[str, str]]:
-        """Run what is due; returns [(job_id, message)] for messages released now."""
+    def tick(self, release: bool = True) -> list[tuple[str, str]]:
+        """Run what is due; returns [(job_id, message)] for messages released now.
+        release=False leaves held messages in the store (for a loop that has nowhere to deliver them)."""
         now = self.clock()
         due = []
         with self._lock:
@@ -130,32 +132,63 @@ class Scheduler:
                     j["enabled"] = False
                 due.append(jid)
                 self._running.add(jid)
-            if due:
-                self._save(data)
-        messages: list[tuple[str, str]] = []
-        for jid in due:
-            failed, reply = False, None
             try:
-                reply = self._fns[jid]()
-            except Exception as e:
-                failed, reply = True, f"scheduled job failed: {type(e).__name__}"
-            finally:
+                if due:
+                    self._save(data)
+            except BaseException:
+                for jid in due:                          # claimed but never run: do not wedge the job
+                    self._running.discard(jid)
+                raise
+        try:
+            self._run_due(due)
+        finally:
+            for jid in due:                              # an error in the bookkeeping must not skip a job forever
                 self._running.discard(jid)
-            with self._lock:
-                data = self._load()
-                j = data["jobs"].get(jid)
-                if j is None:
-                    continue
-                j["failures"] = j["failures"] + 1 if failed else 0
-                if failed and j["failures"] >= self.max_failures:
-                    j["enabled"] = False
-                    reply = f"scheduled job paused after {j['failures']} failures in a row"
-                elif failed:
-                    reply = None                          # one hiccup is not worth an interruption
-                if reply is not None and not silent(str(reply)):
-                    data["held"].append([jid, redact(str(reply))[:4000]])
-                    data["held"] = data["held"][-100:]
-                self._save(data)
+        if not release:
+            return []
+        return self._release(now)
+
+    def held(self) -> list[tuple[str, str]]:
+        """Messages waiting to be delivered (what tick(release=False) leaves in the store)."""
+        with self._lock:
+            return [tuple(m) for m in self._load()["held"]]
+
+    def _run_due(self, due: list[str]) -> None:
+        first_error: BaseException | None = None
+        for jid in due:
+            try:
+                self._run_one(jid)
+            except Exception as e:                       # one job's bookkeeping must not skip the others
+                first_error = first_error or e
+        if first_error is not None:
+            raise first_error
+
+    def _run_one(self, jid: str) -> None:
+        failed, reply = False, None
+        try:
+            reply = self._fns[jid]()
+        except Exception as e:
+            failed, reply = True, f"scheduled job failed: {type(e).__name__}"
+        finally:
+            self._running.discard(jid)
+        with self._lock:
+            data = self._load()
+            j = data["jobs"].get(jid)
+            if j is None:
+                return
+            j["failures"] = j["failures"] + 1 if failed else 0
+            if failed and j["failures"] >= self.max_failures:
+                j["enabled"] = False
+                reply = f"scheduled job paused after {j['failures']} failures in a row"
+            elif failed:
+                reply = None                          # one hiccup is not worth an interruption
+            if reply is not None and not silent(str(reply)):
+                data["held"].append([jid, redact(str(reply))[:4000]])
+                data["held"] = data["held"][-100:]
+            self._save(data)
+
+    def _release(self, now: float) -> list[tuple[str, str]]:
+        messages: list[tuple[str, str]] = []
         if not (self.quiet and in_quiet_hours(now, *self.quiet, utc_offset_minutes=self.offset)):
             with self._lock:
                 data = self._load()
@@ -174,10 +207,24 @@ class Scheduler:
                             self._save(data)
         return messages
 
-    def run_forever(self, stop: threading.Event, interval: float = 5.0) -> None:
+    def run_forever(self, stop: threading.Event, interval: float = 5.0,
+                    on_error: Callable[[BaseException], None] | None = None) -> None:
+        delay, failing = interval, None
         while not stop.is_set():
-            self.tick()
-            stop.wait(interval)
+            try:
+                self.tick(release=self.deliver is not None)   # without a deliver hook, keep held messages
+                delay, failing = interval, None
+            except Exception as e:                       # a corrupt file or a locked replace must not kill the loop
+                delay = min(max(delay, interval) * 2, max(300.0, interval))
+                try:
+                    if on_error is not None:
+                        on_error(e)
+                    elif failing is None:                # say it once per streak instead of failing silently forever
+                        print(f"scheduler: tick failed ({type(e).__name__}); retrying with backoff", file=sys.stderr)
+                except Exception:
+                    pass
+                failing = e
+            stop.wait(delay)
 
 
 class Watcher:

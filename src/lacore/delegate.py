@@ -202,7 +202,10 @@ class Delegator:
             self._child_registry(st, depth, child_session, cancel, allowed, run_gate), run_gate, sel,
             max_escalations=self.max_escalations, max_iterations=st.max_iterations,
             cancel=cancel if cancel is not None else CancelToken(), limits=limits or self.limits)
-        ar = agent.run(st.task[:MAX_TASK_CHARS], st.system, session_id=child_session, hint=st.hint)
+        task = st.task
+        if len(task) > MAX_TASK_CHARS:                # say so, to the child and (below) to the parent
+            task = task[:MAX_TASK_CHARS] + f"\n[task truncated: {MAX_TASK_CHARS} of {len(st.task)} characters kept]"
+        ar = agent.run(task, st.system, session_id=child_session, hint=st.hint)
         r = ar.result
         final = r.final
         if r.stop_reason == "needs_approval":        # a child cannot ask a human; say so instead of returning ""
@@ -262,8 +265,14 @@ class Delegator:
                 if isinstance(text, str) and text.strip():
                     items.append(text.strip())
             results = self.run_many([SubTask(t) for t in items], sess, depth, run_cancel, run_allowed, run_limits, run_gate)
-            return "\n\n".join(
-                f"[subtask {i + 1}] {r.task[:80]}\n(status: {r.stop_reason})\n{r.final}" for i, r in enumerate(results))
+            blocks = [f"[subtask {i + 1}] {r.task[:80]}\n(status: {r.stop_reason})"
+                      + (f"\n(note: task truncated to {MAX_TASK_CHARS} of {len(r.task)} characters)"
+                         if len(r.task) > MAX_TASK_CHARS else "")
+                      + f"\n{r.final}" for i, r in enumerate(results)]
+            for i in range(len(results), len(items)):    # tasks beyond the limit were never run
+                blocks.append(f"[subtask {i + 1}] {items[i][:80]}\n(status: not_run)\n"
+                              f"Not run: at most {self.max_subtasks} subtasks per call. Send it again separately.")
+            return "\n\n".join(blocks)
 
         return ToolSpec(
             "delegate_task",
