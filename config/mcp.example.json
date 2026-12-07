@@ -1,10 +1,10 @@
 {
-  "_comment": "Example only. Endpoints below are placeholders. Never put tokens in this file: use bearer_env / ${ENV}.",
+  "_comment": "Example only. Endpoints below are placeholders. Never put tokens in this file: use bearer_env / ${ENV}. Expose tools by naming the read-only ones in read_tools (or rely on the server's readOnlyHint). Do not use assume_readonly: it also trusts tools the server forgot to annotate.",
   "servers": {
     "redhat": {
       "url": "https://REDHAT-MCP.example.internal/mcp",
       "bearer_env": "REDHAT_MCP_TOKEN",
-      "assume_readonly": true,
+      "read_tools": ["REPLACE-WITH-READ-ONLY-TOOL-NAMES"],
       "timeout": 30,
       "ca_file": "/etc/pki/ca-trust/source/anchors/internal-ca.pem"
     },

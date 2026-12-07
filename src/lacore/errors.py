@@ -22,6 +22,19 @@ class Reason(enum.Enum):
 RETRYABLE = {Reason.RATE_LIMIT, Reason.OVERLOADED, Reason.TIMEOUT, Reason.NETWORK, Reason.SERVER}
 FALLBACK = {Reason.MODEL_NOT_FOUND, Reason.AUTH}  # try next model in chain (or give up)
 
+# What to do next for each reason. One word per reason; the loop and router keep their own mechanics.
+RECOVERY = {
+    Reason.AUTH: "switch_model", Reason.RATE_LIMIT: "retry_backoff", Reason.OVERLOADED: "retry_backoff",
+    Reason.TIMEOUT: "retry_backoff", Reason.NETWORK: "retry_backoff", Reason.SERVER: "retry_backoff",
+    Reason.CONTEXT_OVERFLOW: "compress", Reason.MODEL_NOT_FOUND: "switch_model",
+    Reason.GRAMMAR_SCHEMA: "fix_request", Reason.BAD_REQUEST: "fix_request", Reason.UNKNOWN: "stop",
+}
+
+
+def recovery_for(reason) -> str:
+    return RECOVERY.get(reason, "stop")
+
+
 _OVERFLOW = re.compile(
     r"context.{0,20}(length|window|size)|maximum context|too many tokens|"
     r"prompt is too long|exceed(s|ed)? (the |its )?(model|context|maximum)|input.{0,20}too long", re.I)

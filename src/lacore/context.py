@@ -118,7 +118,7 @@ SUMMARY_SYSTEM = (
     "paths, versions, numbers, error texts). Record what happened; do not add advice or new claims.")
 
 
-def llm_summarizer(router, role: str = "fast", plan: PlanBoard | None = None, session: str = "default",
+def llm_summarizer(router, role: str = "fast", plan: PlanBoard | None = None, session: str | None = None,
                    max_input_tokens: int = 24000, on_usage: Callable[[dict], None] | None = None
                    ) -> Callable[[list[dict]], str]:
     """A summarizer for AgentLoop(summarizer=...). If the model call fails, a plain extract is used instead so
@@ -133,10 +133,11 @@ def llm_summarizer(router, role: str = "fast", plan: PlanBoard | None = None, se
         try:
             from .goal import side_call                     # goal imports the loop, so not at module level
             ctx = RUN_CONTEXT.get(None)
+            extra = {"cancel": ctx[0]} if ctx and ctx[0] is not None else {}     # wake a retry back-off on cancel
             res = side_call(router, role, [{"role": "system", "content": SUMMARY_SYSTEM},
                                            {"role": "user", "content": f"<history>\n{history}\n</history>"}],
                             ctx[1] if ctx else None, {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0},
-                            temperature=0, max_tokens=2048)
+                            temperature=0, max_tokens=2048, **extra)
             if on_usage:
                 on_usage(res.usage)
             summary = res.content.strip()
@@ -148,6 +149,6 @@ def llm_summarizer(router, role: str = "fast", plan: PlanBoard | None = None, se
             asked = [truncate_to_tokens(content_text(m.get("content")), 120) for m in messages if m.get("role") == "user"]
             summary = (f"[No summary was available; {len(messages)} messages were dropped.]\nEarlier requests:\n"
                        + "\n".join(f"- {a}" for a in asked[-8:]))
-        keep = plan.open_text(session) if plan else ""
+        keep = plan.open_text(session or current_session()) if plan else ""   # None: the running session
         return f"{summary}\n\n{keep}" if keep else summary
     return summarize

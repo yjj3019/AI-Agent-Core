@@ -183,6 +183,7 @@ class AdaptiveResult:
     reasons: list[str]               # why each attempt was escalated
     usage: dict = field(default_factory=dict)   # summed over all attempts
     limits: object = None            # the RunBudget this run used, so resume() keeps charging the same one
+    rejected: bool = False           # the verifier rejected the final answer and no further escalation was possible
 
 
 # Outcomes where a stronger model can plausibly help. Auth/network/budget failures cannot.
@@ -249,7 +250,9 @@ class AdaptiveAgent:
             why.append(f"{tier} -> {nxt}: {'verifier rejected' if rejected else r.stop_reason}")
             tier = nxt
         assert r is not None
-        return AdaptiveResult(r, tiers, why, total, limits)
+        if rejected:
+            why.append(f"{tier}: verifier rejected the final answer; no further escalation")
+        return AdaptiveResult(r, tiers, why, total, limits, rejected=rejected)
 
     def resume(self, result: AdaptiveResult, decisions: dict[str, str], session_id: str | None = None,
                **kw) -> RunResult:

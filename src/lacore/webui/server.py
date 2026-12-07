@@ -492,7 +492,12 @@ def make_handler(app: App):
         def do_POST(self):
             if not self._guard() or not self._authed():
                 return
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._send(400, {"error": "bad Content-Length"})
+            if n < 0:
+                return self._send(400, {"error": "bad Content-Length"})
             if n > MAX_BODY:
                 return self._send(413, {"error": "body too large"})
             try:

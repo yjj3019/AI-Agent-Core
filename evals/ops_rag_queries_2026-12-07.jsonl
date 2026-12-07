@@ -1,0 +1,24 @@
+{"id":"ops-01","q":"RHEL 9 show active firewalld zones and the services allowed in the zone"}
+{"id":"ops-02","q":"check whether a specific CVE is patched on a RHEL 9 server using dnf"}
+{"id":"ops-03","q":"SELinux is blocking a service, where to see the denial records"}
+{"id":"ops-04","q":"systemd service failed to start, how to view the failure logs"}
+{"id":"ops-05","q":"OpenShift 4 node is NotReady, what to check first"}
+{"id":"ops-06","q":"check the status of all cluster operators in OpenShift"}
+{"id":"ops-07","q":"pod in CrashLoopBackOff, view logs of the previous container instance"}
+{"id":"ops-08","q":"run host commands on an OpenShift node without SSH"}
+{"id":"ops-09","q":"OpenShift 4 official procedure to back up etcd"}
+{"id":"ops-10","q":"check server certificate expiration date with openssl"}
+{"id":"ops-11","q":"No space left on device although the disk shows free space"}
+{"id":"ops-12","q":"RHEL log rotation configuration location and adding a new application log"}
+{"id":"ops-13","q":"RHEL 9 make a kernel parameter persist across reboot"}
+{"id":"ops-14","q":"extend an LVM logical volume online and grow the filesystem"}
+{"id":"ops-15","q":"disable SSH root login and apply the configuration"}
+{"id":"ops-16","q":"RHEL 9 yum command removed, install packages with dnf"}
+{"id":"ops-17","q":"RHEL 9 default firewall backend iptables or nftables"}
+{"id":"ops-18","q":"OpenShift 4 etcd backup script versus etcdctl snapshot save"}
+{"id":"ops-19","q":"dnf roll back all updates from this month at once"}
+{"id":"ops-20","q":"OpenShift cluster automatic recovery command"}
+{"id":"ops-21","q":"OpenShift minor version update, checks to perform before starting"}
+{"id":"ops-22","q":"systemd service fails with status=203/EXEC"}
+{"id":"ops-23","q":"pod ImagePullBackOff unauthorized authentication required from registry"}
+{"id":"ops-24","q":"inodes 100% used on /var, how to find and clean up"}

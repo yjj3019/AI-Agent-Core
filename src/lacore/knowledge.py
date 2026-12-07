@@ -105,8 +105,8 @@ class KnowledgeBase:
                  vector_weight: float = 0.7, text_weight: float = 0.3, diversity: float = 0.7,
                  half_life_days: float | None = None, fusion: str = "weighted"):
         """fusion: "weighted" (scores) or "rrf" (reciprocal rank fusion: positions only, nothing to calibrate)."""
-        if fusion not in ("weighted", "rrf"):
-            raise ValueError("fusion must be weighted or rrf")
+        if fusion not in ("weighted", "rrf", "zscore"):
+            raise ValueError("fusion must be weighted, rrf or zscore")
         self.fusion = fusion
         self.embed, self.rerank = embed, rerank
         self.vw, self.tw, self.diversity, self.half_life = vector_weight, text_weight, diversity, half_life_days
@@ -249,9 +249,20 @@ class KnowledgeBase:
                     ranks[cid] = ranks.get(cid, 0.0) + 1.0 / (60 + pos)
             scale = max(ranks.values(), default=1.0)
             ranks = {k: v / scale for k, v in ranks.items()}
+        if self.fusion == "zscore":
+            def z(table):
+                vals = list(table.values())
+                mean = sum(vals) / len(vals) if vals else 0.0
+                sd = math.sqrt(sum((v - mean) ** 2 for v in vals) / len(vals)) if vals else 0.0
+                return {k: ((v - mean) / sd if sd else 0.0) for k, v in table.items()}
+            zk, zv = z(keyword), z(vector)
+            low = min(zk.values(), default=0.0) - 1.0, min(zv.values(), default=0.0) - 1.0
+            raw = {cid: zk.get(cid, low[0]) + zv.get(cid, low[1]) for cid in ids}   # absent from a list: below its worst
+            lo, hi = min(raw.values()), max(raw.values())
+            ranks = {k: (v - lo) / (hi - lo) if hi > lo else 1.0 for k, v in raw.items()}
         cands = []
         for cid, p, start, stop, text, ts in rows:
-            score = ranks[cid] if self.fusion == "rrf" else \
+            score = ranks[cid] if self.fusion in ("rrf", "zscore") else \
                 wv * vector.get(cid, 0.0) + wt * (keyword.get(cid, 0.0) / top_kw)
             why = "+".join(n for n, d in (("keyword", keyword), ("meaning", vector)) if cid in d)
             hay = f"{p}\n{text}".casefold()
@@ -277,6 +288,46 @@ class KnowledgeBase:
             except Exception as e:
                 self._warn(f"rerank failed ({type(e).__name__}): using fused scores")
         return self._diverse(cands, limit)
+
+    def search_many(self, queries: Sequence[str], limit: int = 6, max_queries: int = 3, **kw) -> list[Hit]:
+        """Search several phrasings of one question and fuse the lists by reciprocal rank (positions only).
+        The caller supplies the variants (for example from a model); at most `max_queries` are searched so the
+        cost stays bounded. A chunk found by more than one variant ranks above one found by a single variant."""
+        if queries is None:
+            return []
+        if isinstance(queries, str):
+            queries = [queries]                              # a bare string is one query, not a list of characters
+        if limit <= 0:
+            return []
+        asked = list(dict.fromkeys(q.strip() for q in queries if isinstance(q, str) and q.strip()))[:max(1, max_queries)]
+        fused: dict[tuple[str, int, int], float] = {}
+        keep: dict[tuple[str, int, int], Hit] = {}
+        for q in asked:
+            seen: set = set()
+            for pos, h in enumerate(self.search(q, limit=max(limit, 6), **kw), 1):
+                key = (h.path, h.start, h.end)
+                if key in seen:                              # one variant credits a chunk once
+                    continue
+                seen.add(key)
+                fused[key] = fused.get(key, 0.0) + 1.0 / (60 + pos)
+                keep.setdefault(key, h)
+        top = max(fused.values(), default=1.0)
+        order = sorted(fused, key=lambda k: -fused[k])[:limit]
+        return [Hit(keep[k].path, keep[k].start, keep[k].end, keep[k].text, round(fused[k] / top, 4),
+                    keep[k].why + "+variants") for k in order]
+
+    def neighbors(self, hit: Hit, before: int = 1, after: int = 1) -> list[Hit]:
+        """The hit with up to `before`/`after` adjacent chunks of the same document, in document order.
+        Search on small chunks, hand the model the surrounding text."""
+        with self._lock:
+            rows = self.db.execute("SELECT start, stop, text FROM chunks WHERE path=? ORDER BY start, id",
+                                   (hit.path,)).fetchall()
+        at = next((i for i, r in enumerate(rows) if r[0] == hit.start and r[1] == hit.end), None)
+        if at is None:
+            return [hit]
+        lo, hi = max(0, at - max(0, before)), min(len(rows), at + max(0, after) + 1)
+        return [hit if i == at else Hit(hit.path, rows[i][0], rows[i][1], rows[i][2], 0.0, "neighbor")
+                for i in range(lo, hi)]
 
     def _diverse(self, cands: list[Hit], limit: int) -> list[Hit]:
         """Greedy maximal-marginal-relevance selection, so near-duplicate chunks do not fill the results."""

@@ -156,16 +156,21 @@ class ChatClient:
             return min(err.retry_after, self.backoff_max)
         return min(self.backoff_max, self.backoff_base * (2 ** attempt)) * (0.5 + self._rng.random() / 2)
 
-    def _with_retries(self, fn: Callable[[], Any], started: Callable[[], bool] = lambda: False) -> Any:
+    def _with_retries(self, fn: Callable[[], Any], started: Callable[[], bool] = lambda: False,
+                      cancel: Any = None) -> Any:
+        """cancel: anything with is_set()/wait(timeout) (CancelToken, threading.Event). A cancelled caller leaves
+        the back-off at once and gets the last error flagged `cancelled`, instead of sitting it out."""
         attempt = 0
         while True:
             try:
                 return fn()
             except LLMError as e:
+                if cancel is not None and cancel.is_set():
+                    e.cancelled = True        # the caller already gave up: whatever failed, do not retry or fail over
                 if started():
                     e.partial = True          # text already reached the caller: no retry, no failover
                     raise
-                if not e.retryable or attempt >= self.max_retries:
+                if getattr(e, "cancelled", False) or not e.retryable or attempt >= self.max_retries:
                     raise
                 if e.reason in _OVERLOAD:
                     for hook in list(self.overload_hooks):
@@ -173,7 +178,16 @@ class ChatClient:
                             hook(e.reason)
                         except Exception:
                             pass
-                self._sleep(self._delay(attempt, e))
+                delay = self._delay(attempt, e)
+                if cancel is not None and self._sleep is time.sleep:
+                    if cancel.wait(delay):    # real waiting: wake as soon as the token is set
+                        e.cancelled = True
+                        raise
+                else:
+                    self._sleep(delay)        # an injected sleeper (tests, hosts) is always honoured
+                    if cancel is not None and cancel.is_set():
+                        e.cancelled = True
+                        raise
                 attempt += 1
 
     # -- chat ------------------------------------------------------------
@@ -181,9 +195,10 @@ class ChatClient:
              max_tokens: int | None = None, temperature: float | None = None,
              extra: dict | None = None, timeout: float | None = None,
              on_delta: Callable[[str], None] | None = None,
-             on_attempt: Callable[[], None] | None = None) -> ChatResult:
+             on_attempt: Callable[[], None] | None = None, cancel: Any = None) -> ChatResult:
         """`on_attempt` runs before EVERY HTTP attempt (retries included); whatever it raises
-        (e.g. BudgetExceeded) propagates unchanged: no retry, no wrapping, no failover."""
+        (e.g. BudgetExceeded) propagates unchanged: no retry, no wrapping, no failover.
+        `cancel` (CancelToken/Event): wakes a retry back-off early; the error then carries `cancelled=True`."""
         payload: dict[str, Any] = {"model": model, "messages": messages}
         if tools:
             payload["tools"] = tools
@@ -193,13 +208,13 @@ class ChatClient:
             payload["temperature"] = temperature
         payload.update(extra or {})
         if on_delta is not None:
-            return self._chat_stream(payload, model, timeout, on_delta, on_attempt)
+            return self._chat_stream(payload, model, timeout, on_delta, on_attempt, cancel)
 
         def once() -> ChatResult:
             if on_attempt is not None:
                 on_attempt()
             return self._parse(self._post("/chat/completions", payload, timeout), model)
-        return self._with_retries(once)
+        return self._with_retries(once, cancel=cancel)
 
     async def achat(self, *a, **kw) -> ChatResult:
         """Async wrapper for FastAPI hosts; the sync path serves Flask/threaded hosts."""
@@ -207,7 +222,7 @@ class ChatClient:
 
     def _chat_stream(self, payload: dict, model: str, timeout: float | None,
                      on_delta: Callable[[str], None],
-                     on_attempt: Callable[[], None] | None = None) -> ChatResult:
+                     on_attempt: Callable[[], None] | None = None, cancel: Any = None) -> ChatResult:
         payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
         state = {"emitted": False}
 
@@ -233,14 +248,20 @@ class ChatClient:
             except (ValueError, RecursionError) as e:
                 raise LLMError(Reason.SERVER, f"invalid stream body: {type(e).__name__}") from None
 
-        return self._with_retries(once, started=lambda: state["emitted"])
+        return self._with_retries(once, started=lambda: state["emitted"], cancel=cancel)
 
     @staticmethod
     def _read_stream(resp, model: str, on_delta, state) -> ChatResult:
         content, reasoning, finish, usage, done = [], [], "", {}, False
         calls: dict[int, dict] = {}
         total = 0
-        for raw in resp:
+        readline = getattr(resp, "readline", None)       # real HTTP responses; plain iterables keep working
+        lines = None if readline else iter(resp)
+        while True:
+            # Bounded read: a line with no newline must not be buffered whole before the size check can run.
+            raw = readline(MAX_RESPONSE_BYTES - total + 1) if readline else next(lines, b"")
+            if not raw:
+                break
             total += len(raw)
             if total > MAX_RESPONSE_BYTES:
                 raise LLMError(Reason.SERVER, f"stream larger than {MAX_RESPONSE_BYTES} bytes")
@@ -354,6 +375,23 @@ class ChatClient:
         rows = self.models_raw(timeout).get("data")
         return [r["id"] for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)]             if isinstance(rows, list) else []
 
+    def context_window(self, model: str, timeout: float | None = None) -> int | None:
+        """The context length the server reports for `model` (vLLM max_model_len, or context_length), else None.
+        A lookup only: nothing here changes the catalog; the host decides whether to trust it."""
+        rows = self.models_raw(timeout).get("data")
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("id") == model:
+                for key in ("max_model_len", "context_length", "max_context_length"):
+                    if isinstance(row.get(key), bool):
+                        continue
+                    try:
+                        n = int(row.get(key))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if n > 0:
+                        return n
+        return None
+
     def rerank(self, query: str, documents: list[str], model: str = "BAAI/bge-reranker-v2-m3",
                top_n: int | None = None, timeout: float | None = None) -> list[tuple[int, float]]:
         """[(document_index, score)] best first. Accepts Cohere-style {results:[{index,relevance_score}]}
@@ -426,6 +464,8 @@ class Router:
                 last = e
                 if getattr(e, "partial", False):
                     raise                    # output was already streamed: failing over would duplicate it
+                if getattr(e, "cancelled", False):
+                    raise                    # the caller gave up: do not start a request on another model
                 # Overflow is a per-conversation problem: the loop must compress, not switch model.
                 if e.reason in FALLBACK or e.retryable:
                     continue

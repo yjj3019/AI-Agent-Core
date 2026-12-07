@@ -396,6 +396,11 @@ $("b_go").onclick = async () => {
       const out = r.fake_server ? [banner("warn", "가짜 서버 결과입니다. 품질 근거가 아닙니다.")] : [];
       out.push(h("table", {}, h("tr", {}, ...["방식", "통과/채점", "오류", "호출", "토큰", "초"].map(t => h("th", {}, t))), ...r.reports.map(p => { const s = p.summary; return h("tr", {}, h("td", {}, p.label), h("td", {}, `${s.passed}/${s.scored}`), h("td", {}, s.errors), h("td", {}, s.calls), h("td", {}, s.tokens), h("td", {}, s.seconds)); })));
       r.comparisons.forEach((c, i) => out.push(h("div", {class: "mono"}, `${r.reports[i + 1].label} vs ${r.reports[0].label}: 새로 맞힘 ${c.wins.length}, 새로 틀림 ${c.losses.length}, p=${c.p_value} → ${c.adopt ? "채택 가능" : "채택 근거 부족"}`)));
+      r.comparisons.forEach((c, i) => { const w = (c.warnings || []).slice();
+        if ((c.dropped || []).length) w.push(`한쪽에만 점수가 있는 케이스 ${c.dropped.length}건: ${c.dropped.join(", ")}`);
+        if ((c.unscored || []).length) w.push(`양쪽 모두 판정이 없는 케이스 ${c.unscored.length}건: ${c.unscored.join(", ")}`);
+        w.forEach(t => out.push(banner("warn", `${r.reports[i + 1].label}: ${t}`))); });
+      r.reports.forEach(p => { const o = p.summary.outcomes; if (o) out.push(h("div", {class: "mono"}, `${p.label} 결과 분류(분모 ${p.summary.denominator}): ` + Object.entries(o).map(([k, v]) => `${k} ${v}`).join(", "))); });
       if (r.cancelled) out.push(banner("warn", "중단되었습니다."));
       $("b_out").replaceChildren(...out); }
   } catch (e) { $("b_out").replaceChildren(banner("bad", e.message)); }

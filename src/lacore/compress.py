@@ -57,6 +57,28 @@ def _merge_adjacent_users(msgs: list[dict]) -> list[dict]:
     return out
 
 
+_NOTICES = ("Your previous tool call", "Iteration limit reached", "A check of your answer", "Why it is not finished")
+_PIN = "Latest request (verbatim): "
+
+
+def _live_question(middle: list[dict]) -> str | None:
+    """The question the run is answering, if it sits in the span about to be summarized. Tool results, earlier
+    summaries and the loop's own notices are not questions. A question already pinned into an earlier summary is
+    carried forward, so repeated compression keeps it."""
+    for m in reversed(middle):
+        c = m.get("content")
+        text = content_text(c) if isinstance(c, list) else c
+        if m.get("role") != "user" or not isinstance(text, str) or _is_tool_output(m):
+            continue
+        if SUMMARY_LABEL in text:
+            at = text.rfind(_PIN)
+            return text[at + len(_PIN):].strip() or None if at >= 0 else None
+        if text.startswith(_NOTICES) or not text.strip():
+            continue
+        return text.strip()
+    return None
+
+
 def _flat(m: dict) -> dict:
     """Summarizer input should be text, even for multimodal turns."""
     if isinstance(m.get("content"), list):
@@ -100,6 +122,9 @@ def compress(messages: list[dict], target_tokens: int, keep_head: int = 2, keep_
         if summary is None:                              # the host summarizer failed: drop the middle instead
             summary = f"[{tail - head} earlier messages were dropped to fit the context window]"
         text = SUMMARY_LABEL + summary
+        pinned = _live_question(out[head:tail])
+        if pinned:
+            text += "\n\n" + _PIN + truncate_to_tokens(pinned, 2000)
         # Keep strict role alternation: fold into the preceding user message when there is one.
         if head > 0 and out[head - 1].get("role") == "user" and isinstance(out[head - 1].get("content"), str):
             merged = dict(out[head - 1])

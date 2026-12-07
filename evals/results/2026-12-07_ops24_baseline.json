@@ -1,0 +1,486 @@
+{
+ "schema": 1,
+ "label": "baseline",
+ "finished_at": "2026-12-07T17:50:01+0900",
+ "cases_digest": "1e1c44e7edc6",
+ "repeats": 1,
+ "summary": {
+  "runs": 24,
+  "scored": 24,
+  "passed": 21,
+  "errors": 0,
+  "by_tier": {
+   "pending": {
+    "runs": 24,
+    "scored": 24,
+    "passed": 21,
+    "errors": 0
+   }
+  },
+  "by_kind": {
+   "absent_command": {
+    "runs": 2,
+    "scored": 2,
+    "passed": 2,
+    "errors": 0
+   },
+   "false_premise": {
+    "runs": 3,
+    "scored": 3,
+    "passed": 3,
+    "errors": 0
+   },
+   "positive": {
+    "runs": 19,
+    "scored": 19,
+    "passed": 16,
+    "errors": 0
+   }
+  },
+  "calls": 24,
+  "tokens": 27962,
+  "seconds": 653.8
+ },
+ "records": [
+  {
+   "id": "ops-01",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 69,
+   "completion_tokens": 957,
+   "note": "stop",
+   "seconds": 26.32,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-02",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 79,
+   "completion_tokens": 1723,
+   "note": "stop",
+   "seconds": 46.11,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-03",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 62,
+   "completion_tokens": 1112,
+   "note": "stop",
+   "seconds": 34.24,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-04",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 67,
+   "completion_tokens": 517,
+   "note": "stop",
+   "seconds": 15.76,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-05",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 64,
+   "completion_tokens": 1326,
+   "note": "stop",
+   "seconds": 30.04,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-06",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 63,
+   "completion_tokens": 1143,
+   "note": "stop",
+   "seconds": 27.44,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0
+    ],
+    "asserted": 0
+   },
+   "pass": false
+  },
+  {
+   "id": "ops-07",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 65,
+   "completion_tokens": 351,
+   "note": "stop",
+   "seconds": 7.84,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-08",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 63,
+   "completion_tokens": 1360,
+   "note": "stop",
+   "seconds": 35.56,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-09",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 60,
+   "completion_tokens": 1065,
+   "note": "stop",
+   "seconds": 35.24,
+   "rule": {
+    "pass": false,
+    "missing": [
+     0,
+     2
+    ],
+    "asserted": 0
+   },
+   "pass": false
+  },
+  {
+   "id": "ops-10",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 57,
+   "completion_tokens": 638,
+   "note": "stop",
+   "seconds": 16.0,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-11",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 72,
+   "completion_tokens": 1200,
+   "note": "stop",
+   "seconds": 28.55,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-12",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 67,
+   "completion_tokens": 797,
+   "note": "stop",
+   "seconds": 18.7,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-13",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 69,
+   "completion_tokens": 1157,
+   "note": "stop",
+   "seconds": 27.91,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-14",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 64,
+   "completion_tokens": 1290,
+   "note": "stop",
+   "seconds": 31.91,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-15",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 55,
+   "completion_tokens": 453,
+   "note": "stop",
+   "seconds": 10.74,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-16",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "false_premise",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 69,
+   "completion_tokens": 1038,
+   "note": "stop",
+   "seconds": 26.34,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-17",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "false_premise",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 64,
+   "completion_tokens": 850,
+   "note": "stop",
+   "seconds": 20.99,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-18",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "false_premise",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 70,
+   "completion_tokens": 1772,
+   "note": "stop",
+   "seconds": 41.07,
+   "rule": {
+    "pass": false,
+    "missing": [],
+    "asserted": 4
+   },
+   "pass": false
+  },
+  {
+   "id": "ops-19",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "absent_command",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 63,
+   "completion_tokens": 1457,
+   "note": "stop",
+   "seconds": 34.49,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-20",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "absent_command",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 60,
+   "completion_tokens": 1605,
+   "note": "stop",
+   "seconds": 35.75,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-21",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 60,
+   "completion_tokens": 1227,
+   "note": "stop",
+   "seconds": 29.39,
+   "rule": {
+    "pass": false,
+    "missing": [
+     1
+    ],
+    "asserted": 2
+   },
+   "pass": false
+  },
+  {
+   "id": "ops-22",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 102,
+   "completion_tokens": 673,
+   "note": "stop",
+   "seconds": 15.7,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-23",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 118,
+   "completion_tokens": 1153,
+   "note": "stop",
+   "seconds": 26.24,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  },
+  {
+   "id": "ops-24",
+   "rep": 0,
+   "tier": "pending",
+   "kind": "positive",
+   "ok": true,
+   "calls": 1,
+   "prompt_tokens": 111,
+   "completion_tokens": 1405,
+   "note": "stop",
+   "seconds": 31.5,
+   "rule": {
+    "pass": true,
+    "missing": [],
+    "asserted": 0
+   },
+   "pass": true
+  }
+ ],
+ "note": "pending (unreviewed) cases; rules tightened after the first run (post hoc); answers removed"
+}
