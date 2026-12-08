@@ -175,6 +175,7 @@ _PROMPT = re.compile(r"^\s*(?:\[[^\]\n]*\]\s*[#$]|[\w.@:~/-]*[#$>])\s+")
 _LEAD = re.compile(r"^(?:(?:sudo|do|then|exec|echo|time|nohup)\s+(?:-u\s+\S+\s+)?|watch(?:\s+-\w+\s+\S+)*\s+|ssh\s+\S+\s+|"
                    r"sh\s+-c\s+|[A-Za-z_]\w*=\S*\s+|chroot\s+\S+\s+|[\"'(]+)+")
 _HANGUL_ANY = re.compile(r"[가-힣]")
+_SHELL_LANGS = ("", "sh", "bash", "shell", "console", "zsh", "shell-session", "terminal")
 
 
 def _denies(clause: str) -> bool:
@@ -195,19 +196,40 @@ def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?。])\s+|\n+", text or "") if s.strip()]
 
 
-def _command_tokens(line: str) -> list[Token]:
+# Everyday tools that are not worth checking against the evidence; any OTHER first word of a shell line is an
+# "unknown binary" claim under strict=True ("kubeadm init", "ufw allow").
+_COMMON = frozenset((
+    "cat ls cd echo grep egrep awk sed head tail cp mv rm mkdir rmdir chmod chown chgrp tar gzip gunzip zip unzip find "
+    "sort uniq wc cut tr xargs tee diff ps kill pkill df du free top htop vi vim nano less more touch ln date sleep "
+    "export source set unset env printf test read exit if then else elif fi for do done while until case esac function "
+    "return true false wget ssh scp rsync sudo su id whoami hostname uname dmesg python python3 pip pip3 git make docker "
+    "bash sh zsh stat file which whereis type alias history watch timeout nohup basename dirname realpath readlink "
+    "base64 jq yq column nl od hexdump strings lsof netstat dig nslookup ping traceroute telnet nc tcpdump pwd "
+    "umount blkid fdisk reboot shutdown logout clear eval exec trap wait yes seq expr bc cmp comm paste "
+    "split install groupadd useradd usermod passwd crontab at nice renice ulimit sysctl modprobe lsmod uptime vmstat "
+    "iostat sar mpstat").split())
+
+
+def _segments(line: str, strict: bool = False, shellish: bool = False) -> list[tuple[str, list[str], int]]:
+    """(phrase, words, index of the first operand) for every command in a shell line."""
     line = line.rstrip()
     if line.lstrip().startswith("#!"):                   # shebang, not a command
         return []
     line = re.sub(r"\\\s*$", "", line)
     if line.lstrip().startswith("#") and _HANGUL_ANY.search(line):        # a Korean comment, not a root prompt
         return []
+    prompted = bool(_PROMPT.match(line))
     line = _PROMPT.sub("", line.strip(), count=1)
     out = []
     for seg in _SEG.split(line):
         seg = _LEAD.sub("", seg.strip())
         words = seg.split()
-        if not words or words[0] not in _BINARIES:
+        if not words:
+            continue
+        if words[0] not in _BINARIES:
+            if (strict and (shellish or prompted) and words[0] not in _COMMON and len(words) > 1
+                    and re.fullmatch(r"[a-z][a-z0-9_-]{1,30}", words[0]) and re.match(r"-|[a-z]", words[1])):
+                out.append((words[0], words, 1))             # unknown binary: the name alone is the claim
             continue
         i = 1
         while i < len(words) and words[i].startswith("-"):        # options before the verb: oc -n ns get pods
@@ -223,11 +245,15 @@ def _command_tokens(line: str) -> list[Token]:
                 depth = taken + 2
             taken += 1
             i += 1
-        out.append(Token("command", " ".join(phrase)))
+        out.append((" ".join(phrase), words, i))
     return out
 
 
-def extract_tokens(text: str) -> list[Token]:
+def _command_tokens(line: str, strict: bool = False, shellish: bool = False) -> list[Token]:
+    return [Token("binary" if p == w[0] and w[0] not in _BINARIES else "command", p) for p, w, _ in _segments(line, strict, shellish)]
+
+
+def extract_tokens(text: str, strict: bool = False) -> list[Token]:
     """Commands (from code spans, fenced blocks and bold text, so ordinary prose does not count), flags, paths and
     versions the text asserts. A clause that denies the command ("존재하지 않습니다", "does not exist") is skipped, the
     rest of its sentence is not ("없습니다만 `oc adm upgrade` 를 쓰세요" still asserts that command)."""
@@ -238,7 +264,7 @@ def extract_tokens(text: str) -> list[Token]:
         if lang in ("yaml", "yml", "json", "xml", "ini", "toml"):
             continue
         for line in block.splitlines():
-            out += _command_tokens(line)
+            out += _command_tokens(line, strict, lang in _SHELL_LANGS)
     prose = _FENCE.sub("\n", text)
     for sent in _sentences(prose):
         for clause in _clauses(sent):
@@ -292,17 +318,73 @@ def _present(tok: Token, hay: str) -> bool:
             return re.search(rf"(?:rhel|linux|버전|version|/)\s*{re.escape(t)}(?![\d])", hay) is not None
         return re.search(rf"(?<![\d.]){re.escape(t)}(?!\d)", hay) is not None      # 4.14 is in 4.14.10; 4.2 is not in 4.20
     words = _FLAGS_BETWEEN.join(re.escape(w) for w in t.split())                    # options may sit between words
+    if tok.kind == "path" and t.endswith(".service"):                               # `systemctl restart chronyd` names it
+        words = words[:-len(re.escape(".service"))] + r"(?:\.service)?"
     return re.search(rf"(?<![\w-]){words}(?![\w-])", hay, re.A) is not None
 
 
-def unsupported_tokens(answer: str, question: str, evidence: Evidence) -> list[Token]:
+def unsupported_tokens(answer: str, question: str, evidence: Evidence, strict: bool = False) -> list[Token]:
     """Tokens the answer asserts that appear neither in the question nor anywhere in the evidence.
     Matching is contiguous and boundary-aware: 'oc adm upgrade' does not support 'oc adm backup', '4.20' does
     not support '4.2'. The `[path:a-b] (why)` header of a retrieved hit is not evidence. Empty evidence supports
     nothing."""
     hay = _norm(clean_evidence("\n".join(_HEADER.sub("", str(t or "")) for _, t in evidence)))
     asked = _norm(question)
-    return [t for t in extract_tokens(answer) if not _present(t, asked) and not _present(t, hay)]
+    return [t for t in extract_tokens(answer, strict) if not _present(t, asked) and not _present(t, hay)]
+
+
+# --- soft claims (strict mode): reported as warnings, they never fail a gate unless the caller asks for that
+_NUMVAL = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(%|ms|초|분|시간|일|대|Gbps|Mbps|GiB|MiB|GB|MB|Gi|Mi|개|회|replicas?|seconds?|minutes?|hours?)"
+                     r"(?![\w])", re.I | re.A)
+
+
+def _command_flags(text: str) -> list[tuple[str, str]]:
+    """(command phrase, long flag) pairs the text writes on one command line (fences and code spans)."""
+    text = re.sub(r"\\r?\n[ \t]*", " ", text or "")
+    lines = []
+    for m in _FENCE.finditer(text):
+        if m.group(1).strip().lower() not in ("yaml", "yml", "json", "xml", "ini", "toml"):
+            lines += m.group(2).splitlines()
+    lines += [m.group(1) for m in _CODE.finditer(_FENCE.sub("\n", text))]
+    out = []
+    for ln in lines:
+        for phrase, words, _ in _segments(ln):
+            out += [(phrase, f) for w in words for f in [w.split("=")[0]] if _LONGFLAG.fullmatch(f)]
+    return list(dict.fromkeys(out))
+
+
+def _together(cmd: Token, flag: Token, item: str) -> bool:
+    """The flag and the command phrase sit in the same sentence or line of one retrieved item."""
+    for part in re.split(r"\n|(?<=[.!?])\s", item):
+        if _present(flag, part) and _present(cmd, part):
+            return True
+    return False
+
+
+def soft_warnings(answer: str, question: str, evidence: Evidence) -> list[dict]:
+    """Claims that are probably wrong but too often legitimate to fail an answer for:
+    - flag_binding: the command and the flag each occur in the evidence, never together in one retrieved item
+      ("oc get pods --force": the flag belongs to `oc delete`);
+    - number: a value with a unit ("300초", "3 replicas") that neither the question nor any evidence contains."""
+    items = [_norm(clean_evidence(_HEADER.sub("", str(x or "")))) for _, x in evidence]
+    hay, asked = " ".join(items), _norm(question)
+    out: list[dict] = []
+    for phrase, flag in _command_flags(answer):
+        tc, tf = Token("command", phrase), Token("flag", flag)
+        if not _present(tc, hay) or not _present(tf, hay) or _present(tf, asked):
+            continue                                       # missing on its own: unsupported_tokens already reports it
+        if not any(_together(tc, tf, it) for it in items):
+            out.append({"kind": "flag_binding", "text": f"{phrase} {flag}"})
+    for m in _NUMVAL.finditer(_FENCE.sub("\n", answer or "")):
+        n = m.group(1)
+        if not re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", hay) and not re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", asked):
+            out.append({"kind": "number", "text": m.group(0).strip()})
+    seen, uniq = set(), []
+    for w in out:
+        if (w["kind"], w["text"]) not in seen:
+            seen.add((w["kind"], w["text"]))
+            uniq.append(w)
+    return uniq
 
 
 # ----------------------------------------------------------------------------- citations
@@ -378,6 +460,8 @@ def scope_mismatch(question: str, evidence: Evidence) -> list[dict]:
     asked: dict[str, set[str]] = {}
     for prod, ver in scope_of(question):
         asked.setdefault(prod, set()).add(ver)
+    if "ocp" in asked:                       # "OCP 4.14에서 4.15로": a bare 4.x next to a named OCP version is asked too
+        asked["ocp"] |= set(re.findall(r"(?<![\d.])([45]\.\d{1,2})(?![\d.])", question or ""))
     out = []
     for eid, text in evidence:
         found = scope_of(_HEADER.sub("", str(text or "")))
@@ -396,11 +480,12 @@ _ABSTAIN = re.compile(r"출처에서 찾지 못|근거를 (?:찾|확인)(?:지 �
                       r"not found in the (?:sources|documents|provided)|cannot be confirmed|no (?:source|evidence)", re.I)
 
 
-def coverage_report(answer: str, question: str, evidence: Evidence, require_citations: bool = False) -> dict:
+def coverage_report(answer: str, question: str, evidence: Evidence, require_citations: bool = False,
+                    strict: bool = False) -> dict:
     """status: grounded | partial | abstained | unchecked. 'unchecked' = the answer asserts commands/paths/flags/
     versions but there is no evidence at all to check them against."""
-    toks = extract_tokens(answer)
-    bad = unsupported_tokens(answer, question, evidence)
+    toks = extract_tokens(answer, strict)
+    bad = unsupported_tokens(answer, question, evidence, strict)
     cites = check_citations(answer, evidence, require=require_citations)
     scope = scope_mismatch(question, evidence)
     if _ABSTAIN.search(answer or "") and not bad and cites.ok:
@@ -411,9 +496,12 @@ def coverage_report(answer: str, question: str, evidence: Evidence, require_cita
         status = "partial"
     else:
         status = "grounded"
-    return {"status": status, "tokens": len(toks), "unsupported": [t.__dict__ for t in bad],
-            "citations": {"missing": cites.missing_ids, "uncited": cites.uncited, "quote_misses": cites.quote_misses},
-            "scope": scope}
+    rep = {"status": status, "tokens": len(toks), "unsupported": [t.__dict__ for t in bad],
+           "citations": {"missing": cites.missing_ids, "uncited": cites.uncited, "quote_misses": cites.quote_misses},
+           "scope": scope}
+    if strict:
+        rep["warnings"] = soft_warnings(answer, question, evidence) if evidence else []
+    return rep
 
 
 def _question_of(messages: list[dict]) -> str:
@@ -431,18 +519,21 @@ def _question_of(messages: list[dict]) -> str:
 
 def support_gate(require_citations: bool = False, when_empty: str = "fail", ledger: EvidenceLedger | None = None,
                  evidence_from: Callable[[list[dict]], Evidence] | None = None, session: str | None = "default",
-                 question: str | None = None):
+                 question: str | None = None, strict: bool = False, warnings_fail: bool = False):
     """A GoalLoop / VerifiedAgent gate (session= must match the loop's session id, "goal" for GoalLoop). Fails an answer that asserts commands, flags, paths or versions the retrieved
     evidence does not contain (feedback names them), cites labels that resolve to nothing, or quotes text its cited
     source lacks. when_empty="fail": an answer with such claims and NO evidence at all fails (it should retrieve or
-    say it could not confirm); "pass" lets it through. An answer that states it found nothing passes."""
+    say it could not confirm); "pass" lets it through. An answer that states it found nothing passes.
+    strict=True also checks unknown binaries in shell blocks (hard) and reports flag-to-command binding and unit
+    values as rep["warnings"]; those fail the answer only with warnings_fail=True."""
     from .goal import GateResult
 
     def gate(answer: str, result) -> "GateResult":
         evidence = (evidence_from or (lambda ms: evidence_items(ms, ledger, session)))(result.messages)
         rep = coverage_report(answer, question if question is not None else _question_of(result.messages), evidence,
-                              require_citations)
-        if rep["status"] in ("grounded", "abstained"):
+                              require_citations, strict)
+        warn = rep.get("warnings") or []
+        if rep["status"] in ("grounded", "abstained") and not (warn and warnings_fail):
             return GateResult(True, "", "support")
         if rep["status"] == "unchecked":
             if when_empty == "pass":
@@ -450,6 +541,8 @@ def support_gate(require_citations: bool = False, when_empty: str = "fail", ledg
             return GateResult(False, "No source was consulted, yet the answer states commands, paths, flags or versions. "
                                      "Look them up with a tool, or say plainly that they are unverified.", "support")
         why = []
+        if warn and warnings_fail:
+            why.append("unverified: " + ", ".join(f"`{w['text']}` ({w['kind']})" for w in warn[:6]))
         if rep["unsupported"]:
             why.append("not found in any retrieved source: " + ", ".join(f"`{t['text']}`" for t in rep["unsupported"][:8]))
         c = rep["citations"]
