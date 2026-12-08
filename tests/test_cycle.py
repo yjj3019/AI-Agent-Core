@@ -73,3 +73,26 @@ class Cycle(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Canonical(unittest.TestCase):
+    def _loop(self, *replies):
+        r = ToolRegistry()
+        r.register(ToolSpec("t", "t", {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}},
+                            lambda **kw: "same", readonly=True, kind="read"))
+        r.register(ToolSpec("u", "u", {"type": "object", "properties": {}}, lambda: "other", readonly=True, kind="read"))
+        return AgentLoop(Script(*replies), r, max_cycles=2, max_repeats=0)
+
+    def test_argument_key_order_does_not_hide_a_cycle(self):
+        a, b = {"tool": "t", "args": {"x": 1, "y": 2}}, {"tool": "t", "args": {"y": 2, "x": 1}}
+        u = {"tool": "u"}
+        r = self._loop(*[a, u, b, u] * 5, "done").run("go")
+        self.assertEqual(r.stop_reason, "tool_cycle")
+
+    def test_a_second_cycle_after_a_break_is_nudged_again(self):
+        loop = self._loop(*[{"tool": "t", "args": {"x": 1}}, {"tool": "u"}] * 2,     # first cycle: nudged
+                          {"tool": "t", "args": {"x": 9}},                                # breaks it
+                          *[{"tool": "t", "args": {"x": 2}}, {"tool": "u"}] * 2, "done")  # second cycle: nudged again
+        r = loop.run("go")
+        notes = [m for m in r.messages if "short sequence of calls" in str(m.get("content"))]
+        self.assertEqual(len(notes), 2)

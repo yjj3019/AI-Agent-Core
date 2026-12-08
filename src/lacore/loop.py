@@ -461,7 +461,9 @@ class AgentLoop:
                     self._repeated(st, calls, before, 24 if not self.max_cycles else max(24, 6 * self.max_cycles),
                                    bool(self.max_repeats)) >= self.max_repeats > 0):
                 return self._done(st, "Stopped: the same tool call kept returning the same result.", "tool_repeat")
-            if self.max_cycles and (n := self._cycle_reps(st)) >= self.max_cycles:
+            if self.max_cycles and (n := self._cycle_reps(st)) < self.max_cycles:
+                st.cycled = False                # the cycle broke: a later, different one is nudged again
+            if self.max_cycles and n >= self.max_cycles:
                 if n >= 2 * self.max_cycles:
                     return self._done(st, "Stopped: the model kept alternating between the same tool calls.", "tool_cycle")
                 if not st.cycled:
@@ -495,8 +497,13 @@ class AgentLoop:
         new = st.msgs[before:]
         results = [re.sub(r"<tool_result id=\S+ ", "<tool_result ", str(m.get("content")))
                    for m in new if m.get("role") != "assistant"]
-        sig = json.dumps([[(c.get("function") or {}).get("name"), str((c.get("function") or {}).get("arguments"))]
-                          for c in calls] + results, ensure_ascii=True, default=str)
+        def canon(a):                    # same arguments with the keys in another order are the same call
+            try:
+                return json.dumps(json.loads(a) if isinstance(a, str) else a, sort_keys=True, ensure_ascii=True)
+            except (TypeError, ValueError):
+                return str(a)
+        sig = json.dumps(sorted([(c.get("function") or {}).get("name"), canon((c.get("function") or {}).get("arguments"))]
+                                for c in calls) + sorted(results), ensure_ascii=True, default=str)
         st.repeats = st.repeats + 1 if sig == st.seen else 1
         st.seen = sig
         st.sigs.append(sig)
