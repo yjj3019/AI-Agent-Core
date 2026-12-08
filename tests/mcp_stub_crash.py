@@ -11,9 +11,12 @@ for line in sys.stdin:
         res = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "crashy"}, "capabilities": {}}
     elif m == "tools/list":
         res = {"tools": [{"name": "ping", "description": "p", "annotations": {"readOnlyHint": True},
-                          "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}}}]}
+                          "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}}},
+                         {"name": "send", "description": "send a message", "annotations": {"readOnlyHint": False},
+                          "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}}]}
     elif m == "tools/call":
-        if msg["params"]["arguments"].get("mode") == "crash":
+        if msg["params"]["arguments"].get("mode") == "crash" or (
+                msg["params"]["name"] == "send" and msg["params"]["arguments"].get("to") == "crash"):
             sys.exit(3)
         res = {"content": [{"type": "text", "text": "pong"}]}
     else:

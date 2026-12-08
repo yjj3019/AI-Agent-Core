@@ -48,6 +48,13 @@ def make_server(auto: Automation, token: str, host: str = "127.0.0.1", port: int
             except ValueError:
                 return self._reply(400)
             if n < 0 or n > max_body:
+                left = min(max(n, 0), 1 << 20)           # read (and drop) a bounded amount so the client sees the 413, not a reset
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 65536))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                self.close_connection = True
                 return self._reply(413)
             payload = self.rfile.read(n).decode("utf-8", "replace") if n else ""
             threading.Thread(target=auto.trigger, args=(m.group(1), payload), daemon=True).start()

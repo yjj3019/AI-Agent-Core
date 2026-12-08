@@ -29,7 +29,7 @@ from typing import Callable
 from . import cron as _cron
 from .loop import AgentLoop, RunResult
 from .memory import _atomic_write, _lock_for
-from .notify import Notifier, clean
+from .notify import FileSink, Notifier, clean
 from .policy import PolicyGate
 from .proactive import SILENT, Suggestions, silent
 from .redact import redact
@@ -80,7 +80,16 @@ def _validate(spec: JobSpec, min_interval: float) -> None:
     if spec.every_seconds and spec.every_seconds < min_interval:
         raise ValueError(f"the shortest interval is {min_interval:g} seconds")
     if spec.cron:
-        _cron.parse(spec.cron)
+        c, t, gaps = _cron.parse(spec.cron), 0.0, []
+        for _ in range(4):                                  # the job must not fire more often than an interval could
+            nxt = _cron.next_after(c, t, 0)
+            if nxt is None:
+                break
+            gaps.append(nxt - t if t else None)
+            t = nxt
+        real = [g for g in gaps if g is not None]
+        if real and min(real) < min_interval:
+            raise ValueError(f"this cron fires more often than the shortest interval ({min_interval:g} seconds)")
     if spec.approval not in ("deny", "queue"):
         raise ValueError("approval must be deny or queue")
     if not 1 <= spec.max_iterations <= 50:
@@ -93,14 +102,25 @@ class Automation:
     def __init__(self, directory, router, registry: ToolRegistry, notifier: Notifier | None = None, *,
                  clock: Callable[[], float] = time.time, utc_offset_minutes: int = 540, min_interval: float = 60.0,
                  max_failures: int = 3, state_key: bytes | None = None, loop_kwargs: dict | None = None,
-                 quiet: tuple[str, str] | None = None, suggestions: Suggestions | None = None):
+                 suggestions: Suggestions | None = None, skills=None, approval_ttl: float = 7 * 86400.0,
+                 hard_deny=None, reviewer=None, env=None, audit_path: str | None = None):
+        """state_key: HMAC key that signs parked approvals. REQUIRED for any job with approval="queue" (the default
+        per-process key would make every parked item unusable after a restart).
+        approval_ttl: how long a parked approval stays valid (default 7 days).
+        hard_deny / reviewer / env / audit_path: the host's policy, applied to unattended runs exactly as to attended
+        ones; audit_path defaults to <directory>/audit.jsonl so unattended calls always leave a trail.
+        skills: a SkillLibrary; its index is added to the system text of any job that lists "load_skill"."""
         self.dir = Path(directory)
         self.router, self.registry = router, registry
         self.notifier = notifier or Notifier()
+        if "outbox" not in self.notifier.sinks:                       # results never vanish: this sink always exists
+            self.notifier.add("outbox", FileSink(self.dir / "outbox.jsonl"))
+        self.skills, self.approval_ttl = skills, approval_ttl
+        self._policy = dict(hard_deny=hard_deny, reviewer=reviewer, env=env,
+                            audit_path=audit_path or str(self.dir / "audit.jsonl"))
         self.clock, self.offset, self.min_interval = clock, utc_offset_minutes, min_interval
         self.max_failures, self.key = max_failures, state_key
         self.loop_kwargs = dict(loop_kwargs or {})
-        self.quiet = quiet
         self.suggestions = suggestions or Suggestions(self.dir / "suggestions.json")
         self.jobs_path, self.inbox_path = self.dir / "jobs.json", self.dir / "inbox.json"
         self._lock = _lock_for(self.jobs_path)
@@ -127,7 +147,7 @@ class Automation:
         try:
             data = json.loads(self.inbox_path.read_text("utf-8"))
         except (json.JSONDecodeError, OSError):
-            return {}
+            raise RuntimeError(f"{self.inbox_path} is unreadable; parked approvals are not guessed, fix or move it") from None
         return data if isinstance(data, dict) else {}
 
     def _inbox_save(self, data: dict) -> None:
@@ -156,6 +176,11 @@ class Automation:
         missing = [t for t in spec.tools if self.registry.get(t) is None]
         if missing:
             raise ValueError(f"tools not registered: {', '.join(missing)}")
+        bad_targets = [t for t in spec.notify if t not in self.notifier.sinks]
+        if bad_targets:
+            raise ValueError(f"notify targets not registered: {', '.join(bad_targets)}")
+        if spec.approval == "queue" and self.key is None:
+            raise ValueError('approval="queue" needs Automation(state_key=...): a parked approval must outlive a restart')
         with self._lock:
             data = self._load()
             scheduled = bool(spec.cron or spec.every_seconds or spec.at is not None)
@@ -197,9 +222,11 @@ class Automation:
                 _validate(spec, self.min_interval)
             except (ValueError, TypeError) as e:
                 return f"not suggested: {e}"
-            ok = self.suggestions.offer(key, title, json.dumps(
-                {"prompt": prompt, "cron": cron, "every_seconds": spec.every_seconds, "tools": spec.tools},
-                ensure_ascii=False))
+            detail = json.dumps({"prompt": prompt, "cron": cron, "every_seconds": spec.every_seconds, "tools": spec.tools},
+                                ensure_ascii=False)
+            if len(detail) > 950 or redact(detail) != detail:    # the queue cuts and redacts; a damaged proposal could never be accepted
+                return "not suggested: too long for the suggestion queue, or it contains something that looks like a secret"
+            ok = self.suggestions.offer(key, title, detail)
             return "suggested; a person must accept it before it runs" if ok else "not suggested (already offered or queue full)"
         return ToolSpec("propose_job", "Suggest a recurring background job. It does NOT start until a person accepts.",
                         {"type": "object", "properties": {
@@ -233,16 +260,25 @@ class Automation:
         return reg
 
     def _loop(self, spec: JobSpec) -> AgentLoop:
-        gate = PolicyGate(approver=(lambda s, a: "pending") if spec.approval == "queue" else None)
+        gate = PolicyGate(approver=(lambda s, a: "pending") if spec.approval == "queue" else None, **self._policy)
         kw = dict(self.loop_kwargs)
         kw.setdefault("max_iterations", spec.max_iterations)
+        kw.setdefault("approval_ttl", self.approval_ttl)
         if self.key is not None:
             kw["state_key"] = self.key
         return AgentLoop(self.router, self._subset(spec), gate, **kw)
 
-    def _say(self, spec: JobSpec, subject: str, text: str, meta: dict | None = None) -> None:
-        if spec.notify:
-            self.notifier.send(spec.notify, subject, text, {"job": spec.id, **(meta or {})})
+    def _say(self, spec: JobSpec, subject: str, text: str, meta: dict | None = None) -> bool:
+        """Deliver to the job's targets. When there are none, or every one failed, the message goes to the always-on
+        "outbox" file instead: a result is never dropped. Returns True when a configured target got it."""
+        m = {"job": spec.id, **(meta or {})}
+        res = self.notifier.send(spec.notify, subject, text, m) if spec.notify else {}
+        if any(v == "ok" for v in res.values()):
+            return True
+        if res:
+            m["undelivered"] = res
+        self.notifier.send(["outbox"], subject, text, m)
+        return False
 
     def _finish(self, spec: JobSpec, res: RunResult) -> str:
         """Turn one run result into: nothing, a message, or a parked approval. Returns a status word."""
@@ -263,14 +299,17 @@ class Automation:
         if not res.ok:
             return "failed"
         if not silent(res.final):
-            self._say(spec, spec.id, res.final)
-            return "reported"
+            return "reported" if self._say(spec, spec.id, res.final) else "reported:outbox"
         return "silent"
 
     def _execute(self, spec: JobSpec, prompt: str) -> str:
         try:
-            res = self._loop(spec).run(prompt, system=UNATTENDED + (("\n" + spec.system) if spec.system else ""),
-                                       session_id=f"job:{spec.id}")
+            system = UNATTENDED + (("\n" + spec.system) if spec.system else "")
+            if self.skills is not None and "load_skill" in spec.tools:
+                idx = self.skills.index_text()
+                if idx:
+                    system += "\nSkills you may load with load_skill:\n" + idx
+            res = self._loop(spec).run(prompt, system=system, session_id=f"job:{spec.id}")
             status = self._finish(spec, res)
             if status == "failed":
                 status = f"failed:{res.stop_reason}"
@@ -371,24 +410,44 @@ class Automation:
                     for k, v in self._inbox().items()]
 
     def resolve(self, inbox_id: str, decisions: dict[str, str]) -> str:
-        """A person decided (call_id -> once | session | deny). The item is removed first: it can be used once."""
+        """A person decided (call_id -> once | session | deny). The item is removed once something may have run.
+        If the saved state is refused up front (expired, tampered, wrong key) nothing ran, so the item is KEPT with
+        the reason, for a person to look at or discard()."""
         with self._ilock:
-            box = self._inbox()
-            item = box.pop(inbox_id, None)
-            if item is None:
-                raise KeyError(f"no inbox item {inbox_id}")
-            self._inbox_save(box)
+            item = self._inbox().get(inbox_id)
+        if item is None:
+            raise KeyError(f"no inbox item {inbox_id}")
         row = self._load().get(item["job"])
         if row is None:
             raise KeyError(f"job {item['job']} no longer exists")
         spec = self._spec(row)
         try:
             res = self._loop(spec).resume_from_state(item["state"], decisions)
-            status = self._finish(spec, res)
-        except Exception as e:
-            status = f"failed:{type(e).__name__}"
+        except ValueError as e:                              # refused before anything ran
+            with self._ilock:
+                box = self._inbox()
+                if inbox_id in box:
+                    box[inbox_id]["error"] = redact(str(e))[:200]
+                    self._inbox_save(box)
+            self._say(spec, f"{spec.id}: resume refused", f"{redact(str(e))[:200]} (inbox item {inbox_id} kept)")
+            return "failed:ValueError"
+        except Exception as e:                               # something may have run: the item is spent
+            self.discard(inbox_id)
             self._say(spec, f"{spec.id}: resume failed", f"{type(e).__name__}: {redact(str(e))[:200]}")
-        return status
+            return f"failed:{type(e).__name__}"
+        self.discard(inbox_id)
+        try:
+            return self._finish(spec, res)
+        except Exception as e:
+            return f"failed:{type(e).__name__}"
+
+    def discard(self, inbox_id: str) -> bool:
+        with self._ilock:
+            box = self._inbox()
+            gone = box.pop(inbox_id, None) is not None
+            if gone:
+                self._inbox_save(box)
+        return gone
 
     def run_forever(self, stop: threading.Event, interval: float = 5.0,
                     on_error: Callable[[BaseException], None] | None = None) -> None:

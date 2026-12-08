@@ -30,3 +30,15 @@ terms and notices must be added here first.
 - Optional dependency: pypdf (BSD-3-Clause), only for PDF attachments; not bundled.
 - Optional dependency: xlrd (BSD), only for legacy .xls attachments; not bundled.
 - Qdrant (Apache-2.0): only its public REST API is called; no code or client library is included.
+
+## Ideas adopted in the 2026-12-08/09 reference reviews (design only, nothing copied)
+
+| Project | License | Ideas informing lacore modules |
+|---|---|---|
+| Open WebUI (open-webui/open-webui, commit f8e9e6c) | custom BSD-3 with a branding clause: design ideas only, no code or branding reused | tolerant tool-argument parsing and orphan-tool-result handling (`tools.py`, `resume.py`); scheduled automations that re-check authority at run time and refuse unattended approvals, webhook token triggers, per-target notification isolation (`automation.py`, `trigger.py`, `notify.py`); non-idempotent calls are not replayed after an ambiguous failure (`sidefx.py`, `mcp.py`); bounded tool timeouts (`settings.py`) |
+| AI-Harness (yjj3019, MIT, commit 4e14263) | MIT | intent-before-send ledger with an UNKNOWN state and no automatic retry (`sidefx.py`); null instead of zero for empty evaluation sets (`evalkit.py`) |
+| skill-myway (yjj3019, Apache-2.0, commit 8530818) | Apache-2.0 | reconcile-before-retry for external writes (`sidefx.py`); "external content is data" fencing of event payloads (`automation.py`) |
+| dsh-tui (tomowang, MIT, commit bae321d) | MIT | terminal-safe text handling (`textsafe.py`) |
+
+These reviews were read through summaries produced by sub-agents; see docs/OPEN_WEBUI_REVIEW_2026-12-08.md,
+docs/REFERENCE_REPOS_REVIEW_2026-12-09.md and docs/ACTIVE_AGENT_REVIEW_2026-12-09.md for what was and was not read.

@@ -272,6 +272,7 @@ class MCPClient:
         replayed - it fails with outcome_unknown set, because the server may have acted on it."""
         self.name, self.t = name, transport
         self._restart, self.max_restarts, self.restarts = restart, max_restarts, 0
+        self.total_restarts = 0                # lifetime count (restarts is the budget since the last good call)
         self._ids = itertools.count(1)
         self._info = {"name": client_name, "version": client_version}
         self.server_info: dict = {}
@@ -303,6 +304,7 @@ class MCPClient:
             if self.restarts >= self.max_restarts:
                 raise MCPError(f"server '{self.name}' keeps dying (restarted {self.restarts} times); not restarting again")
             self.restarts += 1
+            self.total_restarts += 1
             try:
                 self.t.close()
             except Exception:
@@ -359,6 +361,7 @@ class MCPClient:
                 parts.append(f"[{c.get('type', 'content')} omitted]")
         if not parts and res.get("structuredContent") is not None:
             parts.append(json.dumps(res["structuredContent"], ensure_ascii=False))
+        self.restarts = 0                      # a call went through: the restart budget is for a server that keeps dying
         return "\n".join(parts), bool(res.get("isError"))
 
     def close(self) -> None:

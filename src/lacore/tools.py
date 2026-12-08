@@ -73,6 +73,12 @@ class ToolRegistry:
         hits = [k for k in self._tools if _norm(k) == n]
         return hits[0] if len(hits) == 1 else None
 
+    def _ledger_end(self, entry: str, outcome: str) -> None:
+        try:
+            self.ledger.end(entry, outcome)
+        except Exception:        # the entry stays in flight, which a later process reads as UNKNOWN (the safe side);
+            pass                 # the result of a write that already happened must not be thrown away
+
     def call(self, spec: ToolSpec, args: dict, max_tokens: int) -> ToolResult:
         try:
             errs = validate_args(spec.parameters, args)
@@ -82,7 +88,10 @@ class ToolRegistry:
             return ToolResult(False, "invalid arguments: " + "; ".join(errs[:8]))
         entry = None
         if self.ledger is not None and not spec.readonly:
-            entry, why = self.ledger.begin("", spec.name, args)
+            try:
+                entry, why = self.ledger.begin("", spec.name, args)
+            except Exception as e:                   # no record, no write: a call that cannot be tracked is not run
+                return ToolResult(False, f"refused: the side-effect ledger is unavailable ({type(e).__name__})")
             if entry is None:
                 return ToolResult(False, why)
         try:
@@ -91,10 +100,10 @@ class ToolRegistry:
             from .redact import redact
             if entry is not None:
                 unsure = isinstance(e, TimeoutError) or bool(getattr(e, "outcome_unknown", False))
-                self.ledger.end(entry, "unknown" if unsure else "failed")
+                self._ledger_end(entry, "unknown" if unsure else "failed")
             return ToolResult(False, redact(f"{type(e).__name__}: {e}")[:1000])
         if entry is not None:
-            self.ledger.end(entry, "done")
+            self._ledger_end(entry, "done")
         try:
             text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
         except (ValueError, TypeError, RecursionError) as e:    # circular / unserializable result
