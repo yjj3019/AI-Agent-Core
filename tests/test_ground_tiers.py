@@ -110,3 +110,39 @@ class QuoteFalsePositives(unittest.TestCase):
         from lacore.ground import check_citations
         r = check_citations('The notes say "run the backup before you upgrade the cluster" [1]', self.EVID)
         self.assertTrue(r.quote_misses)
+
+
+class ReviewFixes(unittest.TestCase):
+    def test_weak_retrieval_does_not_soften_a_lexicon_suspect(self):
+        lex = Lexicon(["oc adm upgrade"])
+        r = coverage_report("`oc adm backup --all-etcd` 으로 합니다", "firewall-cmd zone nmcli bonding teaming", EV,
+                            lexicon=lex, adequacy_floor=0.9)
+        self.assertEqual(r["status"], "partial")
+        self.assertEqual(coverage_report("`oc adm backup` 으로 합니다", "firewall-cmd zone nmcli bonding", EV,
+                                         adequacy_floor=0.9)["status"], "unverified")      # without a lexicon: unchanged
+
+    def test_an_invented_config_line_beside_a_citation_is_a_quote_miss(self):
+        from lacore.ground import check_citations
+        ev = [("1", "Use oc adm upgrade to see updates.")]
+        for s in ("`PermitRootLogin no` 로 막습니다 [1]", "`maxPods: 500` 로 올립니다 [1]"):
+            self.assertTrue(check_citations(s, ev).quote_misses, s)
+
+    def test_sentences_that_only_contain_a_negation_are_not_abstentions(self):
+        for s in ("자료 [1]에는 재부팅 절차가 명시되어 있으며 재부팅은 필요하지 않습니다.",
+                  "자료를 확인할 수 없으면 `oc debug` 로 들어가세요.", "no evidence of OOM was found in dmesg."):
+            self.assertNotEqual(coverage_report(s, "q", EV)["status"], "abstained", s)
+
+    def test_real_abstentions_still_match(self):
+        for s in ("제공된 자료에서는 확인할 수 없습니다.", "제공된 자료 [1]에는 해당 옵션이 기술되어 있지 않습니다.",
+                  "The answer was not found in the provided documents."):
+            self.assertEqual(coverage_report(s, "q", EV)["status"], "abstained", s)
+
+    def test_an_empty_lexicon_does_not_turn_unchecked_into_unverified(self):
+        r = coverage_report("`oc get pods` 입니다", "oc get pods 알려줘", [], lexicon=Lexicon())
+        self.assertEqual(r["status"], "unchecked")
+
+    @unittest.skipUnless(shutil.which("python"), "python not on PATH")
+    def test_help_output_is_capped_while_reading(self):
+        lex = Lexicon().add_help(["python"], max_chars=60)
+        self.assertTrue(lex._parts)
+        self.assertLessEqual(len(lex._parts[0]), 80)
