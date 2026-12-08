@@ -477,7 +477,10 @@ def scope_mismatch(question: str, evidence: Evidence) -> list[dict]:
 
 # ----------------------------------------------------------------------------- report and gate
 _ABSTAIN = re.compile(r"출처에서 찾지 못|근거를 (?:찾|확인)(?:지 못|할 수 없)|자료에서 확인되지|확인할 수 없|"
-                      r"not found in the (?:sources|documents|provided)|cannot be confirmed|no (?:source|evidence)", re.I)
+                      r"not found in the (?:sources|documents|provided)|cannot be confirmed|no (?:source|evidence)|"
+                      # "제공된 자료에는 X 가 포함되어 있지 않습니다" (the way a local model really says it)
+                      r"자료\s*(?:\[\d+\]\s*)*(?:에서는|에는|에서|에도|에)[^.\n]{0,80}?(?:포함|명시|기술|언급|기재|나와|나타나|확인)"
+                      r"[^.\n]{0,24}?(?:않|없|못)", re.I)
 
 
 def coverage_report(answer: str, question: str, evidence: Evidence, require_citations: bool = False,

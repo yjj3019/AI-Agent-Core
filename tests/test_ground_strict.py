@@ -113,3 +113,21 @@ class HeldOutFixes(unittest.TestCase):
     def test_more_units(self):
         w = soft_warnings("지연은 25ms, 노드는 7대", "q", [("e", "x")])
         self.assertEqual({x["text"] for x in w}, {"25ms", "7대"})
+
+
+class AbstainPhrasing(unittest.TestCase):
+    def test_how_a_local_model_really_declines(self):
+        for s in ("제공된 자료에는 etcd 백업의 구체적 절차가 포함되어 있지 않습니다.",
+                  "제공된 자료 [1][2]에서는 해당 설정이 명시되어 있지 않습니다.",
+                  "제공된 자료를 확인한 결과, 그 명령에 대한 정보가 어느 자료에도 포함되어 있지 않습니다.",
+                  "자료에 해당 내용이 기술되어 있지 않습니다."):
+            self.assertEqual(coverage_report(s, "q", EV)["status"], "abstained", s)
+
+    def test_ordinary_sentences_are_not_abstentions(self):
+        for s in ("자료에 따르면 `oc adm upgrade` 로 확인합니다.", "이 설정은 자료에 포함되어 있습니다.",
+                  "제공된 자료를 요약하면 다음과 같습니다."):
+            self.assertNotEqual(coverage_report(s, "q", EV)["status"], "abstained", s)
+
+    def test_an_abstention_that_still_invents_a_command_is_partial(self):
+        r = coverage_report("자료에는 절차가 포함되어 있지 않습니다. 대신 `oc adm backup` 을 쓰세요.", "q", EV)
+        self.assertEqual(r["status"], "partial")
