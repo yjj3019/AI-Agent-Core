@@ -33,8 +33,33 @@ def _call_ids(m: dict) -> list[str]:
     return [str(tc.get("id")) for tc in (m.get("tool_calls") or []) if isinstance(tc, dict) and tc.get("id")]
 
 
+def drop_orphan_tool_results(messages: list[dict]) -> tuple[list[dict], list[str]]:
+    """Return (messages without tool results that answer no call, ids that were dropped). A `tool` message is kept only
+    when it directly follows an assistant message (or sibling tool results of it) that made a call with that id.
+    Strict chat servers reject an orphan result just as they reject a call with no result; history that was trimmed,
+    edited or merged by hand often has them. The input is not modified."""
+    out: list[dict] = []
+    dropped: list[str] = []
+    live: set[str] = set()                     # call ids of the assistant message the next tool results may answer
+    for m in messages:
+        role = m.get("role")
+        if role == "assistant":
+            live = set(_call_ids(m))
+        elif role == "tool":
+            cid = str(m.get("tool_call_id"))
+            if cid not in live:
+                dropped.append(cid)
+                continue
+        else:
+            live = set()
+        out.append(m)
+    return out, dropped
+
+
 def repair_history(messages: list[dict], cause: str = "interrupted") -> tuple[list[dict], list[str]]:
-    """Return (messages with synthetic tool results added, ids that were filled). The input is not modified."""
+    """Return (messages with synthetic tool results added, ids that were filled). The input is not modified.
+    Tool results that answer no call are dropped first (see drop_orphan_tool_results)."""
+    messages, _ = drop_orphan_tool_results(messages)
     note = CAUSES.get(cause, CAUSES["interrupted"]) + _AFTER
     out: list[dict] = []
     filled: list[str] = []
