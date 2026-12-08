@@ -16,7 +16,7 @@ import html
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Iterable
 
 from .budget import ATTACHMENT_BLOCK, content_text
 
@@ -418,6 +418,7 @@ def check_citations(answer: str, evidence: Evidence, require: bool = True) -> Ci
     asserts a command, path or flag must carry a citation."""
     rep = CitationReport()
     text_of = dict(evidence)
+    all_hay = _norm(clean_evidence("\n".join(str(x or "") for _, x in evidence)))
     for sent in _sentences(answer):
         if _denies(sent) and not _CODE.search(sent):
             continue
@@ -436,6 +437,11 @@ def check_citations(answer: str, evidence: Evidence, require: bool = True) -> Ci
             hay = _norm(clean_evidence("\n".join(text_of[r] for r in resolved)))
             for m in _QUOTE.finditer(sent):
                 q = m.group(1) or m.group(2)
+                if m.group(1) is not None and (len(q) < 24 or " " not in q) and _norm(q) not in all_hay:
+                    continue         # a short backticked span found in NO source is the answer's own suggestion: the token
+                                     # layer judges it; found in another source than the cited one it is a mis-citation
+                if _HANGUL_ANY.search(q) and not _HANGUL_ANY.search(hay):
+                    continue         # a Korean rendering of an English source is a paraphrase, not a quotation
                 if _norm(q) not in hay:
                     rep.quote_misses.append((resolved[0], q))
     rep.missing_ids = list(dict.fromkeys(rep.missing_ids))
@@ -475,6 +481,41 @@ def scope_mismatch(question: str, evidence: Evidence) -> list[dict]:
     return out
 
 
+# ----------------------------------------------------------------------------- lexicon
+class Lexicon:
+    """Words that are known to exist, independent of what was retrieved for this question. A command or flag the
+    answer asserts that retrieval did not return is `plausible` when it is here and `suspect` when it is not. Fill it
+    from any text (documentation you hold, a man page, `--help` output) with add_text(), or from the tools installed
+    on this host with add_help(): that runs `<binary> --help` (no shell, a timeout, output capped) and nothing else."""
+
+    def __init__(self, texts: Iterable[str] = ()):
+        self._parts: list[str] = []
+        self.add_text(*texts)
+
+    def add_text(self, *texts: str) -> "Lexicon":
+        self._parts += [_norm(clean_evidence(str(x))) for x in texts if x]
+        self._hay = None
+        return self
+
+    def add_help(self, binaries: Iterable[str], timeout: float = 5.0, max_chars: int = 200_000) -> "Lexicon":
+        import subprocess
+        for b in binaries:
+            if not isinstance(b, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", b):
+                continue
+            try:
+                p = subprocess.run([b, "--help"], capture_output=True, text=True, timeout=timeout,
+                                   stdin=subprocess.DEVNULL, errors="replace")
+                self.add_text(b + "\n" + ((p.stdout or "") + "\n" + (p.stderr or ""))[:max_chars])
+            except (OSError, subprocess.SubprocessError):
+                continue
+        return self
+
+    def has(self, tok: Token) -> bool:
+        if self._hay is None:
+            self._hay = " ".join(self._parts)
+        return _present(tok, self._hay)
+
+
 # ----------------------------------------------------------------------------- report and gate
 _ABSTAIN = re.compile(r"출처에서 찾지 못|근거를 (?:찾|확인)(?:지 못|할 수 없)|자료에서 확인되지|확인할 수 없|"
                       r"not found in the (?:sources|documents|provided)|cannot be confirmed|no (?:source|evidence)|"
@@ -484,22 +525,40 @@ _ABSTAIN = re.compile(r"출처에서 찾지 못|근거를 (?:찾|확인)(?:지 �
 
 
 def coverage_report(answer: str, question: str, evidence: Evidence, require_citations: bool = False,
-                    strict: bool = False) -> dict:
-    """status: grounded | partial | abstained | unchecked. 'unchecked' = the answer asserts commands/paths/flags/
-    versions but there is no evidence at all to check them against."""
+                    strict: bool = False, lexicon: "Lexicon | None" = None, adequacy_floor: float | None = None) -> dict:
+    """status: grounded | partial | abstained | unchecked | unverified. 'unchecked' = the answer asserts commands/paths/
+    flags/versions but there is no evidence at all to check them against.
+    Both options below are opt-in (None = the statuses above are exactly as before):
+    lexicon: a claim that retrieval did not return but the lexicon knows is `plausible`, not `suspect`; an answer whose
+        only problem is plausible claims is `unverified` (also when there is no evidence at all and every claim is
+        plausible). Only suspect claims keep the answer `partial`/`unchecked`.
+    adequacy_floor: when fewer than this fraction of the question's identifier terms occur in the evidence, retrieval
+        is too weak to judge the answer by it: unsupported claims alone then make it `unverified`, not `partial`."""
     toks = extract_tokens(answer, strict)
     bad = unsupported_tokens(answer, question, evidence, strict)
+    plausible = [t for t in bad if lexicon is not None and lexicon.has(t)]
+    suspect = [t for t in bad if t not in plausible]
+    adequacy = None
+    if adequacy_floor is not None and evidence:
+        from .knowledge import query_coverage
+        frac, _found, total = query_coverage(question, [str(x or "") for _, x in evidence])
+        adequacy = frac if total else None
     cites = check_citations(answer, evidence, require=require_citations)
     scope = scope_mismatch(question, evidence)
+    weak = adequacy is not None and adequacy < adequacy_floor
+    others = (not cites.ok) or any(s["kind"] == "mismatch" for s in scope)
     if _ABSTAIN.search(answer or "") and not bad and cites.ok:
         status = "abstained"
     elif toks and not evidence:
-        status = "unchecked"
-    elif bad or not cites.ok or any(s["kind"] == "mismatch" for s in scope):
+        status = "unverified" if (lexicon is not None and not suspect) else "unchecked"
+    elif suspect and not weak or others:
         status = "partial"
+    elif bad:
+        status = "unverified"          # only plausible claims, or weak retrieval: cannot be judged by the evidence
     else:
         status = "grounded"
     rep = {"status": status, "tokens": len(toks), "unsupported": [t.__dict__ for t in bad],
+           "plausible": [t.__dict__ for t in plausible], "suspect": [t.__dict__ for t in suspect], "adequacy": adequacy,
            "citations": {"missing": cites.missing_ids, "uncited": cites.uncited, "quote_misses": cites.quote_misses},
            "scope": scope}
     if strict:
@@ -522,22 +581,29 @@ def _question_of(messages: list[dict]) -> str:
 
 def support_gate(require_citations: bool = False, when_empty: str = "fail", ledger: EvidenceLedger | None = None,
                  evidence_from: Callable[[list[dict]], Evidence] | None = None, session: str | None = "default",
-                 question: str | None = None, strict: bool = False, warnings_fail: bool = False):
+                 question: str | None = None, strict: bool = False, warnings_fail: bool = False,
+                 lexicon: "Lexicon | None" = None, adequacy_floor: float | None = None, on_unverified: str = "pass"):
     """A GoalLoop / VerifiedAgent gate (session= must match the loop's session id, "goal" for GoalLoop). Fails an answer that asserts commands, flags, paths or versions the retrieved
     evidence does not contain (feedback names them), cites labels that resolve to nothing, or quotes text its cited
     source lacks. when_empty="fail": an answer with such claims and NO evidence at all fails (it should retrieve or
     say it could not confirm); "pass" lets it through. An answer that states it found nothing passes.
     strict=True also checks unknown binaries in shell blocks (hard) and reports flag-to-command binding and unit
-    values as rep["warnings"]; those fail the answer only with warnings_fail=True."""
+    values as rep["warnings"]; those fail the answer only with warnings_fail=True.
+    lexicon= / adequacy_floor= add the `unverified` status (see coverage_report). on_unverified="pass" lets such an
+    answer through (the feedback names what could not be verified); "fail" sends it back like a partial one."""
     from .goal import GateResult
 
     def gate(answer: str, result) -> "GateResult":
         evidence = (evidence_from or (lambda ms: evidence_items(ms, ledger, session)))(result.messages)
         rep = coverage_report(answer, question if question is not None else _question_of(result.messages), evidence,
-                              require_citations, strict)
+                              require_citations, strict, lexicon, adequacy_floor)
         warn = rep.get("warnings") or []
         if rep["status"] in ("grounded", "abstained") and not (warn and warnings_fail):
             return GateResult(True, "", "support")
+        if rep["status"] == "unverified" and on_unverified == "pass":
+            names = ", ".join(f"`{t['text']}`" for t in rep["unsupported"][:6])
+            return GateResult(True, f"Not verifiable from the retrieved sources (retrieval was weak or the claim is known "
+                                    f"but was not retrieved): {names}" if names else "", "support")
         if rep["status"] == "unchecked":
             if when_empty == "pass":
                 return GateResult(True, "", "support")

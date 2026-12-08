@@ -362,12 +362,24 @@ class KnowledgeBase:
         return chosen
 
     def tool(self, name: str = "search_knowledge", description: str = "Search the local documents and code.",
-             min_coverage: float | None = None) -> ToolSpec:
+             min_coverage: float | None = None, rewrite: Callable[[str], Sequence[str]] | None = None) -> ToolSpec:
         """min_coverage: opt-in (None = unchanged output). When fewer than this fraction of the query's identifier
         terms occur literally in the hits shown, a WEAK MATCH notice follows the hits. It never repeats the missing
-        terms (tool text counts as evidence, so naming them would make them look supported)."""
+        terms (tool text counts as evidence, so naming them would make them look supported).
+        rewrite: opt-in (None = unchanged). Called with the query; the phrasings it returns are searched together
+        with the original (search_many, at most 3 queries, rank-fused). Documents in another language than the
+        question are otherwise missed. A failing or empty rewrite falls back to the plain search."""
         def search(query: str, limit: int = 5, path: str | None = None, definitions_only: bool = False):
-            hits = self.search(query, min(limit, 10), path, definitions_only)
+            variants: list[str] = []
+            if rewrite is not None and not definitions_only:
+                try:
+                    variants = [v for v in (rewrite(query) or []) if isinstance(v, str) and v.strip()][:2]
+                except Exception:
+                    variants = []
+            if variants:
+                hits = self.search_many([query, *variants], limit=min(limit, 10), max_queries=3, path=path)
+            else:
+                hits = self.search(query, min(limit, 10), path, definitions_only)
             if not hits:
                 return "No match. Try other words or an exact identifier. Do not guess what the documents say."
             shown = [truncate_to_tokens(h.text, 500) for h in hits]
@@ -388,6 +400,24 @@ class KnowledgeBase:
                             "limit": {"type": "integer", "minimum": 1, "maximum": 10},
                             "path": {"type": "string"}, "definitions_only": {"type": "boolean"}},
                          "required": ["query"]}, search)
+
+
+def llm_rewriter(router, role: str = "general", max_chars: int = 200) -> Callable[[str], list[str]]:
+    """A `rewrite=` for KnowledgeBase.tool: one short model call that turns the question into an English search
+    query for technical documentation. Command names, flags and product names are kept as written. It returns []
+    on any failure, so a broken model never breaks search."""
+    system = ("Rewrite the user's question as ONE short English search query for technical product documentation. "
+              "Keep command names, flags, file paths and product names exactly as written. Output only the query.")
+
+    def rewrite(query: str) -> list[str]:
+        try:
+            res = router.chat(role, [{"role": "system", "content": system}, {"role": "user", "content": query}])
+            line = next((ln.strip() for ln in str(getattr(res, "content", "") or "").splitlines() if ln.strip()), "")
+            line = line.strip("`\"' ")[:max_chars]
+            return [line] if line and line.casefold() != query.strip().casefold() else []
+        except Exception:
+            return []
+    return rewrite
 
 
 def citation_gate(allowed: Callable[[], Sequence[str]] | None = None):
