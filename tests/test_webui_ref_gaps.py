@@ -62,3 +62,53 @@ class OrphanToolResults(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminalSafeText(unittest.TestCase):
+    def test_strip_removes_sequences_keeps_text(self):
+        from lacore import textsafe as t
+        raw = "a\x1b[31mred\x1b[0m\x1b]0;evil\x07b\x1b]8;;http://x\x1b\link\x1b]8;;\x1b\ \r\nc\x07d\x9b1m"
+        self.assertEqual(t.strip(raw), "aredblink \ncd")
+
+    def test_identity_when_clean_and_unterminated_string_keeps_payload(self):
+        from lacore import textsafe as t
+        s = "plain\ttext\nline"
+        self.assertIs(t.strip(s), s)
+        self.assertEqual(t.strip("tail \x1b]0;unterminated"), "tail 0;unterminated")
+
+    def test_terminal_output_keeps_colour_and_resolves_cr(self):
+        from lacore import textsafe as t
+        out = t.terminal_output("\x1b[32mok\x1b[0m\nprogress 10%\rprogress 50%\rprogress 100%\n\x1b]0;x\x07z\x1b[2J")
+        self.assertEqual(out, "\x1b[32mok\x1b[0m\nprogress 100%\nz")
+
+    def test_title_and_link(self):
+        from lacore import textsafe as t
+        self.assertEqual(t.title("a\nb\x07  c"), "a b c")
+        self.assertEqual(len(t.title("x" * 500)), 120)
+        self.assertIsNone(t.safe_link("javascript:alert(1)"))
+        self.assertIsNone(t.safe_link("https://a.b/\x1b[0m"))
+        self.assertEqual(t.safe_link("https://a.b/c"), "https://a.b/c")
+
+    def test_deep_keeps_identity_and_other_types(self):
+        from lacore import textsafe as t
+        d = {"a": ["ok", 1], "b": None}
+        self.assertIs(t.sanitize_deep(d), d)
+        self.assertEqual(t.sanitize_deep({"a": ["x\x1b[1m"]}), {"a": ["x"]})
+
+    def test_registry_sanitizes_results_by_default(self):
+        from lacore.tools import ToolRegistry, ToolSpec
+        spec = ToolSpec("ls", "list", {"type": "object", "properties": {}}, lambda: "\x1b[1mfile\x1b[0m\x1b]0;t\x07")
+        reg = ToolRegistry()
+        reg.register(spec)
+        self.assertEqual(reg.call(spec, {}, 1000).content, "file")
+        raw = ToolRegistry(sanitize_output=False)
+        raw.register(spec)
+        self.assertIn("\x1b", raw.call(spec, {}, 1000).content)
+
+
+class EmptyEvalIsNotZero(unittest.TestCase):
+    def test_report_marks_empty_set_not_measured(self):
+        from lacore.evalkit import eval_difficulty, report
+        text = report({"difficulty": eval_difficulty([])})
+        self.assertIn("n/a (no cases)", text)
+        self.assertNotIn("0.000", text)

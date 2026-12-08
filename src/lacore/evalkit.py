@@ -181,7 +181,7 @@ def report(results: dict) -> str:
                     lines.append(f"    {exp:<11}" + "  ".join(f"{g}:{c}" for g, c in sorted(row.items())))
                 continue
             if isinstance(v, float):
-                v = f"{v:.3f}"
+                v = "n/a (no cases)" if res.get("n") == 0 else f"{v:.3f}"     # an empty set was not measured: never show it as 0.000
             lines.append(f"  {k:<22}{v}")
     return "\n".join(lines)
 

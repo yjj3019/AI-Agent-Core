@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from . import textsafe as _textsafe
 from .budget import truncate_to_tokens
 
 
@@ -37,9 +38,11 @@ def _norm(name: str) -> str:
 
 
 class ToolRegistry:
-    def __init__(self, allow_mutating: bool = False):
+    def __init__(self, allow_mutating: bool = False, sanitize_output: bool = True):
+        """sanitize_output: strip terminal escape sequences and control bytes from tool results (see textsafe.strip)."""
         self._tools: dict[str, ToolSpec] = {}
         self.allow_mutating = allow_mutating
+        self.sanitize_output = sanitize_output
 
     def register(self, spec: ToolSpec) -> None:
         if not spec.readonly and not self.allow_mutating:
@@ -83,6 +86,8 @@ class ToolRegistry:
             text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
         except (ValueError, TypeError, RecursionError) as e:    # circular / unserializable result
             return ToolResult(False, f"tool result could not be serialized ({type(e).__name__})")
+        if self.sanitize_output:
+            text = _textsafe.strip(text)       # colour codes and escape sequences are noise for the model and unsafe in a terminal
         return ToolResult(True, truncate_to_tokens(text, max_tokens))
 
 
