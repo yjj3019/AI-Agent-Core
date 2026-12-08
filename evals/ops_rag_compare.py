@@ -45,7 +45,7 @@ for hits in corpus.values():
 
 
 def sources(arm, case):
-    q = bench.prompt_for(case)
+    q = case.query          # NEVER prompt_for(case): once case.sources is set it carries the other arm's excerpts into the query
     hits = kb.search(q, limit=a.limit) if arm == "A" else kb.search_many([q, *rewrites.get(case.id, [])], limit=a.limit)
     return [{"number": i, "title": h.path, "excerpt": h.text} for i, h in enumerate(hits, 1)]
 
