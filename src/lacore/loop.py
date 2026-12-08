@@ -55,7 +55,7 @@ class RunResult:
     messages: list[dict]
     iterations: int
     # done | truncated | empty | max_iterations | cancelled | strikes | error | budget |
-    # needs_approval | tools_disabled_ignored | tool_failures | tool_repeat
+    # needs_approval | tools_disabled_ignored | tool_failures | tool_repeat | tool_cycle
     stop_reason: str
     usage: dict = field(default_factory=dict)
     error_reason: Reason | None = None        # set when stop_reason == "error"
@@ -131,6 +131,8 @@ class _Run:
     deleg: object = None        # budget handed to delegate_task when the run has no limits of its own
     seen: str = ""              # signature of the last tool batch (calls AND results)
     repeats: int = 0            # how many times in a row that signature came back
+    sigs: list = field(default_factory=list)   # recent batch signatures, for cycle detection (max_cycles)
+    cycled: bool = False        # the cycle nudge was already given
     run_id: str | None = None   # checkpoint key (None = no checkpointing for this run)
 
 
@@ -144,7 +146,7 @@ class AgentLoop:
                  state_key: bytes | None = None, allow_remote_images: bool = False, max_failures: int = 6,
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
-                 repair_history: str | None = None, checkpoint=None, ledger=None):
+                 repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -160,7 +162,10 @@ class AgentLoop:
         max_failures: stop with "tool_failures" after this many tool batches in a row in which nothing
         succeeded (policy denials, tool errors), so a stuck model cannot loop (or escalate) forever.
         max_repeats: stop with "tool_repeat" when the same calls return the same results this many times in a
-        row (the model is told at the third). Polling that returns changing results is not affected. 0 = off."""
+        row (the model is told at the third). Polling that returns changing results is not affected. 0 = off.
+        max_cycles: opt-in. A model that alternates between two or three calls (A B A B ...) is not caught by
+        max_repeats. After this many full repeats of such a cycle it is told once to change approach; if the
+        cycle goes on for twice as many repeats the run stops with "tool_cycle". 0 = off (the default)."""
         self.parallel_tools = max(1, parallel_tools)   # >1: run a batch of read-only calls concurrently
         self.router, self.registry = router, registry or ToolRegistry()
         self.gate = gate or PolicyGate()
@@ -174,6 +179,7 @@ class AgentLoop:
         self.allow_remote_images, self.max_failures = allow_remote_images, max_failures
         self.approval_ttl, self._consume = approval_ttl, consume
         self.max_repeats = max_repeats
+        self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
         self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
         self.checkpoint = checkpoint            # opt-in resume.CheckpointStore: one row per tool batch (run(run_id=...))
@@ -451,8 +457,19 @@ class AgentLoop:
             if outcome is not None:
                 return outcome
             self._save_checkpoint(st)
-            if self.max_repeats and self._repeated(st, calls, before) >= self.max_repeats:
+            if (self.max_repeats or self.max_cycles) and (
+                    self._repeated(st, calls, before, 24 if not self.max_cycles else max(24, 6 * self.max_cycles),
+                                   bool(self.max_repeats)) >= self.max_repeats > 0):
                 return self._done(st, "Stopped: the same tool call kept returning the same result.", "tool_repeat")
+            if self.max_cycles and (n := self._cycle_reps(st)) >= self.max_cycles:
+                if n >= 2 * self.max_cycles:
+                    return self._done(st, "Stopped: the model kept alternating between the same tool calls.", "tool_cycle")
+                if not st.cycled:
+                    st.cycled = True
+                    last = next((m for m in reversed(st.msgs[before:]) if m.get("role") != "assistant"), None)
+                    if last is not None and isinstance(last.get("content"), str):
+                        last["content"] += ("\n[Note: you are repeating the same short sequence of calls. Change the "
+                                            "approach, ask the user, or answer with what you have.]")
             if st.strikes >= self.max_strikes:
                 return self._done(st, "Stopped: repeated invalid tool calls.", "strikes")
             if st.fails >= self.max_failures:
@@ -473,7 +490,7 @@ class AgentLoop:
         return None if self.vault is None else (lambda text: self.vault.put(st.session, text))
 
     @staticmethod
-    def _repeated(st: _Run, calls: list[dict], before: int) -> int:
+    def _repeated(st: _Run, calls: list[dict], before: int, keep: int = 24, note: bool = True) -> int:
         """Count identical consecutive batches; at the third, tell the model to change its approach."""
         new = st.msgs[before:]
         results = [re.sub(r"<tool_result id=\S+ ", "<tool_result ", str(m.get("content")))
@@ -482,10 +499,26 @@ class AgentLoop:
                           for c in calls] + results, ensure_ascii=True, default=str)
         st.repeats = st.repeats + 1 if sig == st.seen else 1
         st.seen = sig
-        if st.repeats == 3 and new and isinstance(new[-1].get("content"), str):
+        st.sigs.append(sig)
+        del st.sigs[:-keep]
+        if note and st.repeats == 3 and new and isinstance(new[-1].get("content"), str):
             new[-1]["content"] += ("\n[Note: the same call returned the same result three times. Use different "
                                    "arguments or another tool, ask the user, or answer with what you have.]")
         return st.repeats
+
+    @staticmethod
+    def _cycle_reps(st: _Run) -> int:
+        """How many full times the last 2 or 3 batches have repeated (A B A B ... counts 2 per pair). Identical
+        batches in a row are not a cycle (max_repeats handles those)."""
+        s, best = st.sigs, 0
+        for p in (2, 3):
+            if len(s) < 2 * p or len(set(s[-p:])) < 2:
+                continue
+            reps = 1
+            while len(s) >= (reps + 1) * p and s[len(s) - (reps + 1) * p:len(s) - reps * p] == s[-p:]:
+                reps += 1
+            best = max(best, reps)
+        return best
 
     @staticmethod
     def _attempt_hook(st: _Run):
