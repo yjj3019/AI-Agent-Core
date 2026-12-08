@@ -144,7 +144,7 @@ class AgentLoop:
                  state_key: bytes | None = None, allow_remote_images: bool = False, max_failures: int = 6,
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
-                 repair_history: str | None = None, checkpoint=None):
+                 repair_history: str | None = None, checkpoint=None, ledger=None):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -175,6 +175,7 @@ class AgentLoop:
         self.approval_ttl, self._consume = approval_ttl, consume
         self.max_repeats = max_repeats
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
+        self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
         self.checkpoint = checkpoint            # opt-in resume.CheckpointStore: one row per tool batch (run(run_id=...))
         self.empty_nudge = empty_nudge          # opt-in: sent once as a user message when a reply comes back empty
         self.vault = vault                      # context.ResultVault: pruned tool output stays readable
@@ -697,6 +698,13 @@ class AgentLoop:
             st.msgs.append({"role": "assistant", "content": content or None, "tool_calls": calls})
             for c, t in zip(calls, texts):          # results keep the model's call order
                 st.msgs.append({"role": "tool", "tool_call_id": c["id"], "content": t})
+        if self.ledger is not None:
+            for p, t in zip(prepared, texts):
+                if p[0] == "run" and t and not t.startswith("ERROR:"):
+                    try:
+                        self.ledger.add(st.session, t)
+                    except Exception:               # keeping evidence is best effort; it must not end the run
+                        pass
         valid_any = any((p[0] != "reply") or p[2] for p in prepared)
         st.strikes = 0 if valid_any else st.strikes + 1
         clean = all(prepared[i][0] == "run" and not (texts[i] or "").startswith("ERROR:") for i in range(len(calls)))
