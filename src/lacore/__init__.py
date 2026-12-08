@@ -16,6 +16,10 @@ from .models import Catalog, ModelProfile
 from .policy import Decision, PolicyGate
 from .proactive import Scheduler, Suggestions, Watcher
 from .assist import ask_tool, smart_approver
+from .automation import Automation, JobSpec
+from .notify import CallableSink, FileSink, Notifier, WebhookSink
+from .sidefx import SideEffectLedger
+from .trigger import make_server as trigger_server
 from .vectordb import QdrantSearch, VectorDBError, vector_tool
 from .multimodal import ImageError, caption_images, image_part, user_content
 from .redact import redact
@@ -29,6 +33,7 @@ __all__ = [
     "ResultVault", "Reviewer", "Scheduler", "SkillStore", "Suggestions", "VerifiedAgent", "Watcher", "ask_tool",
     "citation_gate", "command_gate", "independent_verify", "llm_summarizer", "smart_approver",
     "AdaptiveAgent", "AdaptiveLimiter", "AdaptiveResult", "AgentLoop", "AgentTeam", "CancelToken",
+    "Automation", "CallableSink", "FileSink", "JobSpec", "Notifier", "SideEffectLedger", "WebhookSink", "trigger_server",
     "Catalog", "MemoryStore", "SessionStore", "SkillLibrary", "memory_tools", "skill_tool", "ChatClient", "ImageError", "caption_images", "image_part", "user_content", "ChatResult", "ContextBudget", "Decision", "Delegator", "Difficulty",
     "LLMError", "LimitedRouter", "MCPClient", "MCPError", "MCPManager", "ModelProfile", "ModelSelector",
     "PolicyGate", "Reason", "Router", "RunBudget", "RunResult", "ServerConfig", "SubResult", "SubTask",
