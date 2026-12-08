@@ -437,7 +437,8 @@ def check_citations(answer: str, evidence: Evidence, require: bool = True) -> Ci
             hay = _norm(clean_evidence("\n".join(text_of[r] for r in resolved)))
             for m in _QUOTE.finditer(sent):
                 q = m.group(1) or m.group(2)
-                if m.group(1) is not None and (len(q) < 24 or " " not in q) and _norm(q) not in all_hay:
+                if (m.group(1) is not None and (len(q) < 24 or " " not in q) and _norm(q) not in all_hay
+                        and extract_tokens("`" + q + "`")):
                     continue         # a short backticked span found in NO source is the answer's own suggestion: the token
                                      # layer judges it; found in another source than the cited one it is a mis-citation
                 if _HANGUL_ANY.search(q) and not _HANGUL_ANY.search(hay):
@@ -503,11 +504,22 @@ class Lexicon:
             if not isinstance(b, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", b):
                 continue
             try:
-                p = subprocess.run([b, "--help"], capture_output=True, text=True, timeout=timeout,
-                                   stdin=subprocess.DEVNULL, errors="replace")
-                self.add_text(b + "\n" + ((p.stdout or "") + "\n" + (p.stderr or ""))[:max_chars])
-            except (OSError, subprocess.SubprocessError):
+                p = subprocess.Popen([b, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL)
+            except OSError:
                 continue
+            timer = threading.Timer(timeout, p.kill)         # a tool that hangs or floods is killed; at most max_chars are read
+            timer.start()
+            try:
+                out = p.stdout.read(max_chars)
+            except (OSError, ValueError):
+                out = b""
+            finally:
+                timer.cancel()
+                p.kill()
+                p.wait()
+                p.stdout.close()
+            self.add_text(b + "\n" + out.decode("utf-8", "replace"))
         return self
 
     def has(self, tok: Token) -> bool:
@@ -517,11 +529,12 @@ class Lexicon:
 
 
 # ----------------------------------------------------------------------------- report and gate
-_ABSTAIN = re.compile(r"출처에서 찾지 못|근거를 (?:찾|확인)(?:지 못|할 수 없)|자료에서 확인되지|확인할 수 없|"
-                      r"not found in the (?:sources|documents|provided)|cannot be confirmed|no (?:source|evidence)|"
-                      # "제공된 자료에는 X 가 포함되어 있지 않습니다" (the way a local model really says it)
+_ABSTAIN = re.compile(r"출처에서 찾지 못|근거를 (?:찾|확인)(?:지 못|할 수 없)|자료에서 확인되지|"
+                      r"not found in the (?:sources|documents|provided)|cannot be confirmed|"
+                      # "제공된 자료에는 X 가 포함되어 있지 않습니다" (the way a local model really says it). The negation must
+                      # follow the verb closely: "명시되어 있으며 재부팅은 필요하지 않습니다" is not a refusal.
                       r"자료\s*(?:\[\d+\]\s*)*(?:에서는|에는|에서|에도|에)[^.\n]{0,80}?(?:포함|명시|기술|언급|기재|나와|나타나|확인)"
-                      r"[^.\n]{0,24}?(?:않|없|못)", re.I)
+                      r"[가-힣 ]{0,6}?(?:지 않|지 못|할 수 없|되지 않)", re.I)
 
 
 def coverage_report(answer: str, question: str, evidence: Evidence, require_citations: bool = False,
@@ -550,8 +563,8 @@ def coverage_report(answer: str, question: str, evidence: Evidence, require_cita
     if _ABSTAIN.search(answer or "") and not bad and cites.ok:
         status = "abstained"
     elif toks and not evidence:
-        status = "unverified" if (lexicon is not None and not suspect) else "unchecked"
-    elif suspect and not weak or others:
+        status = "unverified" if (lexicon is not None and bad and not suspect) else "unchecked"
+    elif (suspect and (not weak or lexicon is not None)) or others:      # a lexicon's "suspect" is not softened by weak retrieval
         status = "partial"
     elif bad:
         status = "unverified"          # only plausible claims, or weak retrieval: cannot be judged by the evidence

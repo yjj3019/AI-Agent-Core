@@ -35,13 +35,14 @@ for p in a.corpus:
 rewrites = json.load(open(a.rewrites, encoding="utf-8"))
 cases = [c for c in bench.load_cases([a.cases]) if not a.only or c.id in a.only]
 
-kb, seen = KnowledgeBase(":memory:"), set()
+kb, seen, pool_docs = KnowledgeBase(":memory:"), set(), []
 for hits in corpus.values():
     for h in hits:
         key = (h.get("url"), h.get("abstract", "")[:200])
         if h.get("abstract") and key not in seen:
             seen.add(key)
             kb.add(h.get("url") or f"doc-{len(seen)}", h["abstract"])
+            pool_docs.append(h["abstract"])
 
 
 def sources(arm, case):
@@ -56,7 +57,15 @@ def facts_ok(case, text):
     return not [m for m in (s.get("missing") or []) if m not in deny]
 
 
+def pool_ceiling(case):
+    """(some single pool document holds every fact group, the pool as a whole holds them): the most any retrieval could reach."""
+    return (any(facts_ok(case, d) for d in pool_docs), facts_ok(case, "\n".join(pool_docs)))
+
+
 if a.dry:
+    ceil = [pool_ceiling(c) for c in cases]
+    print(f"pool ceiling: one document has every group for {sum(x[0] for x in ceil)} / {len(ceil)}; the pool as a whole for {sum(x[1] for x in ceil)} / {len(ceil)}  "
+          + "".join("D" if x[0] else ("u" if x[1] else ".") for x in ceil))
     for arm in "AB":
         ok = [facts_ok(c, "\n".join(s["excerpt"] for s in sources(arm, c))) for c in cases]
         print(f"arm {arm}: facts reach the sources for {sum(ok)} / {len(ok)}  " + "".join("Y" if o else "." for o in ok))
@@ -78,7 +87,7 @@ for case in cases:
                 passed = bool(bench.rule_score(case, ans.text)["pass"])
                 cov = coverage_report(ans.text, case.query, ev, adequacy_floor=a.floor)     # the question only, never the prompt that carries the sources
                 row = dict(id=case.id, arm=arm, rep=rep, passed=passed, cls=bench.answer_class(passed, ans.text),
-                           facts_in_sources=facts_ok(case, src_text), gate=cov["status"], adequacy=cov["adequacy"],
+                           facts_in_sources=facts_ok(case, src_text), pool_doc_has=pool_ceiling(case)[0], pool_union_has=pool_ceiling(case)[1], gate=cov["status"], adequacy=cov["adequacy"],
                            prompt_tokens=ans.prompt_tokens, seconds=round(time.monotonic() - t, 1))
             except Exception as e:
                 row = dict(id=case.id, arm=arm, rep=rep, error=type(e).__name__)
