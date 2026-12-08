@@ -321,6 +321,29 @@ def outcome_of(row: dict) -> str:
     return "resolved" if row["pass"] else "unresolved"
 
 
+def answer_class(passed: bool | None, text: str) -> str:
+    """correct | abstained | wrong | unscored. A pass-rate counts a declined answer as a failure and a keyword hit
+    inside a declined answer as a pass; this keeps the three apart. `abstained`: the answer says the sources do
+    not contain it (see ground._ABSTAIN) and it either failed the rule or asserts no command/path/flag/version.
+    A declined answer that still passed the rule while asserting something counts as `correct`."""
+    if passed is None:
+        return "unscored"
+    from .ground import _ABSTAIN, extract_tokens
+    declined = bool(_ABSTAIN.search(text or ""))
+    if declined and (not passed or not extract_tokens(text)):
+        return "abstained"
+    return "correct" if passed else "wrong"
+
+
+def class_counts(rows: list[tuple[bool | None, str]]) -> dict:
+    """{'correct': n, 'abstained': n, 'wrong': n, 'unscored': n, 'n': n} for (passed, answer text) pairs."""
+    out = {"correct": 0, "abstained": 0, "wrong": 0, "unscored": 0}
+    for passed, text in rows:
+        out[answer_class(passed, text)] += 1
+    out["n"] = len(rows)
+    return out
+
+
 def summarize(records: list[dict]) -> dict:
     def block(rows):
         scored = [r for r in rows if r.get("pass") is not None]
