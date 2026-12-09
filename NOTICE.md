@@ -42,3 +42,11 @@ terms and notices must be added here first.
 
 These reviews were read through summaries produced by sub-agents; see docs/OPEN_WEBUI_REVIEW_2026-12-08.md,
 docs/REFERENCE_REPOS_REVIEW_2026-12-09.md and docs/ACTIVE_AGENT_REVIEW_2026-12-09.md for what was and was not read.
+
+## Ideas adopted from the n8n review (2026-12-09; design only, nothing copied)
+
+| Project | License | Ideas informing lacore modules |
+|---|---|---|
+| n8n (n8n-io/n8n, commit 5a891335) | Sustainable Use License (not open source; `.ee.` files are not licensed for reuse and were not read) | per-call tool time limit and read-only retry (`tools.py`); crash counting with quarantine of a job that keeps killing its host, run history with rotation, duplicate-event suppression by idempotency key (`automation.py`, `trigger.py`); bounded line size on MCP stdio (`mcp.py`) |
+
+The n8n reading was done through summaries produced by sub-agents; see docs/N8N_REVIEW_2026-12-09.md for what was and was not read.

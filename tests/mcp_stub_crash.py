@@ -18,7 +18,8 @@ for line in sys.stdin:
         if msg["params"]["arguments"].get("mode") == "crash" or (
                 msg["params"]["name"] == "send" and msg["params"]["arguments"].get("to") == "crash"):
             sys.exit(3)
-        res = {"content": [{"type": "text", "text": "pong"}]}
+        big = msg["params"]["arguments"].get("mode") == "big"
+        res = {"content": [{"type": "text", "text": "x" * 5000 if big else "pong"}]}
     else:
         continue
     print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)

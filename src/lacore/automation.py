@@ -17,6 +17,7 @@ Limits: one process, jobs run one after another on the caller's thread; no catch
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import cron as _cron
+from .budget import RunBudget
 from .loop import AgentLoop, RunResult
 from .memory import _atomic_write, _lock_for
 from .notify import FileSink, Notifier, clean
@@ -65,6 +67,10 @@ class JobSpec:
     enabled: bool = True
     last_status: str = ""
     last_event_at: float = 0.0
+    max_seconds: float = 600.0                         # wall-clock budget for one run (checked before each model call)
+    crashes: int = 0                                   # consecutive runs that never finished (process died mid-run)
+    inflight: float = 0.0                              # set while a run is in progress; a leftover value = a crash
+    inflight_proc: str = ""
 
 
 def _validate(spec: JobSpec, min_interval: float) -> None:
@@ -103,12 +109,19 @@ class Automation:
                  clock: Callable[[], float] = time.time, utc_offset_minutes: int = 540, min_interval: float = 60.0,
                  max_failures: int = 3, state_key: bytes | None = None, loop_kwargs: dict | None = None,
                  suggestions: Suggestions | None = None, skills=None, approval_ttl: float = 7 * 86400.0,
-                 hard_deny=None, reviewer=None, env=None, audit_path: str | None = None):
+                 hard_deny=None, reviewer=None, env=None, audit_path: str | None = None,
+                 max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
+                 dedup_window: float = 600.0):
         """state_key: HMAC key that signs parked approvals. REQUIRED for any job with approval="queue" (the default
         per-process key would make every parked item unusable after a restart).
         approval_ttl: how long a parked approval stays valid (default 7 days).
         hard_deny / reviewer / env / audit_path: the host's policy, applied to unattended runs exactly as to attended
         ones; audit_path defaults to <directory>/audit.jsonl so unattended calls always leave a trail.
+        max_crashes: a job whose run was in progress when the process died this many times in a row is switched off
+        (a job that kills its host would otherwise kill it again at every slot) and a person is told.
+        tool_timeout: seconds one tool call may take (None = unlimited); a slow tool cannot hang the whole job.
+        history_bytes: run history (<dir>/history.jsonl) rotates to history.1.jsonl above this size.
+        dedup_window: an event delivered twice (same Idempotency key, or same payload) within this many seconds runs once.
         skills: a SkillLibrary; its index is added to the system text of any job that lists "load_skill"."""
         self.dir = Path(directory)
         self.router, self.registry = router, registry
@@ -126,6 +139,10 @@ class Automation:
         self._lock = _lock_for(self.jobs_path)
         self._ilock = _lock_for(self.inbox_path)
         self._running: set[str] = set()
+        self._proc = uuid.uuid4().hex[:8]
+        self.max_crashes, self.tool_timeout = max_crashes, tool_timeout
+        self.history_bytes, self.dedup_window = history_bytes, dedup_window
+        self._seen: dict[tuple[str, str], float] = {}
         self.log: list[tuple[float, str, str]] = []
 
     # ------------------------------------------------------------- storage
@@ -251,7 +268,7 @@ class Automation:
     # ------------------------------------------------------------ running
     def _subset(self, spec: JobSpec) -> ToolRegistry:
         reg = ToolRegistry(allow_mutating=self.registry.allow_mutating, sanitize_output=self.registry.sanitize_output,
-                           ledger=self.registry.ledger)
+                           ledger=self.registry.ledger, default_timeout=self.tool_timeout)
         for name in spec.tools:
             t = self.registry.get(name)
             if t is None:
@@ -264,6 +281,8 @@ class Automation:
         kw = dict(self.loop_kwargs)
         kw.setdefault("max_iterations", spec.max_iterations)
         kw.setdefault("approval_ttl", self.approval_ttl)
+        if spec.max_seconds:
+            kw.setdefault("limits", RunBudget(max_seconds=spec.max_seconds))
         if self.key is not None:
             kw["state_key"] = self.key
         return AgentLoop(self.router, self._subset(spec), gate, **kw)
@@ -317,6 +336,41 @@ class Automation:
             status = f"failed:{type(e).__name__}"
         return status
 
+    def _history(self, job: str, status: str, **extra) -> None:
+        """One JSON line per run outcome, rotated by size. Never raises: a full disk must not fail a job."""
+        try:
+            path = self.dir / "history.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size > self.history_bytes:
+                path.replace(self.dir / "history.1.jsonl")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": self.clock(), "job": job, "status": status, **extra}, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _recover(self) -> None:
+        """A run that was in progress when an earlier process died is a crash. Count it; after max_crashes in a
+        row the job is switched off, because the next slot would very likely kill the process again."""
+        told: list[tuple[JobSpec, int]] = []
+        with self._lock:
+            data = self._load()
+            changed = False
+            for jid, row in data.items():
+                if row.get("inflight") and row.get("inflight_proc") != self._proc and jid not in self._running:
+                    row["crashes"] = row.get("crashes", 0) + 1
+                    row["inflight"], row["inflight_proc"] = 0.0, ""
+                    if row["crashes"] >= self.max_crashes:
+                        row["enabled"] = False
+                    told.append((self._spec(row), row["crashes"]))
+                    changed = True
+            if changed:
+                self._save(data)
+        for spec, n in told:
+            self._history(spec.id, "crashed", crashes=n)
+            if not spec.enabled:
+                self._say(spec, f"{spec.id}: switched off", f"The process died while this job was running {n} times in a "
+                          "row. It stays off until a person turns it back on (set_enabled).")
+
     def _book(self, spec_id: str, status: str) -> None:
         """Record the outcome: consecutive failures pause the job and say so."""
         paused = False
@@ -328,11 +382,13 @@ class Automation:
             bad = status.startswith("failed")
             row["failures"] = row.get("failures", 0) + 1 if bad else 0
             row["last_status"] = status
+            row["inflight"], row["inflight_proc"], row["crashes"] = 0.0, "", 0     # it finished (even if it failed)
             if bad and row["failures"] >= self.max_failures:
                 row["enabled"], paused = False, True
             self._save(data)
             spec = self._spec(row)
         self.log.append((self.clock(), spec_id, status))
+        self._history(spec_id, status)
         if paused:
             self._say(spec, f"{spec_id}: paused", f"Paused after {spec.failures} failures in a row (last: {status}).")
 
@@ -342,7 +398,10 @@ class Automation:
         with self._lock:
             data = self._load()
             row = data.get(spec_id)
-            if row is None or not row.get("enabled", True) or spec_id in self._running:
+            if row is not None and spec_id in self._running:
+                self._history(spec_id, "skipped:overlap")      # a run is still going: this slot is skipped, and recorded
+                return None
+            if row is None or not row.get("enabled", True):
                 return None
             if event:
                 if not row.get("triggerable") or now - float(row.get("last_event_at", 0)) < float(row.get("min_gap", 60)):
@@ -361,6 +420,7 @@ class Automation:
                 else:
                     row["enabled"] = False                     # one-shot
             row["runs"] = row.get("runs", 0) + 1
+            row["inflight"], row["inflight_proc"] = now, self._proc
             if row.get("max_runs") and row["runs"] >= row["max_runs"] and not event:
                 row["enabled"] = False
             self._save(data)
@@ -370,6 +430,7 @@ class Automation:
     def tick(self) -> list[tuple[str, str]]:
         """Run every job that is due. Returns [(job_id, status)]."""
         out: list[tuple[str, str]] = []
+        self._recover()
         with self._lock:
             due = [r["id"] for r in self._load().values() if r.get("enabled", True)
                    and (r.get("cron") or r.get("every_seconds") or r.get("at") is not None)
@@ -386,9 +447,21 @@ class Automation:
             out.append((jid, status))
         return out
 
-    def trigger(self, job_id: str, payload: str = "") -> str:
-        """An inbound event starts a job. The payload is data for the model, fenced and redacted."""
+    def trigger(self, job_id: str, payload: str = "", key: str = "") -> str:
+        """An inbound event starts a job. The payload is data for the model, fenced and redacted.
+        key: the sender's idempotency key. A redelivery (same key, or same payload when there is no key) inside
+        dedup_window seconds is answered "duplicate" and not run again."""
+        now = self.clock()
+        ident = (key[:128] or hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()) if (key or payload) else ""
+        if ident:
+            for k in [k for k, t in self._seen.items() if now - t > self.dedup_window]:
+                del self._seen[k]
+            if (job_id, ident) in self._seen:
+                self._history(job_id, "skipped:duplicate")
+                return "duplicate"
         spec = self._claim(job_id, event=True)
+        if spec is not None and ident:
+            self._seen[(job_id, ident)] = now
         if spec is None:
             return "ignored"
         fenced = ""

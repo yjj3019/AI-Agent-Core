@@ -53,6 +53,7 @@ class MCPError(Exception):
 
 # ---------------------------------------------------------------- transports
 MAX_MCP_BODY = 32 * 1024 * 1024
+MAX_STDIO_LINE = 8 * 1024 * 1024
 
 
 class HttpTransport:
@@ -186,7 +187,16 @@ class StdioTransport:
 
     def _reader(self) -> None:
         try:
-            for line in self.proc.stdout:
+            while True:
+                line = self.proc.stdout.readline(MAX_STDIO_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_STDIO_LINE and not line.endswith("\n"):
+                    while True:                       # an oversized line is dropped whole, never buffered
+                        rest = self.proc.stdout.readline(65536)
+                        if not rest or rest.endswith("\n"):
+                            break
+                    continue
                 try:
                     msg = json.loads(line)
                 except (json.JSONDecodeError, RecursionError):
