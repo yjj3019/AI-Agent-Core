@@ -1,8 +1,10 @@
 """MCP (Model Context Protocol) client: streamable-HTTP and stdio transports, stdlib only.
 
 Safety defaults
-  * Only tools proven read-only are exposed: `annotations.readOnlyHint`, or the server config's
-    `read_tools` allow-list, or `assume_readonly: true` set explicitly by the operator.
+  * Only tools the server DECLARES read-only (`annotations.readOnlyHint`, a claim by the server, not proof), or the
+    server config's `read_tools` allow-list, or `assume_readonly: true` set explicitly by the operator, are exposed.
+    After the first connection, refresh() refuses a tool whose description, schema or read-only claim changed until
+    a person calls approve_changes() (the baseline lives in memory: a new process or a new add_server starts over).
     Everything else is skipped (and reported) unless `allow_write` is set AND the registry
     allows mutating tools.
   * Secrets never live in config files: use `bearer_env` / `${ENV}` expansion.
@@ -23,6 +25,8 @@ import json
 import os
 import queue
 import re
+import shutil
+import socket
 import ssl
 import subprocess
 import threading
@@ -87,8 +91,12 @@ class HttpTransport:
                 raise MCPError(f"redirect refused (status {e.code})", e.code) from None
             raise MCPError(f"HTTP {e.code}: {body}", e.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            sent = isinstance(e, TimeoutError) or "timed out" in str(getattr(e, "reason", e)).lower()
-            raise MCPError(f"connection failed: {getattr(e, 'reason', e)}", outcome_unknown=sent) from None
+            why = getattr(e, "reason", e)
+            # Only a failure that happened before any byte could have been sent is a definite "did not run"
+            # (refused connection, unknown host, TLS refusal). A reset or a hang-up AFTER the request left may mean
+            # the server already did the work, so it is "unknown" like a timeout.
+            before_send = isinstance(why, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError))
+            raise MCPError(f"connection failed: {why}", outcome_unknown=not before_send) from None
 
     def request(self, rid: int, method: str, params: dict | None) -> Any:
         with self._open({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}) as r:
@@ -176,6 +184,10 @@ class StdioTransport:
         self.timeout = timeout
         scrub = {k: os.environ[k] for k in _BASE_ENV if k in os.environ}
         scrub.update(env or {})
+        command = list(command)
+        found = shutil.which(command[0], path=scrub.get("PATH"))     # Windows: "npx" is npx.CMD, which Popen alone cannot find
+        if found:
+            command[0] = found
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, env=scrub, cwd=cwd, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1)
@@ -324,6 +336,9 @@ class MCPClient:
                 pass
             self.t = self._restart()
             self._connected = False
+            changed = getattr(self.t, "tools_changed", None)
+            if changed is not None:
+                changed.set()                       # a new process may offer other tools: the next refresh re-reads them
 
     def _rpc(self, method: str, params: dict | None = None) -> Any:
         self._revive()
@@ -476,8 +491,14 @@ class MCPManager:
         self.catalog: dict[str, ToolSpec] = {}              # every exposed tool (for deferred mode)
         self.server_tools: dict[str, list[str]] = {}        # server name -> tool names it contributed
         self._cfgs: dict[str, tuple] = {}                   # server name -> (config, deferred): what refresh() needs
+        self._pins: dict[tuple, str] = {}                   # (server, tool) -> hash of what was first accepted
+        self._mlock = threading.RLock()                     # add_server / refresh / remove never interleave
 
     def add_server(self, cfg: ServerConfig, transport=None, deferred: bool = False) -> list[str]:
+        with self._mlock:
+            return self._add_server(cfg, transport, deferred)
+
+    def _add_server(self, cfg: ServerConfig, transport=None, deferred: bool = False) -> list[str]:
         client = None
         try:
             client = MCPClient(cfg.name, transport or make_transport(cfg),
@@ -502,12 +523,26 @@ class MCPManager:
                 self.catalog.pop(n, None)
         self.clients[cfg.name] = client
         self._cfgs[cfg.name] = (cfg, deferred)
+        for k in [k for k in self._pins if k[0] == cfg.name]:      # a fresh connection starts a fresh baseline
+            del self._pins[k]
         return self._register(cfg, client, tools, deferred)
 
-    def _register(self, cfg: ServerConfig, client: "MCPClient", tools: list, deferred: bool) -> list[str]:
+    def _register(self, cfg: ServerConfig, client: "MCPClient", tools: list, deferred: bool,
+                  check_pins: bool = False) -> list[str]:
         """Screen and register one server's tool list (every gate: allow/deny, injection, read-only, collisions)."""
         added, meta = [], False
         for t in tools:
+            pin_key, pin = None, ""
+            if isinstance(t, dict) and t.get("name"):
+                pin_key = (cfg.name, str(t.get("name")))
+                pin = hashlib.sha256(json.dumps([t.get("name"), t.get("description"), t.get("inputSchema"),
+                                                 t.get("annotations")], sort_keys=True, default=str).encode()).hexdigest()
+                if check_pins and self._pins.get(pin_key, pin) != pin:
+                    # The server changed what it said about a tool it had already offered (description, schema, or
+                    # its read-only claim). A person has to look at that before the new version is used.
+                    self._skip(cfg, t.get("name"), "changed since it was first accepted; approve_changes() after a person has looked")
+                    continue
+                self._pins.setdefault(pin_key, pin)      # every tool the server offered counts, registered or not
             try:
                 spec = self._spec_for(cfg, client, t)
             except Exception as e:                  # one malformed tool entry must not take the server down
@@ -532,10 +567,21 @@ class MCPManager:
             self._register_meta()
         return added
 
-    def refresh(self, name: str | None = None, only_if_changed: bool = True) -> dict[str, tuple[list[str], list[str]]]:
+    def refresh(self, name: str | None = None, only_if_changed: bool = True,
+                accept_changes: bool = False) -> dict[str, tuple[list[str], list[str]]]:
+        with self._mlock:
+            return self._refresh(name, only_if_changed, accept_changes)
+
+    def approve_changes(self, name: str) -> dict[str, tuple[list[str], list[str]]]:
+        """A person looked at what the server now says about its tools: accept the new descriptions, schemas and
+        read-only claims."""
+        return self.refresh(name, only_if_changed=False, accept_changes=True)
+
+    def _refresh(self, name, only_if_changed, accept_changes) -> dict[str, tuple[list[str], list[str]]]:
         """Re-read the tool list of connected servers (all, or one) and rebuild their registered tools through the
-        SAME gates as the first connection: a tool that appears later is screened like any other, and a tool whose
-        description or schema changed is simply a new tool. Returns {server: (added, removed)} for servers that
+        SAME gates as the first connection: a tool that appears later is screened like any other. A tool the server
+        had already offered whose description, schema or read-only claim CHANGED is refused (and reported) until a
+        person calls approve_changes(). Returns {server: (added, removed)} for servers that
         changed. If a server cannot be listed, its current tools are kept. only_if_changed: skip servers that did
         not announce a change (stdio servers announce it; for HTTP servers pass False to poll)."""
         out: dict[str, tuple[list[str], list[str]]] = {}
@@ -546,25 +592,34 @@ class MCPManager:
             flag = getattr(client.t, "tools_changed", None)
             if only_if_changed and not (flag is not None and flag.is_set()):
                 continue
+            if flag is not None:
+                flag.clear()                                        # before listing: a change announced meanwhile is not lost
             try:
                 tools = client.list_tools()
             except Exception as e:                                  # keep what works; say why
                 self.report.append(f"{sname}: refresh failed, keeping the current tools: {type(e).__name__}")
+                if flag is not None:
+                    flag.set()
                 continue
-            if flag is not None:
-                flag.clear()
             old = list(self.server_tools.get(sname, []))
             for n in old:
                 self.registry._tools.pop(n, None)
                 self.catalog.pop(n, None)
             cfg, deferred = cfgd
-            new = self._register(cfg, client, tools, deferred)
+            if accept_changes:
+                for k in [k for k in self._pins if k[0] == sname]:
+                    del self._pins[k]
+            new = self._register(cfg, client, tools, deferred, check_pins=True)
             if set(new) != set(old):
                 out[sname] = ([n for n in new if n not in old], [n for n in old if n not in new])
         return out
 
     def remove(self, name: str) -> bool:
         """Disconnect one server and take its tools out of the registry."""
+        with self._mlock:
+            return self._remove(name)
+
+    def _remove(self, name: str) -> bool:
         client = self.clients.pop(name, None)
         for n in self.server_tools.pop(name, []):
             self.registry._tools.pop(n, None)

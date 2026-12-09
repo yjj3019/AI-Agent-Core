@@ -32,13 +32,16 @@ HEARTBEAT_PROMPT = (
     f"If there is nothing, reply exactly {SILENT}.")
 
 
-def silent(reply: str, ack_chars: int = 40) -> bool:
+def silent(reply: str, ack_chars: int = 12) -> bool:
     """True when the reply means "nothing to say": the token, optionally with a very short acknowledgement."""
     text = (reply or "").strip()
     if not text:
         return True
     rest, n = _SILENT_EDGE.subn("", text)
-    return n > 0 and len(rest.strip()) <= ack_chars
+    rest = rest.strip()
+    # Only a very short acknowledgement may sit next to the token. Anything longer, or with "!" or digits in it,
+    # might be a warning ("NO_REPLY - db01 is down"), and a wrongly delivered message costs less than a lost alarm.
+    return n > 0 and len(rest) <= ack_chars and len(rest.split()) <= 2 and not re.search(r"[0-9!]", rest)
 
 
 def in_quiet_hours(now: float, start: str, end: str, utc_offset_minutes: int = 540) -> bool:
