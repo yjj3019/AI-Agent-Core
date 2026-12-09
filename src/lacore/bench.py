@@ -241,7 +241,9 @@ def loop_runner(factory: Callable[[], object], system: str | None = None) -> Run
 
 def run_bench(cases: list[Case], runner: Runner, *, label: str, judge=None, repeats: int = 1,
               save_answers: bool = False, on_record: Callable[[dict], None] | None = None,
-              cancelled: Callable[[], bool] | None = None) -> dict:
+              cancelled: Callable[[], bool] | None = None, meta: dict | None = None) -> dict:
+    """meta: what the run was made with (model chain, endpoint kind, stub or real). Stored in the report so a result
+    file alone tells a stub run from a real one."""
     records = []
     stopped = False
     for case in cases:
@@ -287,8 +289,11 @@ def run_bench(cases: list[Case], runner: Runner, *, label: str, judge=None, repe
             records.append(row)
             if on_record:
                 on_record(row)
-    return {"schema": 1, "label": label, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cases_digest": digest(cases),
-            "repeats": max(1, repeats), "summary": summarize(records), "records": records}
+    rep = {"schema": 1, "label": label, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cases_digest": digest(cases),
+           "repeats": max(1, repeats), "summary": summarize(records), "records": records}
+    if meta:
+        rep["meta"] = meta
+    return rep
 
 
 def _verdict(row: dict) -> bool | None:
@@ -583,7 +588,10 @@ def main(argv=None) -> int:
     judge = llm_judge(router, args.judge_role) if args.judge_role else None
     reports = []
     for name in args.runner.split(","):
-        report = run_bench(cases, make_runner(name.strip(), router, role=args.role), label=name.strip(), judge=judge,
+        meta = {"role": args.role, "models": list(router.chain(args.role)), "judge_role": args.judge_role or None,
+                "endpoint": "settings" if (args.settings is not None and not args.base_url) else "base-url",
+                "stub": False}
+        report = run_bench(cases, make_runner(name.strip(), router, role=args.role), label=name.strip(), judge=judge, meta=meta,
                            repeats=args.repeats, save_answers=args.save_answers,
                            on_record=lambda r: print(f"{r['id']}: pass={r.get('pass')} {r.get('error', '')} {r.get('seconds')}s",
                                                      file=sys.stderr, flush=True))

@@ -8,7 +8,8 @@ from .delegate import AdaptiveLimiter, Delegator, LimitedRouter, SubResult, SubT
 from .errors import LLMError, Reason
 from .goal import Contract, GateResult, GoalLoop, VerifiedAgent, command_gate, independent_verify
 from .knowledge import KnowledgeBase, citation_gate
-from .learn import Notes, Reviewer, SkillStore
+from .learn import LearningContext, LearningRun, Notes, Reviewer, SkillStore
+from .semantic import SemanticRanker
 from .loop import AgentLoop, ResumeRefused, RunResult
 from .mcp import MCPClient, MCPError, MCPManager, ServerConfig, connect_all, load_config
 from .memory import MemoryStore, SessionStore, SkillLibrary, memory_tools, skill_tool
@@ -33,7 +34,7 @@ from .tools import ToolRegistry, ToolSpec
 
 __all__ = [
     "ResumeRefused", "ToolUnavailable", "ExecEnv", "mask_pii", "CheckpointStore", "repair_history", "HEARTBEAT_PROMPT", "silent",
-    "QdrantSearch", "VectorDBError", "vector_tool", "AttachmentError", "AttachmentSet", "Contract", "GateResult", "GoalLoop", "KnowledgeBase", "Notes", "PlanBoard",
+    "QdrantSearch", "VectorDBError", "vector_tool", "AttachmentError", "AttachmentSet", "Contract", "GateResult", "GoalLoop", "KnowledgeBase", "LearningContext", "LearningRun", "SemanticRanker", "Notes", "PlanBoard",
     "ResultVault", "Reviewer", "Scheduler", "SkillStore", "Suggestions", "VerifiedAgent", "Watcher", "ask_tool",
     "citation_gate", "command_gate", "independent_verify", "llm_summarizer", "smart_approver",
     "AdaptiveAgent", "AdaptiveLimiter", "AdaptiveResult", "AgentLoop", "AgentTeam", "CancelToken",

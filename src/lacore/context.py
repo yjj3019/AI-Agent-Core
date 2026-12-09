@@ -53,6 +53,10 @@ class ResultVault:
             text = self.get(current_session(), id)
             if text is None:
                 return "No stored result with that id in this session. Run the original tool again if you need it."
+            try:
+                offset = max(0, int(offset))              # a model may send "5" or -10
+            except (TypeError, ValueError):
+                offset = 0
             part = text[offset:offset + page_chars]
             more = len(text) - offset - len(part)
             return part + (f"\n[{more} more characters: call again with offset={offset + len(part)}]" if more > 0 else "")

@@ -262,12 +262,23 @@ REVIEW_SYSTEM = (
     '"skills": [{"name": "lower-case-name", "description": "when to use it", "body": "markdown steps", "why": "..."}]}')
 
 
+FAILURE_ADDENDUM = (
+    "\nThis task FAILED. Look only for a lesson that would have prevented the failure next time and that a tool result "
+    "in the transcript proves: a required argument form, a precondition, a path or naming convention of this "
+    "environment. Return at most ONE note with store \"environment\" worded as what to do or avoid, and quote the tool "
+    "result. Do not record outages, timeouts, missing permissions that need a person, or that the task is hard. "
+    "Return no skills. When no tool result explains the failure, return empty lists.")
+
+
 class Reviewer:
     """Run after the answer is delivered (a background thread or an idle job); it never changes that answer."""
 
     def __init__(self, router, notes: Notes | None = None, skills: SkillStore | None = None, role: str = "fast",
                  auto_apply: bool = False, queue_limit: int = 50, min_tool_results_for_skill: int = 2,
-                 queue_path=None):
+                 queue_path=None, learn_from_failure: bool = False):
+        """learn_from_failure: a run that FAILED is also reviewed, for one lesson a tool result proves (FAILURE_ADDENDUM).
+        It costs one model call per failed run and the lesson waits in the queue like any other proposal."""
+        self.learn_from_failure = learn_from_failure
         self.router, self.notes, self.skills, self.role = router, notes, skills, role
         self.auto_apply, self.queue_limit = auto_apply, queue_limit
         self.min_tools = min_tool_results_for_skill
@@ -305,15 +316,20 @@ class Reviewer:
         if self.notes:
             extra = "\n\nExisting notes (replace one by its id instead of adding a near-copy):\n" + "\n".join(
                 f"{n['id']} [{n['store']}] {n['text']}" for n in self.notes.all())
-        res = self.router.chat(self.role, [{"role": "system", "content": REVIEW_SYSTEM},
+        system = REVIEW_SYSTEM + (FAILURE_ADDENDUM if (not succeeded and self.learn_from_failure) else "")
+        res = self.router.chat(self.role, [{"role": "system", "content": system},
                                            {"role": "user", "content": f"<transcript>\n{transcript}\n</transcript>{extra}"}],
                                temperature=0, max_tokens=4096)
         obj = parse_json_object(res.content) or {}
         tool_results = sum(1 for m in messages if m.get("role") == "tool"
                            or content_text(m.get("content")).startswith("<tool_result "))
-        for item in [i for i in obj.get("notes") or [] if isinstance(i, dict)][:5]:
+        failed = not succeeded and self.learn_from_failure
+        for item in [i for i in obj.get("notes") or [] if isinstance(i, dict)][:(1 if failed else 5)]:
             if not self.notes:
                 break
+            if failed and item.get("store") != "environment":
+                out["rejected"].append({"item": item, "reason": "a failure lesson is about the environment, not the user"})
+                continue
             if not grounded(item.get("quote", ""), messages):
                 out["rejected"].append({"item": item, "reason": "the quote is not in any user message or tool result"})
                 continue
@@ -321,7 +337,7 @@ class Reviewer:
             # file proves that the words exist, not that they should steer future conversations
             self._offer({"kind": "note", "store": item.get("store"), "text": item.get("text"),
                          "quote": item.get("quote"), "replace": item.get("replace") or None}, out,
-                        trusted=allow_auto and grounded(item.get("quote", ""), messages, user_only=True))
+                        trusted=allow_auto and not failed and grounded(item.get("quote", ""), messages, user_only=True))
         for item in [i for i in obj.get("skills") or [] if isinstance(i, dict)][:2]:
             if not self.skills:
                 break
@@ -383,3 +399,73 @@ class Reviewer:
         with self._lock:
             self._pending.pop(proposal_id, None)
             self._persist()
+
+
+class LearningRun:
+    """One run's view of what was learned. Take it with LearningContext.begin()."""
+
+    def __init__(self, ctx: "LearningContext"):
+        self._ctx = ctx
+        self.loaded: list[str] = []
+        self._lock = threading.Lock()
+
+    def system(self, base: str | None = None, task: str = "", skills: bool = True) -> str:
+        """`base` plus saved notes, the index of active skills and the notes that match `task`. Stable text first
+        (it caches), what depends on the task last."""
+        c, parts = self._ctx, [base or ""]
+        if c.notes is not None:
+            parts.append(c.notes.prompt_block())
+        if c.skills is not None and skills:
+            parts.append(c.skills.index_block())
+        if c.memory is not None and task:
+            try:
+                parts.append(c.memory.recall(task, c.recall_tokens, c.recall_limit))
+            except Exception:
+                pass                                       # recall is a bonus; the run must not depend on it
+        return "\n\n".join(p for p in parts if p and p.strip())
+
+    def tool(self) -> ToolSpec | None:
+        """load_skill that remembers which skills this run opened, so finish() can score them."""
+        if self._ctx.skills is None:
+            return None
+
+        def seen(name: str) -> None:
+            with self._lock:
+                if name not in self.loaded:
+                    self.loaded.append(name)
+        return self._ctx.skills.tool(on_load=seen)
+
+    def finish(self, ok: bool, calls: int = 0) -> dict[str, str | None]:
+        """Report how the run ended to every skill it loaded. A skill that keeps ending badly is retired and stops
+        being offered (SkillLibrary and SkillStore.index_block both skip it). Returns {skill: state}."""
+        out: dict[str, str | None] = {}
+        if self._ctx.skills is None:
+            return out
+        with self._lock:
+            names = list(self.loaded)
+        for name in names:
+            try:
+                out[name] = self._ctx.skills.record(name, ok, calls)
+            except Exception:
+                out[name] = None
+        return out
+
+
+class LearningContext:
+    """Closes the learning loop: notes and skills a person approved reach the NEXT run, and the outcome of runs that
+    used a skill is written back to its score. Without this, learning only stored things.
+
+        ctx = LearningContext(notes=Notes(p), skills=SkillStore(d), memory=MemoryStore(m))
+        run = ctx.begin()
+        registry.register(run.tool())                       # a per-run load_skill (or use Automation(learning=ctx))
+        res = loop.run(task, system=run.system(base, task))
+        run.finish(res.ok, res.usage.get("calls", 0))
+    """
+
+    def __init__(self, notes: Notes | None = None, skills: SkillStore | None = None, memory=None,
+                 recall_tokens: int = 600, recall_limit: int = 3):
+        self.notes, self.skills, self.memory = notes, skills, memory
+        self.recall_tokens, self.recall_limit = recall_tokens, recall_limit
+
+    def begin(self) -> LearningRun:
+        return LearningRun(self)

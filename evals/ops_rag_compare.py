@@ -17,7 +17,7 @@ ap.add_argument("--settings")
 ap.add_argument("--corpus", nargs="+", required=True)
 ap.add_argument("--rewrites", required=True)
 ap.add_argument("--cases", nargs="+", default=[os.path.join(os.path.dirname(__file__), "pending_ops_ko.jsonl")])
-ap.add_argument("--out")
+ap.add_argument("--out", required=True, help="result folder (rows are also appended to partial.jsonl as they finish)")
 ap.add_argument("--repeats", type=int, default=2)
 ap.add_argument("--limit", type=int, default=5)
 ap.add_argument("--role", default="general")
@@ -30,6 +30,7 @@ ap.add_argument("--fallback", type=float, metavar="FLOOR",
                      "the prompt also allows a clearly labelled general-knowledge answer; other pairs are skipped (their answers are the baseline)")
 ap.add_argument("--only", nargs="*", help="restrict to these case ids")
 a = ap.parse_args()
+os.makedirs(a.out, exist_ok=True)
 
 corpus = {}
 for p in a.corpus:
@@ -124,6 +125,8 @@ for case in cases:
             except Exception as e:
                 row = dict(id=case.id, arm=arm, rep=rep, error=type(e).__name__)
             rows.append(row)
+            with open(os.path.join(a.out, "partial.jsonl"), "a", encoding="utf-8") as _p:   # an interrupted run keeps what it measured
+                _p.write(json.dumps(row, ensure_ascii=False) + "\n")
             if "error" not in row:
                 answers.append(dict(id=case.id, arm=arm, rep=rep, answer=ans.text, sources=[x[1] for x in ev]))
             print(row["id"], arm, rep, row.get("cls", row.get("error")), row.get("gate", ""), flush=True)

@@ -122,7 +122,7 @@ def compress(messages: list[dict], target_tokens: int, keep_head: int = 2, keep_
         if summary is None:                              # the host summarizer failed: drop the middle instead
             summary = f"[{tail - head} earlier messages were dropped to fit the context window]"
         text = SUMMARY_LABEL + summary
-        pinned = _live_question(out[head:tail])
+        pinned = None if _live_question(out[tail:]) else _live_question(out[head:tail])   # the kept tail already carries the newest request
         if pinned:
             text += "\n\n" + _PIN + truncate_to_tokens(pinned, 2000)
         # Keep strict role alternation: fold into the preceding user message when there is one.
@@ -156,4 +156,9 @@ def _shrink_tail(out: list[dict], target_tokens: int) -> list[dict]:
                 if had and SUMMARY_LABEL not in text:      # the untrusted-summary warning must survive shrinking
                     text = SUMMARY_LABEL + text
                 out[i] = {**out[i], "content": text}
+    if messages_tokens(out) > target_tokens and out:    # the newest turn alone is over the budget: keep its start and end
+        last = out[-1]
+        if last.get("role") != "system" and isinstance(last.get("content"), str):
+            rest = messages_tokens(out) - messages_tokens([last])
+            out[-1] = {**last, "content": truncate_to_tokens(last["content"], max(256, target_tokens - rest))}
     return out

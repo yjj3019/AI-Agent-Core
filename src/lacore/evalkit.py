@@ -26,11 +26,12 @@ class Case:
     expected_tier: str | None = None
     expect_contains: list[str] | None = None
     tools: list[str] | None = None        # restrict the registry to these tool names (None = all)
+    split: str | None = None              # "train" (used for tuning) or "test" (for reporting); None = unsplit
 
 
 def load_cases(path: str) -> list[Case]:
     cases: list[Case] = []
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         for n, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -42,7 +43,8 @@ def load_cases(path: str) -> list[Case]:
                     raise ValueError(f"unknown tier {tier!r}")
                 cases.append(Case(str(d.get("id", f"case{n}")), str(d["task"]), tier,
                                   ([d["expect_contains"]] if isinstance(d["expect_contains"], str) else list(d["expect_contains"])) if d.get("expect_contains") else None,
-                                  ([d["tools"]] if isinstance(d["tools"], str) else list(d["tools"])) if d.get("tools") is not None else None))
+                                  ([d["tools"]] if isinstance(d["tools"], str) else list(d["tools"])) if d.get("tools") is not None else None,
+                                  d.get("split")))
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 raise ValueError(f"{path}:{n}: {e}") from e
     return cases
@@ -193,7 +195,11 @@ def main(argv: list[str] | None = None) -> int:
                                 description="Offline difficulty-routing eval (no model server needed).")
     p.add_argument("cases", help="JSONL case file")
     args = p.parse_args(argv)
-    print(report({"difficulty": eval_difficulty(load_cases(args.cases))}))
+    cases = load_cases(args.cases)
+    sections = {"difficulty": eval_difficulty(cases)}
+    for split in sorted({c.split for c in cases if c.split}):       # tuned-on and held-out numbers are never merged silently
+        sections[f"difficulty [{split}]"] = eval_difficulty([c for c in cases if c.split == split])
+    print(report(sections))
     return 0
 
 

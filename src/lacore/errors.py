@@ -77,6 +77,8 @@ def classify(status: int | None, body: str = "") -> Reason:
             return Reason.MODEL_NOT_FOUND
         return Reason.BAD_REQUEST
     if status >= 500:
+        if _OVERFLOW.search(body) and status not in (502, 503, 504, 529):      # some servers answer an overflow with 500
+            return Reason.CONTEXT_OVERFLOW
         return Reason.SERVER
     return Reason.UNKNOWN
 

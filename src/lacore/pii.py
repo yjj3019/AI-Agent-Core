@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import re
 
-_RRN = re.compile(r"(?<!\d)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[- ]?([1-4]\d{6})(?!\d)")
-_CARD = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
-_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_RRN = re.compile(r"(?<!\d)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[- ]?([1-8]\d{6})(?!\d)")
+_CARD = re.compile(r"(?<!\d)\d(?:[ -]?\d)*(?!\d)")        # a whole run of digit groups; card() looks inside it
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,}")   # anchored at the start of a run: linear
 _PHONE = re.compile(r"(?<!\d)01[016789][- .]?\d{3,4}[- .]?\d{4}(?!\d)")
 
 
@@ -41,10 +41,22 @@ def mask(text: str, kinds: tuple[str, ...] = ("rrn", "card", "email", "phone")) 
         text = _RRN.sub(lambda m: "[RRN]" if _rrn_ok(re.sub(r"\D", "", m.group(0))) else m.group(0), text)
     if "card" in kinds:
         def card(m):
-            d = re.sub(r"\D", "", m.group(0))
-            return "[CARD]" if 13 <= len(d) <= 19 and _luhn(d) else m.group(0)
+            whole = m.group(0)
+            if len(whole) > 400:                       # not a card number: a long run of digit groups (a table, a hash list)
+                return whole
+            groups = [(g.start(), g.end()) for g in re.finditer(r"\d+", whole)]
+            for i in range(len(groups)):                # a card may follow other digits ("order 12345 4111 1111 1111 1111")
+                n = 0
+                for j in range(i, len(groups)):
+                    n += groups[j][1] - groups[j][0]
+                    if n > 19:
+                        break
+                    d = re.sub(r"\D", "", whole[groups[i][0]:groups[j][1]])
+                    if 13 <= len(d) <= 19 and _luhn(d):
+                        return whole[:groups[i][0]] + "[CARD]" + whole[groups[j][1]:]
+            return whole
         text = _CARD.sub(card, text)
-    if "email" in kinds:
+    if "email" in kinds and "@" in text:
         text = _EMAIL.sub("[EMAIL]", text)
     if "phone" in kinds:
         text = _PHONE.sub("[PHONE]", text)

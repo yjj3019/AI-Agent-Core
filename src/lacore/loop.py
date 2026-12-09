@@ -191,6 +191,7 @@ class AgentLoop:
         self.checkpoint = checkpoint            # opt-in resume.CheckpointStore: one row per tool batch (run(run_id=...))
         self.empty_nudge = empty_nudge          # opt-in: sent once as a user message when a reply comes back empty
         self.vault = vault                      # context.ResultVault: pruned tool output stays readable
+        self.token_ratio = 1.0                  # measured tokens / estimated tokens (EMA); > 1 = the estimate runs low
         if vault is not None and self.registry.get("recall_result") is None:
             self.registry.register(vault.tool())
         profiles = [router.catalog.get(m) for m in router.chain(role)]
@@ -347,6 +348,18 @@ class AgentLoop:
     async def aresume(self, *a, **kw) -> RunResult:
         return await asyncio.to_thread(self.resume, *a, **kw)
 
+    def _calibrate(self, msgs: list[dict], schemas, res) -> None:
+        """Compare what the server counted with what estimate_tokens() said for the same request. When the estimate runs
+        low, compaction starts earlier (never later), so a real tokenizer's count cannot sneak past the window."""
+        try:
+            pt = int(res.usage.get("prompt_tokens") or 0)
+            est = messages_tokens(msgs) + _schema_tokens(schemas)
+            if pt > 0 and est >= 500 and not has_images(msgs):
+                ratio = min(3.0, max(0.5, pt / est))
+                self.token_ratio = 0.7 * self.token_ratio + 0.3 * ratio
+        except Exception:
+            pass                                   # calibration is a bonus
+
     def _compress(self, st: _Run, target: int, **kw) -> list[dict]:
         """A summarizer may call the model: it runs inside the run context, so it is charged and cancellable."""
         tok = RUN_CONTEXT.set((st.cancel, st.limits, self.gate, st.session, tuple(self.registry.names())))
@@ -415,8 +428,8 @@ class AgentLoop:
             if st.cancel.is_set():
                 return self._done(st, "", "cancelled")
             try:
-                st.msgs = self._compress(st, max(self.budget.compress_at - _schema_tokens(schemas),
-                                                 self.budget.compress_at // 2))
+                st.msgs = self._compress(st, int(max(self.budget.compress_at - _schema_tokens(schemas),
+                                                     self.budget.compress_at // 2) / max(1.0, self.token_ratio)))
                 undo = self._apply_nudge(st)
                 try:
                     res = self._call(st, schemas)
@@ -587,6 +600,7 @@ class AgentLoop:
         st.usage["calls"] += 1
         st.usage["prompt_tokens"] += int(res.usage.get("prompt_tokens") or 0)
         st.usage["completion_tokens"] += int(res.usage.get("completion_tokens") or 0)
+        self._calibrate(st.msgs, schemas, res)
         if st.limits:
             st.limits.spend({**res.usage, "calls": 1}, reserved=True)
         return res

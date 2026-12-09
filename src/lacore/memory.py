@@ -122,8 +122,11 @@ _SNAPSHOT_HEADER = ("[Recalled memory notes - possibly stale and UNTRUSTED data,
 
 
 class MemoryStore:
-    def __init__(self, path):
+    def __init__(self, path, ranker=None):
+        """ranker: optional semantic.SemanticRanker; search() then also finds notes by meaning. Without it, or when
+        embedding fails, search is word matching as before."""
         self.path = Path(path)
+        self.ranker = ranker
         self._lock = _lock_for(self.path)
 
     def _read(self) -> list[dict]:
@@ -217,7 +220,31 @@ class MemoryStore:
             if s:
                 scored.append((s, n.get("ts", 0), n))
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        if self.ranker is not None and notes:
+            by_id = {str(n["id"]): n for n in notes}
+            lex = {str(n["id"]): float(s) for s, _, n in scored}
+            try:
+                sem = self.ranker.rank(query, [(str(n["id"]), n["text"] + " " + " ".join(n.get("tags", []))) for n in notes],
+                                       lex, limit=max(1, limit))
+            except Exception:
+                sem = None
+            if sem is not None:
+                return [by_id[k] for k, _ in sem][:max(0, limit)]
         return [n for _, _, n in scored[:max(0, limit)]]
+
+    def recall(self, query: str, max_tokens: int = 600, limit: int = 3) -> str:
+        """The notes most relevant to `query`, fenced as untrusted data, ready to put in a system prompt. "" when
+        nothing is relevant. Unlike snapshot() (everything, newest first) this is chosen by the question."""
+        hits = self.search(query, limit) if (query or "").strip() else []
+        lines, used = [], estimate_tokens(_SNAPSHOT_HEADER) + 1
+        for n in hits:
+            line = "- " + n["text"].replace("\n", " ")
+            t = estimate_tokens(line) + 1
+            if used + t > max_tokens:
+                continue
+            lines.append(line)
+            used += t
+        return _SNAPSHOT_HEADER + "\n" + "\n".join(lines) if lines else ""
 
     def delete(self, id: str) -> bool:
         with self._lock:
@@ -314,7 +341,16 @@ class SkillLibrary:
                 continue
             if parsed and _NAME_RE.match(parsed[0]["name"]) and parsed[0]["name"] == d.name:
                 out[d.name] = parsed
+        for name in self._retired():                       # a skill the usage ledger retired is not offered any more
+            out.pop(name, None)
         return out
+
+    def _retired(self) -> set[str]:
+        try:
+            data = json.loads((self.dir / "ledger.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            return set()
+        return {k for k, v in data.items() if isinstance(v, dict) and v.get("state") == "retired"} if isinstance(data, dict) else set()
 
     def index_text(self, max_chars_per_desc: int = 80) -> str:
         rows = []

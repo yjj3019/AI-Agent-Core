@@ -103,6 +103,8 @@ class ChatClient:
                  ca_file: str | None = None, verify_tls: bool = True):
         """ca_file: PEM bundle of an internal CA (closed networks). verify_tls=False disables certificate
         checks entirely: only for a throw-away test against a self-signed server, never in production."""
+        if not base_url.lower().startswith(("http://", "https://")):
+            raise ValueError("base_url must be an http:// or https:// address")      # the default opener would also open file: and ftp:
         self.base_url = base_url.rstrip("/")
         self._opener = _OPENER
         if base_url.lower().startswith("https://") and (ca_file or not verify_tls):
@@ -126,6 +128,8 @@ class ChatClient:
         except urllib.error.HTTPError as e:
             try:
                 body = e.read(4096).decode("utf-8", "replace")[:2000]
+            except (OSError, http.client.HTTPException):
+                body = ""                                  # an error body that stalls or is cut off: the status still classifies it
             finally:
                 e.close()
             if 300 <= e.code < 400:
@@ -135,6 +139,8 @@ class ChatClient:
         except TimeoutError:
             raise LLMError(Reason.TIMEOUT, "request timed out") from None
         except urllib.error.URLError as e:
+            if isinstance(e.reason, TimeoutError):          # a connect timeout is a timeout, not "the network"
+                raise LLMError(Reason.TIMEOUT, "connection timed out") from None
             raise LLMError(Reason.NETWORK, str(e.reason)) from None
         except (OSError, http.client.HTTPException) as e:
             raise LLMError(Reason.NETWORK, f"{type(e).__name__}: {e}") from None
@@ -242,7 +248,7 @@ class ChatClient:
                             state["emitted"] = True
                             on_delta(res.content)
                         return res
-                    return self._read_stream(resp, model, on_delta, state)
+                    return self._read_stream(resp, model, on_delta, state, cancel)
             except TimeoutError:
                 raise LLMError(Reason.TIMEOUT, "stream stalled") from None
             except (OSError, http.client.HTTPException) as e:
@@ -253,7 +259,7 @@ class ChatClient:
         return self._with_retries(once, started=lambda: state["emitted"], cancel=cancel)
 
     @staticmethod
-    def _read_stream(resp, model: str, on_delta, state) -> ChatResult:
+    def _read_stream(resp, model: str, on_delta, state, cancel=None) -> ChatResult:
         content, reasoning, finish, usage, done = [], [], "", {}, False
         calls: dict[int, dict] = {}
         total = 0
@@ -264,6 +270,10 @@ class ChatClient:
             raw = readline(MAX_RESPONSE_BYTES - total + 1) if readline else next(lines, b"")
             if not raw:
                 break
+            if cancel is not None and cancel.is_set():        # Stop must end the generation, not wait for it to finish
+                e = LLMError(Reason.UNKNOWN, "cancelled while streaming")
+                e.cancelled = True
+                raise e
             total += len(raw)
             if total > MAX_RESPONSE_BYTES:
                 raise LLMError(Reason.SERVER, f"stream larger than {MAX_RESPONSE_BYTES} bytes")
@@ -284,7 +294,9 @@ class ChatClient:
                 err = chunk["error"]
                 msg = err.get("message") if isinstance(err, dict) else err
                 from .redact import redact
-                raise LLMError(Reason.SERVER, "stream error: " + redact(str(msg))[:300])
+                kind = classify(400, str(msg))                  # a context overflow inside the stream is still an overflow: compress, do not resend
+                raise LLMError(Reason.CONTEXT_OVERFLOW if kind is Reason.CONTEXT_OVERFLOW else Reason.SERVER,
+                               "stream error: " + redact(str(msg))[:300])
             if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
                 usage = chunk["usage"]
             choices = chunk.get("choices")
@@ -353,13 +365,17 @@ class ChatClient:
             batch = [t if estimate_tokens(t) <= max_input_tokens else chunk_text(t, max_input_tokens)[0]
                      for t in texts[i:i + batch_size]]
             data = self._with_retries(lambda b=batch: self._post("/embeddings", {"model": model, "input": b}, timeout))
-            rows = data.get("data")
+            rows = data.get("data") if isinstance(data, dict) else None
             if not isinstance(rows, list) or len(rows) != len(batch):
                 raise LLMError(Reason.SERVER, "embedding response does not match the request")
             if not all(isinstance(r, dict) and isinstance(r.get("embedding"), list) for r in rows):
                 raise LLMError(Reason.SERVER, "embedding response rows are malformed")
-            out += [r["embedding"] for r in sorted(
+            vecs = [r["embedding"] for r in sorted(
                 rows, key=lambda r: r.get("index") if isinstance(r.get("index"), int) else 0)]
+            if not all(v and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in v)
+                       for v in vecs) or len({len(v) for v in vecs}) != 1:
+                raise LLMError(Reason.SERVER, "embedding vectors are empty, non-numeric or of unequal length")
+            out += vecs
         return out
 
     def models_raw(self, timeout: float | None = None) -> dict:
@@ -370,6 +386,10 @@ class ChatClient:
                 data = json.loads(_read_capped(resp).decode("utf-8"))
         except (ValueError, RecursionError):
             raise LLMError(Reason.SERVER, "invalid /models body") from None
+        except TimeoutError:
+            raise LLMError(Reason.TIMEOUT, "reading /models timed out") from None
+        except (OSError, http.client.HTTPException) as e:
+            raise LLMError(Reason.NETWORK, f"{type(e).__name__} while reading /models") from None
         return data if isinstance(data, dict) else {}
 
     def list_models(self, timeout: float | None = None) -> list[str]:
@@ -407,8 +427,10 @@ class ChatClient:
             raise LLMError(Reason.SERVER, "rerank response has no results")
         try:
             pairs = [(int(r["index"]), float(r.get("relevance_score", r.get("score")))) for r in rows]
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
             raise LLMError(Reason.SERVER, "rerank response is malformed") from None
+        if any(not (0 <= i < len(documents)) or not math.isfinite(sc) for i, sc in pairs):
+            raise LLMError(Reason.SERVER, "rerank response has an index out of range or a score that is not a number")
         pairs.sort(key=lambda p: -p[1])
         return pairs[:top_n] if top_n else pairs
 
@@ -458,6 +480,8 @@ class Router:
             chain = tuple(m for m in chain if self.catalog.get(m).vision)
             if not chain:
                 raise LLMError(Reason.BAD_REQUEST, f"role {role!r} has no vision-capable model for image input")
+        if not chain:
+            raise LLMError(Reason.BAD_REQUEST, f"role {role!r} has no model configured")
         last: LLMError | None = None
         for model in chain:
             try:

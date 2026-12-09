@@ -66,6 +66,20 @@ class ToolRegistry:
                 raise RegistryError(f"duplicate tool {spec.name}")
             self._tools[spec.name] = spec
 
+    def derive(self, *extra: ToolSpec) -> "ToolRegistry":
+        """A new registry with the same settings and tools plus `extra`. The host's registry is not touched, so a
+        helper (a plan tool, a skill loader) can be added for one run only."""
+        out = ToolRegistry(allow_mutating=self.allow_mutating, sanitize_output=self.sanitize_output, ledger=self.ledger,
+                           default_timeout=self.default_timeout)
+        with self._rlock:
+            tools = list(self._tools.values())
+        for t in tools:
+            out.register(t)
+        for t in extra:
+            if out.get(t.name) is None:
+                out.register(t)
+        return out
+
     def unregister(self, name: str) -> None:
         with self._rlock:
             self._tools.pop(name, None)
