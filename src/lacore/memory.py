@@ -36,6 +36,11 @@ def _atomic_write(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())            # after a power cut the new file must not be an empty one
+            except OSError:
+                pass
         _replace(tmp, path)
     except BaseException:
         try:

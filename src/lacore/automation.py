@@ -17,9 +17,11 @@ Limits: one process, jobs run one after another on the caller's thread; no catch
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 import uuid
@@ -51,6 +53,7 @@ class JobSpec:
     id: str
     prompt: str
     tools: list[str] = field(default_factory=list)      # the ONLY tools this job may call
+    mcp_tools: list[str] = field(default_factory=list)  # with "mcp_call_tool" in tools: the deferred MCP tools it may reach
     cron: str = ""                                     # "m h dom mon dow"
     every_seconds: float = 0.0
     at: float | None = None                            # one-shot epoch seconds
@@ -72,6 +75,35 @@ class JobSpec:
     crashes: int = 0                                   # consecutive runs that never finished (process died mid-run)
     inflight: float = 0.0                              # set while a run is in progress; a leftover value = a crash
     inflight_proc: str = ""
+
+
+_PROC = uuid.uuid4().hex[:8]
+
+
+def _limit_call(spec: ToolSpec, allowed: set) -> ToolSpec:
+    """mcp_call_tool for a job: only the MCP tools the job names (the shared catalog holds every deferred tool)."""
+    orig, orig_resolve = spec.fn, spec.resolve
+
+    def call(name: str, arguments: dict | None = None):
+        if name not in allowed:
+            raise PermissionError(f"this job may not use the MCP tool '{name}'")
+        return orig(name=name, arguments=arguments)
+
+    def resolve(a):
+        if not isinstance(a, dict) or a.get("name") not in allowed or orig_resolve is None:
+            return None
+        return orig_resolve(a)
+    return dataclasses.replace(spec, fn=call, resolve=resolve)
+
+
+def _limit_search(spec: ToolSpec, allowed: set) -> ToolSpec:
+    orig = spec.fn
+
+    def search(query: str, limit: int = 5):
+        text = orig(query=query, limit=10)
+        blocks = [b for b in str(text).split("\n\n") if b.split(":", 1)[0].strip() in allowed]
+        return "\n\n".join(blocks[:max(1, min(int(limit), 10))]) or "no matching tools"
+    return dataclasses.replace(spec, fn=search)
 
 
 def _validate(spec: JobSpec, min_interval: float) -> None:
@@ -103,6 +135,10 @@ def _validate(spec: JobSpec, min_interval: float) -> None:
         raise ValueError("max_iterations must be 1-50")
     if not all(isinstance(t, str) and t for t in spec.tools):
         raise ValueError("tools must be a list of names")
+    if not all(isinstance(t, str) and t for t in spec.mcp_tools):
+        raise ValueError("mcp_tools must be a list of names")
+    if "mcp_call_tool" in spec.tools and not spec.mcp_tools:
+        raise ValueError("a job that lists mcp_call_tool must also name the MCP tools it may reach in mcp_tools")
 
 
 class Automation:
@@ -144,7 +180,9 @@ class Automation:
         self._lock = _lock_for(self.jobs_path)
         self._ilock = _lock_for(self.inbox_path)
         self._running: set[str] = set()
-        self._proc = uuid.uuid4().hex[:8]
+        self._proc = _PROC                               # one id per PROCESS: a second Automation here is not a crash
+        self._seen_lock = threading.Lock()
+        self._noted_overlap: set[str] = set()
         self.learner = learner
         self.before_run = before_run
         self.vault = (loop_kwargs or {}).get("vault") or ResultVault()
@@ -243,6 +281,9 @@ class Automation:
         """A tool the agent may use to SUGGEST a recurring job. It only fills the suggestion queue."""
         def propose(key: str, title: str, prompt: str, cron: str = "", every_seconds: float = 0.0,
                     tools: list | None = None) -> str:
+            with self._lock:
+                if key in self._load():
+                    return "not suggested: a job with that name already exists"
             try:
                 spec = JobSpec(id=key, prompt=prompt, tools=[str(t) for t in (tools or [])], cron=cron,
                                every_seconds=float(every_seconds or 0))
@@ -268,6 +309,10 @@ class Automation:
         row = next((r for r in self.suggestions.pending() if r["key"] == key), None)
         if row is None:
             raise KeyError(f"no pending suggestion {key}")
+        with self._lock:
+            if key in self._load():
+                raise ValueError(f"a job named {key} already exists; accepting would replace it. Remove it first or "
+                                 "decline the suggestion")
         d = json.loads(row["detail"])
         keep = [t for t in d.get("tools", []) if (s := self.registry.get(t)) is not None and s.readonly]
         spec = self.add_job(JobSpec(id=key, prompt=d["prompt"], tools=keep, cron=d.get("cron", ""),
@@ -279,10 +324,15 @@ class Automation:
     def _subset(self, spec: JobSpec) -> ToolRegistry:
         reg = ToolRegistry(allow_mutating=self.registry.allow_mutating, sanitize_output=self.registry.sanitize_output,
                            ledger=self.registry.ledger, default_timeout=self.tool_timeout)
+        allowed = set(spec.mcp_tools)
         for name in spec.tools:
             t = self.registry.get(name)
             if t is None:
                 raise ValueError(f"tool {name} is not registered")
+            if name == "mcp_call_tool":
+                t = _limit_call(t, allowed)
+            elif name == "mcp_search_tools":
+                t = _limit_search(t, allowed)
             reg.register(t)
         return reg
 
@@ -345,7 +395,8 @@ class Automation:
                     self.before_run()                 # e.g. MCPManager.refresh: pick up tools a server added since the last run
                 except Exception:
                     pass                              # a failing refresh must not stop the job; the old tools stay
-            res = self._loop(spec).run(prompt, system=system, session_id=f"job:{spec.id}")
+            extra = {"run_id": f"job:{spec.id}:{spec.runs}"} if self.loop_kwargs.get("checkpoint") is not None else {}
+            res = self._loop(spec).run(prompt, system=system, session_id=f"job:{spec.id}", **extra)
             status = self._finish(spec, res)
             if self.learner is not None and res.ok:
                 threading.Thread(target=self._learn, args=(spec.id, res.messages), daemon=True).start()
@@ -369,8 +420,11 @@ class Automation:
         try:
             path = self.dir / "history.jsonl"
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path.exists() and path.stat().st_size > self.history_bytes:
-                path.replace(self.dir / "history.1.jsonl")
+            try:
+                if path.exists() and path.stat().st_size > self.history_bytes:
+                    path.replace(self.dir / "history.1.jsonl")
+            except OSError:
+                pass                                       # the rotated file is open elsewhere: keep appending, rotate later
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"t": self.clock(), "job": job, "status": status, **extra}, ensure_ascii=False) + "\n")
         except OSError:
@@ -415,6 +469,7 @@ class Automation:
                 row["enabled"], paused = False, True
             self._save(data)
             spec = self._spec(row)
+        self._noted_overlap.discard(spec_id)
         self.log.append((self.clock(), spec_id, status))
         self._history(spec_id, status)
         if paused:
@@ -427,12 +482,17 @@ class Automation:
             data = self._load()
             row = data.get(spec_id)
             if row is not None and spec_id in self._running:
-                self._history(spec_id, "skipped:overlap")      # a run is still going: this slot is skipped, and recorded
+                if spec_id not in self._noted_overlap:          # said once per run, not at every tick
+                    self._noted_overlap.add(spec_id)
+                    self._history(spec_id, "skipped:overlap")
                 return None
             if row is None or not row.get("enabled", True):
                 return None
             if event:
-                if not row.get("triggerable") or now - float(row.get("last_event_at", 0)) < float(row.get("min_gap", 60)):
+                if not row.get("triggerable"):
+                    return None
+                if now - float(row.get("last_event_at", 0)) < float(row.get("min_gap", 60)):
+                    self._history(spec_id, "skipped:min_gap")
                     return None
                 row["last_event_at"] = now
             else:
@@ -482,14 +542,17 @@ class Automation:
         now = self.clock()
         ident = (key[:128] or hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()) if (key or payload) else ""
         if ident:
-            for k in [k for k, t in self._seen.items() if now - t > self.dedup_window]:
-                del self._seen[k]
-            if (job_id, ident) in self._seen:
+            with self._seen_lock:
+                for k in [k for k, t in list(self._seen.items()) if now - t > self.dedup_window]:
+                    self._seen.pop(k, None)
+                dup = (job_id, ident) in self._seen
+            if dup:
                 self._history(job_id, "skipped:duplicate")
                 return "duplicate"
         spec = self._claim(job_id, event=True)
         if spec is not None and ident:
-            self._seen[(job_id, ident)] = now
+            with self._seen_lock:
+                self._seen[(job_id, ident)] = now
         if spec is None:
             return "ignored"
         fenced = ""
@@ -501,13 +564,17 @@ class Automation:
             status = self._execute(spec, spec.prompt + fenced)
         finally:
             self._running.discard(job_id)
+        if ident and status.startswith("failed"):
+            with self._seen_lock:                            # a failed delivery must be retryable by the sender
+                self._seen.pop((job_id, ident), None)
         self._book(job_id, status)
         return status
 
     # --------------------------------------------------------------- inbox
     def inbox(self) -> list[dict]:
         with self._ilock:
-            return [{"id": k, "job": v["job"], "created": v["created"], "pending": v["pending"]}
+            return [{"id": k, "job": v["job"], "created": v["created"], "pending": v["pending"],
+                     "resuming": bool(v.get("resuming"))}
                     for k, v in self._inbox().items()]
 
     def resolve(self, inbox_id: str, decisions: dict[str, str]) -> str:
@@ -515,11 +582,20 @@ class Automation:
         If the saved state is refused up front (expired, tampered, wrong key) nothing ran, so the item is KEPT with
         the reason, for a person to look at or discard()."""
         with self._ilock:
-            item = self._inbox().get(inbox_id)
-        if item is None:
-            raise KeyError(f"no inbox item {inbox_id}")
+            box = self._inbox()
+            item = box.get(inbox_id)
+            if item is None:
+                raise KeyError(f"no inbox item {inbox_id}")
+            if item.get("resuming"):
+                # An earlier resolve started this and never finished (the process died?). The approved tool may have
+                # run already: running it again could do it twice. A person has to check, then discard().
+                raise RuntimeError(f"inbox item {inbox_id} was already being resumed; its outcome is unknown. "
+                                   "Check what happened, then discard() it")
+            item["resuming"] = self.clock()
+            self._inbox_save(box)                            # on disk BEFORE anything runs
         row = self._load().get(item["job"])
         if row is None:
+            self.discard(inbox_id)
             raise KeyError(f"job {item['job']} no longer exists")
         spec = self._spec(row)
         try:
@@ -529,6 +605,7 @@ class Automation:
                 box = self._inbox()
                 if inbox_id in box:
                     box[inbox_id]["error"] = redact(str(e))[:200]
+                    box[inbox_id].pop("resuming", None)         # refused up front: nothing ran, it may be tried again
                     self._inbox_save(box)
             self._say(spec, f"{spec.id}: resume refused", f"{redact(str(e))[:200]} (inbox item {inbox_id} kept)")
             return "failed:ValueError"
@@ -552,13 +629,21 @@ class Automation:
 
     def run_forever(self, stop: threading.Event, interval: float = 5.0,
                     on_error: Callable[[BaseException], None] | None = None) -> None:
-        delay = interval
+        delay, failing = interval, False
         while not stop.is_set():
             try:
                 self.tick()
-                delay = interval
+                delay, failing = interval, False
             except Exception as e:
                 delay = min(max(delay, interval) * 2, 300.0)
+                if not failing:                              # say so once per streak: a silent scheduler is the worst kind
+                    failing = True
+                    msg = f"the scheduler cannot run its jobs: {type(e).__name__}: {redact(str(e))[:200]}"
+                    print(f"lacore automation: {msg}", file=sys.stderr)
+                    try:
+                        self.notifier.send(["outbox"], "scheduler: tick failing", msg, {})
+                    except Exception:
+                        pass
                 if on_error:
                     try:
                         on_error(e)

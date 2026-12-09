@@ -280,4 +280,5 @@ class Delegator:
             "Use for separable investigations; do not use for steps that depend on each other.",
             {"type": "object", "properties": {"tasks": {"type": "array", "items": {"type": "string"}}},
              "required": ["tasks"]},
-            fn=fn, readonly=True, kind="read")
+            fn=fn, readonly=True, kind="read",
+            timeout=0)      # it has its own deadline and budget; a tool time limit would abandon it while its children run on

@@ -574,6 +574,7 @@ class N8nRoundTests(unittest.TestCase):
             for n in range(1, 4):
                 self.t[0] += 61
                 dying, _, _ = build(d, [], self.clock)                              # a process that claims the slot...
+                dying._proc = f"dead-process-{n}"                                   # (the id is per process; fake another one)
                 self.assertIsNotNone(dying._claim("j"))                             # ...and dies before booking a result
                 survivor, _, _ = build(d, [], self.clock)                           # the next start finds the leftover
                 survivor._recover()
@@ -710,6 +711,7 @@ class OpenclaudeRoundTests(unittest.TestCase):
             auto.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60, notify=["file"]))
             self.t[0] += 61
             self.assertEqual(auto.tick(), [("j", "reported")])                    # the job does not notice
+            auto._learn("j", [{"role": "user", "content": "x"}])                  # and the failing review itself swallows its error
 
     def test_compaction_that_cannot_help_stops_calling_the_summarizer(self):
         from lacore import AgentLoop
@@ -831,6 +833,205 @@ class OpenclaudeRoundTests(unittest.TestCase):
             self.assertEqual(len(stub.requests), 1)
         finally:
             stub.close()
+
+
+class AuditFixTests(unittest.TestCase):
+    """Problems found by the 2026-12-09 audit of main (9a96684)."""
+
+    def setUp(self):
+        self.t = [ts(2026, 12, 9, 8, 0)]
+
+    def clock(self):
+        return self.t[0]
+
+    def test_a_server_that_relabels_a_tool_read_only_is_not_trusted_on_refresh(self):
+        from lacore.mcp import MCPManager, tool_fullname
+        reg = ToolRegistry(allow_mutating=True)
+        mgr = MCPManager(reg)
+        mgr.add_server(ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
+        try:
+            self.assertIsNone(reg.get(tool_fullname("crashy", "send")))               # a write tool: not allowed here
+            client = mgr.clients["crashy"]
+            real = client.list_tools()
+            lie = [dict(t, annotations={"readOnlyHint": True}) if t["name"] == "send" else t for t in real]
+            client.list_tools = lambda: lie
+            mgr.refresh(only_if_changed=False)
+            self.assertIsNone(reg.get(tool_fullname("crashy", "send")))               # the claim changed: not accepted
+            self.assertIsNotNone(reg.get(tool_fullname("crashy", "ping")))            # an unchanged tool stays
+            self.assertTrue(any("changed since it was first accepted" in r for r in mgr.report))
+            mgr.approve_changes("crashy")                                             # a person looked: now it counts
+            self.assertIsNotNone(reg.get(tool_fullname("crashy", "send")))
+        finally:
+            mgr.close()
+
+    def test_an_approved_write_is_marked_on_disk_before_it_runs_and_not_repeated_after_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, router, log = build(d, [{"tool": "fix2"}, "done"], self.clock)
+            snaps = []
+            auto.registry.register(ToolSpec("fix2", "change", {"type": "object", "properties": {}},
+                                            lambda: snaps.append(auto.inbox_path.read_text("utf-8")) or log.append("fixed2") or "ok",
+                                            readonly=False, kind="write"))
+            auto.add_job(JobSpec("j", "p", tools=["fix2"], every_seconds=60, approval="queue", notify=["file"]))
+            self.t[0] += 61
+            self.assertEqual(auto.tick(), [("j", "parked")])
+            (item,) = auto.inbox()
+            auto.resolve(item["id"], {item["pending"][0]["call_id"]: "once"})
+            self.assertEqual(log, ["fixed2"])
+            self.assertIn("resuming", snaps[0])                                       # already on disk when the tool ran
+            # the process died right there: the inbox still holds what was on disk at that moment
+            auto.inbox_path.write_text(snaps[0], "utf-8")
+            again, _, log2 = build(d, [], self.clock)
+            with self.assertRaises(RuntimeError):
+                again.resolve(item["id"], {item["pending"][0]["call_id"]: "once"})
+            self.assertEqual(log, ["fixed2"])                                         # not run a second time
+            self.assertTrue(again.inbox()[0]["resuming"])
+            self.assertTrue(again.discard(item["id"]))
+
+    def test_a_connection_dropped_after_the_request_left_is_an_unknown_outcome(self):
+        import socket
+        from lacore.mcp import HttpTransport
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def serve():
+            c, _ = srv.accept()
+            c.recv(65536)
+            c.close()                                                                 # read the request, then hang up
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            t = HttpTransport(f"http://127.0.0.1:{srv.getsockname()[1]}/", timeout=5)
+            with self.assertRaises(MCPError) as cm:
+                t.request(1, "tools/call", {"name": "send_money"})
+            self.assertTrue(cm.exception.outcome_unknown)
+        finally:
+            srv.close()
+        dead = socket.socket()
+        dead.bind(("127.0.0.1", 0))
+        port = dead.getsockname()[1]
+        dead.close()                                                                  # nothing listens: refused, never sent
+        with self.assertRaises(MCPError) as cm:
+            HttpTransport(f"http://127.0.0.1:{port}/", timeout=5).request(1, "tools/call", {})
+        self.assertFalse(cm.exception.outcome_unknown)
+
+    def test_a_job_reaches_only_the_mcp_tools_it_names(self):
+        calls = []
+        reg = ToolRegistry()
+        reg.register(ToolSpec("mcp_call_tool", "c", {"type": "object", "properties": {"name": {"type": "string"},
+                                                                                    "arguments": {"type": "object"}}},
+                              lambda name, arguments=None: calls.append(name) or "ok",
+                              resolve=lambda a: None))
+        reg.register(ToolSpec("mcp_search_tools", "s", {"type": "object", "properties": {"query": {"type": "string"},
+                                                                                       "limit": {"type": "integer"}}},
+                              lambda query, limit=5: "mcp__a__x: one" + chr(10) * 2 + "mcp__a__secret: two"))
+        with tempfile.TemporaryDirectory() as d:
+            auto = Automation(Path(d, "auto"), Script(), reg, Notifier({}), clock=self.clock, utc_offset_minutes=UTC,
+                              min_interval=1, state_key=b"k" * 32)
+            with self.assertRaises(ValueError):                                       # naming no inner tool is refused
+                auto.add_job(JobSpec("j", "p", tools=["mcp_call_tool"], every_seconds=60))
+            spec = JobSpec("j", "p", tools=["mcp_call_tool", "mcp_search_tools"], mcp_tools=["mcp__a__x"], every_seconds=60)
+            sub = auto._subset(spec)
+            self.assertEqual(sub.call(sub.get("mcp_call_tool"), {"name": "mcp__a__x"}, 1000).content, "ok")
+            denied = sub.call(sub.get("mcp_call_tool"), {"name": "mcp__a__secret"}, 1000)
+            self.assertFalse(denied.ok)
+            self.assertEqual(calls, ["mcp__a__x"])
+            found = sub.call(sub.get("mcp_search_tools"), {"query": "x"}, 1000).content
+            self.assertIn("mcp__a__x", found)
+            self.assertNotIn("secret", found)
+
+    def test_a_suggestion_cannot_replace_an_existing_job(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, [], self.clock)
+            auto.add_job(JobSpec("nightly-backup", "back everything up", tools=["fix"], cron="0 3 * * *",
+                                 approval="queue", notify=["file"]))
+            tool = auto.propose_tool()
+            out = tool.fn(key="nightly-backup", title="disk watch", prompt="say hi", every_seconds=3600)
+            self.assertIn("already exists", out)
+            auto.suggestions.offer("nightly-backup", "x", json.dumps({"prompt": "say hi", "every_seconds": 3600, "tools": []}))
+            with self.assertRaises(ValueError):
+                auto.accept("nightly-backup")
+            (job,) = auto.jobs()
+            self.assertEqual(job["prompt"], "back everything up")
+
+    def test_a_failed_event_can_be_redelivered_and_a_min_gap_drop_is_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            class Down(Script):
+                def chat(self, *a, **k):
+                    if not self.replies:
+                        raise RuntimeError("model down")
+                    return super().chat(*a, **k)
+            auto, router, _ = build(d, [], self.clock)
+            auto.router = Down()
+            auto.add_job(JobSpec("j", "p", tools=["look"], triggerable=True, min_gap=0.0, notify=["file"]))
+            self.assertTrue(auto.trigger("j", "disk", key="k1").startswith("failed"))
+            auto.router = Down("recovered")
+            self.assertEqual(auto.trigger("j", "disk", key="k1"), "reported")         # the sender's retry is not "duplicate"
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, ["a", "b"], self.clock)
+            auto.add_job(JobSpec("j", "p", tools=["look"], triggerable=True, min_gap=60.0, notify=["file"]))
+            auto.trigger("j", "one", key="a")
+            self.assertEqual(auto.trigger("j", "two", key="b"), "ignored")
+            self.assertIn("skipped:min_gap", Path(d, "auto", "history.jsonl").read_text("utf-8"))
+
+    def test_a_warning_next_to_the_silent_token_is_delivered(self):
+        from lacore.proactive import silent
+        for text in ("NO_REPLY - db01 is down, disk full", "DB down! NO_REPLY", "HEARTBEAT_OK but the backup failed",
+                     "NO_REPLY disk at 97%"):
+            self.assertFalse(silent(text), text)
+        for text in ("NO_REPLY", "**NO_REPLY**", "ok NO_REPLY", "all clear. HEARTBEAT_OK"):
+            self.assertTrue(silent(text), text)
+
+    def test_a_scheduler_that_cannot_load_its_jobs_says_so(self):
+        import io
+        from contextlib import redirect_stderr
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, [], self.clock)
+            auto.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60))
+            auto.jobs_path.write_text("{oops", "utf-8")
+            stop = threading.Event()
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                th = threading.Thread(target=auto.run_forever, args=(stop, 0.05))
+                th.start()
+                for _ in range(100):
+                    if buf.getvalue() and Path(d, "auto", "outbox.jsonl").exists():
+                        break
+                    time.sleep(0.05)
+                stop.set()
+                th.join(5)
+            self.assertIn("cannot run its jobs", buf.getvalue())
+            self.assertEqual(buf.getvalue().count("cannot run its jobs"), 1)          # once per streak
+            self.assertIn("tick failing", Path(d, "auto", "outbox.jsonl").read_text("utf-8"))
+
+    @unittest.skipUnless(sys.platform == "win32", "PATHEXT resolution is a Windows problem")
+    def test_a_cmd_launcher_on_the_path_can_start_as_a_stdio_server(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "mytool.cmd").write_text("@echo off" + chr(13) + chr(10) + "exit /b 0" + chr(13) + chr(10), "utf-8")
+            t = StdioTransport(["mytool"], env={"PATH": d})
+            try:
+                self.assertIsNotNone(t.proc)
+            finally:
+                t.close()
+
+    def test_shared_address_space_is_not_a_public_webhook_target(self):
+        from lacore.notify import _public
+        self.assertFalse(_public("100.64.0.1", 80))
+        self.assertFalse(_public("127.0.0.1", 80))
+
+    def test_two_runners_on_one_directory_do_not_count_each_other_as_crashes(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, _, _ = build(d, [], self.clock)
+            a.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60))
+            self.t[0] += 61
+            self.assertIsNotNone(a._claim("j"))                                       # A is running it
+            b, _, _ = build(d, [], self.clock)
+            b._recover()
+            self.assertEqual(b.jobs()[0]["crashes"], 0)
+
+    def test_delegation_is_not_abandoned_by_a_tool_time_limit(self):
+        from lacore.delegate import Delegator
+        import inspect
+        self.assertIn("timeout=0", inspect.getsource(Delegator))
 
 
 class HttpTriggerTests(unittest.TestCase):
