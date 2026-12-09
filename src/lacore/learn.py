@@ -272,10 +272,23 @@ class Reviewer:
         self.min_tools = min_tool_results_for_skill
         self._pending: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self._busy = False                       # one review at a time: a second call would double the model call and the proposals
 
     def review(self, messages: list[dict], succeeded: bool = True) -> dict:
-        """Returns {"proposed": [...], "applied": [...], "rejected": [{item, reason}]}."""
-        out = {"proposed": [], "applied": [], "rejected": []}
+        """Returns {"proposed": [...], "applied": [...], "rejected": [{item, reason}], "skipped": bool}.
+        A call that arrives while another review is running is skipped (nothing is lost: the next run reviews again)."""
+        with self._lock:
+            if self._busy:
+                return {"proposed": [], "applied": [], "rejected": [], "skipped": True}
+            self._busy = True
+        try:
+            return self._review(messages, succeeded)
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def _review(self, messages: list[dict], succeeded: bool) -> dict:
+        out = {"proposed": [], "applied": [], "rejected": [], "skipped": False}
         lines = [f"{m.get('role')}: {truncate_to_tokens(content_text(m.get('content')), 800)}"
                  for m in messages if m.get("role") != "system"]
         transcript = truncate_to_tokens("\n".join(lines), 24000).replace("</transcript", "< /transcript")

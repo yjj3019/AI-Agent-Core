@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import textsafe as _textsafe
-from .budget import truncate_to_tokens
+from .budget import estimate_tokens, truncate_to_tokens
 
 
 @dataclass
@@ -124,7 +124,9 @@ class ToolRegistry:
         except Exception:        # the entry stays in flight, which a later process reads as UNKNOWN (the safe side);
             pass                 # the result of a write that already happened must not be thrown away
 
-    def call(self, spec: ToolSpec, args: dict, max_tokens: int) -> ToolResult:
+    def call(self, spec: ToolSpec, args: dict, max_tokens: int, spill=None) -> ToolResult:
+        """spill(text) -> id: when the result is cut to fit max_tokens, the full text is handed to it first and the id is
+        named in the cut result, so the model can read the rest again instead of losing it."""
         try:
             errs = validate_args(spec.parameters, args)
         except Exception as e:                       # a hostile/malformed schema (e.g. from an MCP server)
@@ -155,6 +157,14 @@ class ToolRegistry:
             return ToolResult(False, f"tool result could not be serialized ({type(e).__name__})")
         if self.sanitize_output:
             text = _textsafe.strip(text)       # colour codes and escape sequences are noise for the model and unsafe in a terminal
+        if spill is not None and max_tokens > 0 and estimate_tokens(text) > max_tokens:
+            try:
+                ref = spill(text)
+            except Exception:
+                ref = None                    # no copy kept: the plain cut below is all there is
+            if ref:
+                return ToolResult(True, truncate_to_tokens(text, max_tokens)
+                                  + f"\n[output cut to fit; the full text is kept: read it with recall_result id={ref}]")
         return ToolResult(True, truncate_to_tokens(text, max_tokens))
 
 

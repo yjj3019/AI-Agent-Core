@@ -50,3 +50,11 @@ docs/REFERENCE_REPOS_REVIEW_2026-12-09.md and docs/ACTIVE_AGENT_REVIEW_2026-12-0
 | n8n (n8n-io/n8n, commit 5a891335) | Sustainable Use License (not open source; `.ee.` files are not licensed for reuse and were not read) | per-call tool time limit and read-only retry (`tools.py`); crash counting with quarantine of a job that keeps killing its host, run history with rotation, duplicate-event suppression by idempotency key (`automation.py`, `trigger.py`); bounded line size on MCP stdio (`mcp.py`) |
 
 The n8n reading was done through summaries produced by sub-agents; see docs/N8N_REVIEW_2026-12-09.md for what was and was not read.
+
+## Ideas adopted from the openclaude review (2026-12-09; design only, nothing copied)
+
+| Project | License | Ideas informing lacore modules |
+|---|---|---|
+| openclaude (Twigpine/openclaude, commit bd27cfb) | derived from proprietary code; MIT applies only to contributors' own changes. Read at the user's explicit choice; design ideas only, no code, names, prompts or strings reused | tool-list refresh on a server's change notice through the same screening gates (`mcp.py`); keeping the full text of a cut tool result recoverable (`tools.py`, `loop.py`); stopping futile summarization after repeated no-gain compactions (`loop.py`); not retrying when the server's Retry-After exceeds the cap (`client.py`); single-flight review and wiring a learning reviewer to finished jobs (`learn.py`, `automation.py`) |
+
+The openclaude reading was done through summaries produced by sub-agents; see docs/OPENCLAUDE_REVIEW_2026-12-09.md for what was and was not read.

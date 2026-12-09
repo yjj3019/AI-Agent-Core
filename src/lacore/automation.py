@@ -110,13 +110,16 @@ class Automation:
                  max_failures: int = 3, state_key: bytes | None = None, loop_kwargs: dict | None = None,
                  suggestions: Suggestions | None = None, skills=None, approval_ttl: float = 7 * 86400.0,
                  hard_deny=None, reviewer=None, env=None, audit_path: str | None = None,
-                 max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
+                 learner=None, max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
                  dedup_window: float = 600.0):
         """state_key: HMAC key that signs parked approvals. REQUIRED for any job with approval="queue" (the default
         per-process key would make every parked item unusable after a restart).
         approval_ttl: how long a parked approval stays valid (default 7 days).
         hard_deny / reviewer / env / audit_path: the host's policy, applied to unattended runs exactly as to attended
         ones; audit_path defaults to <directory>/audit.jsonl so unattended calls always leave a trail.
+        learner: a learn.Reviewer. After a run that ended normally, the transcript is reviewed on a background thread
+        and anything it proposes (notes, skills) waits in the Reviewer's queue for a person; nothing is applied unless
+        the Reviewer itself was built with auto_apply. A failing review never affects the job.
         max_crashes: a job whose run was in progress when the process died this many times in a row is switched off
         (a job that kills its host would otherwise kill it again at every slot) and a person is told.
         tool_timeout: seconds one tool call may take (None = unlimited); a slow tool cannot hang the whole job.
@@ -140,6 +143,7 @@ class Automation:
         self._ilock = _lock_for(self.inbox_path)
         self._running: set[str] = set()
         self._proc = uuid.uuid4().hex[:8]
+        self.learner = learner
         self.max_crashes, self.tool_timeout = max_crashes, tool_timeout
         self.history_bytes, self.dedup_window = history_bytes, dedup_window
         self._seen: dict[tuple[str, str], float] = {}
@@ -330,11 +334,21 @@ class Automation:
                     system += "\nSkills you may load with load_skill:\n" + idx
             res = self._loop(spec).run(prompt, system=system, session_id=f"job:{spec.id}")
             status = self._finish(spec, res)
+            if self.learner is not None and res.ok:
+                threading.Thread(target=self._learn, args=(spec.id, res.messages), daemon=True).start()
             if status == "failed":
                 status = f"failed:{res.stop_reason}"
         except Exception as e:
             status = f"failed:{type(e).__name__}"
         return status
+
+    def _learn(self, job: str, messages: list[dict]) -> None:
+        try:
+            out = self.learner.review(messages, succeeded=True)
+            if out.get("proposed") or out.get("applied"):
+                self._history(job, "learned", proposed=len(out["proposed"]), applied=len(out["applied"]))
+        except Exception:
+            pass                                          # learning is a bonus; it must never touch the job
 
     def _history(self, job: str, status: str, **extra) -> None:
         """One JSON line per run outcome, rotated by size. Never raises: a full disk must not fail a job."""

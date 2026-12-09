@@ -636,6 +636,138 @@ class N8nRoundTests(unittest.TestCase):
             self.assertEqual(pii.mask("4111 1111 1111 1112"), "4111 1111 1111 1112")  # fails Luhn: not a card
 
 
+class OpenclaudeRoundTests(unittest.TestCase):
+    def setUp(self):
+        self.t = [ts(2026, 12, 9, 8, 0)]
+
+    def clock(self):
+        return self.t[0]
+
+    def test_tool_list_change_is_picked_up_through_the_same_gates(self):
+        from lacore.mcp import MCPManager, tool_fullname
+        reg = ToolRegistry()
+        mgr = MCPManager(reg)
+        mgr.add_server(ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
+        ping = reg.get(tool_fullname("crashy", "ping"))
+        try:
+            self.assertEqual(mgr.refresh(), {})                                   # nothing announced: nothing to do
+            ping.fn(mode="grow")                                                  # the server adds tools and says so
+            for _ in range(100):
+                if mgr.clients["crashy"].t.tools_changed.is_set():
+                    break
+                time.sleep(0.02)
+            changed = mgr.refresh()
+            self.assertEqual(list(changed), ["crashy"])
+            self.assertEqual(changed["crashy"][0], [tool_fullname("crashy", "extra")])
+            self.assertIsNotNone(reg.get(tool_fullname("crashy", "extra")))
+            self.assertIsNone(reg.get(tool_fullname("crashy", "evil")))           # injection screening still applies
+            self.assertTrue(any("injection" in r for r in mgr.report))
+            self.assertEqual(mgr.refresh(), {})                                   # the flag was cleared
+            self.assertIsNotNone(reg.get(tool_fullname("crashy", "ping")))
+        finally:
+            mgr.close()
+
+    def test_a_second_review_while_one_runs_is_skipped(self):
+        from lacore.learn import Reviewer
+        gate, started = threading.Event(), threading.Event()
+        calls = []
+
+        class SlowRouter(Script):
+            def chat(self, *a, **k):
+                calls.append(1)
+                started.set()
+                gate.wait(5)
+                return super().chat(*a, **k)
+        rv = Reviewer(SlowRouter('{"notes": [], "skills": []}'))
+        first = threading.Thread(target=rv.review, args=([{"role": "user", "content": "hi"}],))
+        first.start()
+        self.assertTrue(started.wait(5))
+        second = rv.review([{"role": "user", "content": "hi"}])
+        self.assertTrue(second["skipped"])
+        gate.set()
+        first.join(5)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(rv.review([{"role": "user", "content": "again"}])["skipped"])
+
+    def test_a_finished_job_is_reviewed_in_the_background_and_a_failing_review_is_harmless(self):
+        from lacore.learn import Reviewer
+        with tempfile.TemporaryDirectory() as d:
+            lr = Script('{"notes": [], "skills": []}')
+            auto, _, _ = build(d, ["all quiet. nothing to add"], self.clock, learner=Reviewer(lr))
+            auto.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60, notify=["file"]))
+            self.t[0] += 61
+            self.assertEqual(auto.tick(), [("j", "reported")])
+            for _ in range(100):
+                if lr.seen:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(lr.seen), 1)
+        with tempfile.TemporaryDirectory() as d:
+            class Boom(Script):
+                def chat(self, *a, **k):
+                    raise RuntimeError("learner down")
+            auto, _, _ = build(d, ["fine"], self.clock, learner=Reviewer(Boom()))
+            auto.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60, notify=["file"]))
+            self.t[0] += 61
+            self.assertEqual(auto.tick(), [("j", "reported")])                    # the job does not notice
+
+    def test_compaction_that_cannot_help_stops_calling_the_summarizer(self):
+        from lacore import AgentLoop
+        from lacore.cancel import CancelToken
+        from lacore.loop import _Run
+        calls = []
+
+        def summarizer(msgs):
+            calls.append(len(msgs))
+            return "summary"
+        loop = AgentLoop(Script("x"), summarizer=summarizer)
+        # a middle that CAN be summarized (so the summarizer is really called) in front of a newest part that is far
+        # over the target on its own and cannot be shortened by summarizing
+        msgs = [{"role": "user", "content": "start"}]
+        for i in range(10):
+            msgs += [{"role": "assistant", "content": f"a{i}"}, {"role": "user", "content": f"b{i}"}]
+        for i in range(4):
+            msgs += [{"role": "assistant", "content": "word " * 3000}, {"role": "user", "content": "word " * 3000}]
+        st = _Run(list(msgs), "s", CancelToken(), None, None)
+        for _ in range(6):
+            st.msgs = loop._compress(st, 200)
+        self.assertGreaterEqual(len(calls), 1)                                    # it did try
+        self.assertLessEqual(len(calls), 3)                                       # and then stopped paying for it
+        self.assertGreaterEqual(st.nogain, 2)
+
+    def test_a_cut_tool_result_stays_readable_through_recall(self):
+        from lacore import AgentLoop
+        from lacore.context import ResultVault
+        vault = ResultVault()
+        reg = ToolRegistry()
+        text = "\n".join(f"line {i} " + "x" * 40 for i in range(4000))
+        reg.register(ToolSpec("dump", "d", {"type": "object", "properties": {}}, lambda: text))
+        r = AgentLoop(Script({"tool": "dump"}, "done"), reg, vault=vault).run("dump it", session_id="S")
+        tool_msg = next(m["content"] for m in r.messages if m.get("role") == "tool")
+        self.assertIn("recall_result id=", tool_msg)
+        ref = tool_msg.split("recall_result id=")[1].split("]")[0]
+        self.assertEqual(vault.get("S", ref), text)                               # the whole output, not the cut one
+        self.assertLess(len(tool_msg), len(text) // 4)
+
+    def test_a_retry_after_longer_than_the_cap_is_not_retried_early(self):
+        import test_core
+        from lacore import ChatClient
+        stub = test_core.Stub()
+        sleeps = []
+        try:
+            client = ChatClient(stub.url, sleep=sleeps.append, max_retries=2)
+            client.backoff_max = 60.0
+            stub.script.append((429, {"error": "quota"}, {"Retry-After": "3600"}))
+            stub.say("never reached")
+            with self.assertRaises(Exception) as cm:
+                client.chat("m1", [{"role": "user", "content": "x"}])
+            self.assertEqual(getattr(cm.exception, "retry_after", None), 3600.0)
+            self.assertEqual(sleeps, [])                                           # did not sleep 60s and ask again
+            self.assertEqual(len(stub.requests), 1)
+        finally:
+            stub.close()
+
+
 class HttpTriggerTests(unittest.TestCase):
     def test_token_size_and_job_flag(self):
         with tempfile.TemporaryDirectory() as d:
