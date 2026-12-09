@@ -13,7 +13,8 @@ approval="queue", parked), and a `Notifier` that says what happened. Rules, each
   * "NO_REPLY" (or a very short acknowledgement) is silent; failures pause the job after `max_failures` in a row;
   * an inbound event can only start a job that says `triggerable`, at most once per `min_gap` seconds, and its
     payload reaches the model inside a data fence, never as instructions.
-Limits: one process, jobs run one after another on the caller's thread; no catch-up; times use a fixed UTC offset.
+Limits: one process; tick() runs due jobs one after another on the caller's thread, but an HTTP trigger runs each event on its
+own thread, so jobs can overlap (different jobs; the same job is never run twice at once); no catch-up; fixed UTC offset.
 """
 from __future__ import annotations
 
@@ -182,6 +183,7 @@ class Automation:
         self._running: set[str] = set()
         self._proc = _PROC                               # one id per PROCESS: a second Automation here is not a crash
         self._seen_lock = threading.Lock()
+        self._gate = threading.RLock()
         self._noted_overlap: set[str] = set()
         self.learner = learner
         self.before_run = before_run
@@ -390,13 +392,14 @@ class Automation:
                 idx = self.skills.index_text()
                 if idx:
                     system += "\nSkills you may load with load_skill:\n" + idx
-            if self.before_run is not None:
-                try:
-                    self.before_run()                 # e.g. MCPManager.refresh: pick up tools a server added since the last run
-                except Exception:
-                    pass                              # a failing refresh must not stop the job; the old tools stay
-            extra = {"run_id": f"job:{spec.id}:{spec.runs}"} if self.loop_kwargs.get("checkpoint") is not None else {}
-            res = self._loop(spec).run(prompt, system=system, session_id=f"job:{spec.id}", **extra)
+            with self._gate:                          # a refresh must not run while another job is picking its tools
+                if self.before_run is not None:
+                    try:
+                        self.before_run()             # e.g. MCPManager.refresh: pick up tools a server added since the last run
+                    except Exception:
+                        pass                          # a failing refresh must not stop the job; the old tools stay
+                loop = self._loop(spec)
+            res = loop.run(prompt, system=system, session_id=f"job:{spec.id}")
             status = self._finish(spec, res)
             if self.learner is not None and res.ok:
                 threading.Thread(target=self._learn, args=(spec.id, res.messages), daemon=True).start()
@@ -599,7 +602,9 @@ class Automation:
             raise KeyError(f"job {item['job']} no longer exists")
         spec = self._spec(row)
         try:
-            res = self._loop(spec).resume_from_state(item["state"], decisions)
+            with self._gate:
+                loop = self._loop(spec)
+            res = loop.resume_from_state(item["state"], decisions)
         except ValueError as e:                              # refused before anything ran
             with self._ilock:
                 box = self._inbox()

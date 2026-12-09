@@ -1,8 +1,10 @@
 """MCP (Model Context Protocol) client: streamable-HTTP and stdio transports, stdlib only.
 
 Safety defaults
-  * Only tools proven read-only are exposed: `annotations.readOnlyHint`, or the server config's
-    `read_tools` allow-list, or `assume_readonly: true` set explicitly by the operator.
+  * Only tools the server DECLARES read-only (`annotations.readOnlyHint`, a claim by the server, not proof), or the
+    server config's `read_tools` allow-list, or `assume_readonly: true` set explicitly by the operator, are exposed.
+    After the first connection, refresh() refuses a tool whose description, schema or read-only claim changed until
+    a person calls approve_changes() (the baseline lives in memory: a new process or a new add_server starts over).
     Everything else is skipped (and reported) unless `allow_write` is set AND the registry
     allows mutating tools.
   * Secrets never live in config files: use `bearer_env` / `${ENV}` expansion.
@@ -93,8 +95,7 @@ class HttpTransport:
             # Only a failure that happened before any byte could have been sent is a definite "did not run"
             # (refused connection, unknown host, TLS refusal). A reset or a hang-up AFTER the request left may mean
             # the server already did the work, so it is "unknown" like a timeout.
-            before_send = isinstance(why, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)) \
-                or (isinstance(e, ssl.SSLError) and not isinstance(e, ssl.SSLEOFError))
+            before_send = isinstance(why, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError))
             raise MCPError(f"connection failed: {why}", outcome_unknown=not before_send) from None
 
     def request(self, rid: int, method: str, params: dict | None) -> Any:
@@ -578,8 +579,9 @@ class MCPManager:
 
     def _refresh(self, name, only_if_changed, accept_changes) -> dict[str, tuple[list[str], list[str]]]:
         """Re-read the tool list of connected servers (all, or one) and rebuild their registered tools through the
-        SAME gates as the first connection: a tool that appears later is screened like any other, and a tool whose
-        description or schema changed is simply a new tool. Returns {server: (added, removed)} for servers that
+        SAME gates as the first connection: a tool that appears later is screened like any other. A tool the server
+        had already offered whose description, schema or read-only claim CHANGED is refused (and reported) until a
+        person calls approve_changes(). Returns {server: (added, removed)} for servers that
         changed. If a server cannot be listed, its current tools are kept. only_if_changed: skip servers that did
         not announce a change (stdio servers announce it; for HTTP servers pass False to poll)."""
         out: dict[str, tuple[list[str], list[str]]] = {}
