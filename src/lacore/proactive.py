@@ -114,7 +114,8 @@ class Scheduler:
 
     def add(self, job_id: str, fn: Callable[[], "str | None"], *, every: float = 0.0, at: float | None = None,
             max_runs: int = 0, note: str = "") -> None:
-        """Register a job. Calling again after a restart keeps its saved schedule and counters."""
+        """Register a job. Calling again after a restart keeps its saved schedule and counters. A one-shot that already
+        ran is scheduled again when add() gives it a different at=; pass a fixed at= to keep it done across restarts."""
         if every and (every != every or every < self.min_interval):          # NaN is not an interval
             raise ValueError(f"the shortest interval is {self.min_interval:g} seconds")
         if at is not None and at != at:
@@ -125,7 +126,8 @@ class Scheduler:
         with self._lock:
             data = self._load()
             old = data["jobs"].get(job_id)
-            new_one_shot = (not every and at is not None and old is not None and old.get("next_at") != at)
+            new_one_shot = (not every and at is not None and old is not None and not old.get("enabled", True)
+                            and old.get("next_at") != at)         # only a FINISHED one-shot is re-armed by a new time
             if old is None or old.get("every_seconds") != every or new_one_shot:   # a one-shot re-added with a new time is new work
                 data["jobs"][job_id] = asdict(Job(job_id, every, at if at is not None else self.clock() + every,
                                                   max_runs if every else 1, note=note))

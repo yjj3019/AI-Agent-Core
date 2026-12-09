@@ -6,7 +6,10 @@ What makes this safe to leave on:
   * notes live in two small stores with a hard size cap, so keeping a new one means replacing a weaker one;
   * text that looks like a credential or like an instruction aimed at a model is never stored;
   * nothing is applied by itself unless the host sets auto_apply; the default is a queue for a person;
-  * skills are scored by what happened in the runs that used them, and poor ones are retired (never deleted).
+  * skills are scored by what happened in the runs that used them, and poor ones are retired (never deleted);
+  * LearningContext/LearningRun close the loop for unattended jobs: notes, skills and a memory snapshot go into the
+    prompt, skill outcomes are recorded, and with Reviewer(learn_from_failure=True) a FAILED run may yield at most one
+    "environment" note, which is queued for a person and never applied automatically.
 """
 from __future__ import annotations
 

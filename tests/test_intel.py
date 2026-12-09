@@ -569,13 +569,14 @@ class AuditThreeTests(unittest.TestCase):
         self.assertTrue(cm.exception.cancelled)
 
     def test_m9_the_newest_request_in_the_kept_tail_is_not_overridden_by_an_old_one(self):
-        msgs = [{"role": "user", "content": "Q1: first question about apples"}]
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "setup " + "w " * 50}]
+        msgs += [{"role": "user", "content": "Q1: first question about apples"}]
         for i in range(6):
             msgs += [{"role": "assistant", "content": f"answer {i} " + "w " * 400}, {"role": "user", "content": f"more {i} " + "w " * 400}]
         msgs += [{"role": "assistant", "content": "ok " * 50}, {"role": "user", "content": "Q2: the actual latest question about pears"}]
         text = " ".join(str(m["content"]) for m in compress(msgs, 800, keep_last=2))
         self.assertIn("Q2: the actual latest question about pears", text)
-        self.assertNotIn("Latest request (verbatim): Q1", text)
+        self.assertNotIn("Latest request (verbatim)", text)                 # the kept tail already holds the newest request
 
     def test_m10_m11_the_scheduler_backs_off_a_dead_sink_and_takes_a_new_one_shot_time(self):
         from lacore.proactive import Scheduler
@@ -634,6 +635,79 @@ class AuditThreeTests(unittest.TestCase):
         from lacore.client import ChatClient
         with self.assertRaises(ValueError):
             ChatClient("file:///etc")
+
+
+class ClosingTests(unittest.TestCase):
+    def test_tool_catalog_and_port_open_observers(self):
+        import socket
+        from lacore.observe import port_open, tool_catalog
+
+        def spec(desc):
+            return ToolSpec("srv.t", desc, {"type": "object", "properties": {}}, lambda: "x", readonly=True)
+        fake = type("M", (), {"catalog": {"srv.t": spec("does t")}})()
+        first = tool_catalog(fake)()
+        self.assertEqual(list(first), ["mcp:srv.t"])
+        fake.catalog["srv.t"] = spec("does t, reworded")
+        self.assertNotEqual(tool_catalog(fake)(), first)
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        try:
+            self.assertEqual(list(port_open([("127.0.0.1", srv.getsockname()[1])])().values()), ["open"])
+        finally:
+            srv.close()
+
+    def test_misc_audit_items(self):
+        from lacore.evalkit import load_cases
+        from lacore.pii import mask
+        from lacore.proactive import Scheduler
+        self.assertIn("[RRN]", mask("900101-1234568"))
+        with tempfile.TemporaryDirectory() as d:
+            s = Scheduler(Path(d, "s.json"))
+            with self.assertRaises(ValueError):
+                s.add("n", lambda: None, every=float("nan"))
+            with self.assertRaises(ValueError):
+                Scheduler(Path(d, "q.json"), quiet=("22", "7"))
+            bom = Path(d, "c.jsonl")
+            bom.write_bytes(bytes([239, 187, 191]) + json.dumps({"id": "a", "task": "t"}).encode() + bytes([10]))
+            self.assertEqual(len(load_cases(str(bom))), 1)
+
+    def test_label_join_on_a_fixture(self):
+        import subprocess
+        import sys
+        ev = Path(__file__).resolve().parents[1] / "evals" / "ops_label_pack.py"
+        with tempfile.TemporaryDirectory() as d:
+            help_out = subprocess.run([sys.executable, "-I", str(ev), "join", "-h"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(help_out.returncode, 0, help_out.stderr)
+
+    def test_the_web_console_clears_the_token_box_after_use(self):
+        html = (Path(__file__).resolve().parents[1] / "src" / "lacore" / "webui" / "index.html").read_text("utf-8")
+        self.assertIn('$("x_token").value = ""; act("/api/mcp/connect"', html)
+
+    def test_a_goal_job_that_asks_a_person_waits_for_the_answer(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, [{"tool": "ask_person", "args": {"question": "May I delete the cache?"}}, "asked the person",
+                                        json.dumps({"verdict": "not_done", "reason": "needs the answer"})] * 3, clock)
+            auto.add_job(JobSpec("g", "clean up", goal="clean up the cache", outcome="cache cleaned", tools=["ask_person"],
+                                 max_turns=2, every_seconds=60, notify=["file"]))
+            clock.t += 61
+            auto.tick()
+            self.assertTrue(1 <= len(auto.questions()) <= 3)                     # never more than 3 pending per job
+            self.assertTrue(auto._goal_path("g").exists())                       # saved, to continue after the answer
+
+    def test_an_answer_is_kept_when_the_run_that_received_it_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["x"], clock)
+            auto.add_job(JobSpec("j", "go", tools=["ask_person"], every_seconds=60))
+            with auto._qlock:
+                auto._qsave({"q-1": {"job": "j", "question": "Which?", "asked": clock(), "answer": "A"}})
+            note, ids = auto._answers_note(auto._specs["j"] if hasattr(auto, "_specs") else JobSpec("j", "go"))
+            self.assertIn("the person answered: A", note)
+            self.assertEqual(len(auto.questions(pending_only=False)), 1)         # building the prompt consumes nothing
+            auto._answers_done(ids)
+            self.assertEqual(auto.questions(pending_only=False), [])
 
 
 if __name__ == "__main__":

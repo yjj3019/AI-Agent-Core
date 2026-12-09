@@ -61,6 +61,12 @@ class SemanticRanker:
     def paused(self) -> bool:
         return self.clock() < self._paused_until
 
+    @classmethod
+    def from_client(cls, client, model: str = "BAAI/bge-m3", timeout: float = 30.0, **kw) -> "SemanticRanker":
+        """Rank with an OpenAI-compatible /embeddings endpoint (a ChatClient). Short timeout: a slow embedding server
+        must cost a lexical fallback, not a stalled agent."""
+        return cls(lambda texts: client.embed(texts, model=model, timeout=timeout), **kw)
+
     def vectors(self, texts: list[str]) -> list[list[float]] | None:
         """One vector per text, or None when embedding is unavailable (the caller falls back to word matching)."""
         if self.paused:

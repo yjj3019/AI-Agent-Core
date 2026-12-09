@@ -226,6 +226,7 @@ class Automation:
         self._told_unknown: set[str] = set()
         self.seen_path = self.dir / "seen.json"
         self.questions_path, self._qlock = self.dir / "questions.json", threading.Lock()
+        self._asked: set[str] = set()                       # jobs that parked a question during the current run
         self.clock, self.offset, self.min_interval = clock, utc_offset_minutes, min_interval
         self.max_failures, self.key = max_failures, state_key
         self.loop_kwargs = dict(loop_kwargs or {})
@@ -515,6 +516,10 @@ class Automation:
             out = loop.run(Contract(goal=prompt, outcome=spec.outcome, verification=spec.verification), system=system,
                            session_id=f"job:{spec.id}", limits=limits)
             resumes = -1
+        if spec.id in self._asked:                            # it asked a person: the goal waits for the answer, it is not failed
+            self._asked.discard(spec.id)
+            if out.status in ("done", "waiting", "max_turns"):
+                out.status = "waiting" if out.status != "done" else "done"
         if out.status in ("waiting", "max_turns"):
             self._goal_save(spec.id, out, resumes + 1)
         else:
@@ -595,7 +600,8 @@ class Automation:
                 idx = self.skills.index_text()
                 if idx:
                     system += "\nSkills you may load with load_skill:\n" + idx
-            prompt = self._answers_note(spec) + self._reflection(spec) + prompt
+            note, answered = self._answers_note(spec)
+            prompt = note + self._reflection(spec) + prompt
             with self._gate:                          # a refresh must not run while another job is picking its tools
                 if self.before_run is not None:
                     try:
@@ -627,6 +633,8 @@ class Automation:
                 self._remember_failure(spec, self._failure_note(res))
             elif status in ("reported", "reported:outbox", "silent"):
                 self._remember_failure(spec, "")
+            if not status.startswith("failed"):
+                self._answers_done(answered)
         except ToolUnavailable as e:
             status = "unavailable"
             if spec.last_status != "unavailable":               # say it once, not at every slot
@@ -639,10 +647,20 @@ class Automation:
     # -- a question for a person, answered later ------------------------------------------
     def _qload(self) -> dict:
         try:
-            data = json.loads(self.questions_path.read_text("utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
+            raw = self.questions_path.read_text("utf-8")
+            data = json.loads(self.cipher.decrypt(raw) if self.cipher else raw)
+        except Exception:
             return {}
+        if not isinstance(data, dict):
+            return {}
+        now = self.clock()                                  # a question nobody answered for two weeks stops muting its job
+        return {k: v for k, v in data.items() if isinstance(v, dict) and now - float(v.get("asked", now)) < 14 * 86400}
+
+    def _qsave(self, data: dict) -> None:
+        text = json.dumps(data, ensure_ascii=False, indent=1)
+        _atomic_write(self.questions_path, self.cipher.encrypt(text) if self.cipher else text)
+        if self.protect_inbox:
+            restrict_to_owner(self.questions_path)
 
     def _ask_tool(self, spec: JobSpec) -> ToolSpec:
         def ask_person(question: str):
@@ -656,7 +674,8 @@ class Automation:
                 if len(pending) >= 3:
                     return "A person has not answered your earlier questions yet. Finish this run without asking again."
                 data[qid] = {"job": spec.id, "question": q, "asked": self.clock(), "answer": None}
-                _atomic_write(self.questions_path, json.dumps(data, ensure_ascii=False, indent=1))
+                self._qsave(data)
+            self._asked.add(spec.id)
             self._say(spec, f"{spec.id}: a question needs an answer", f"{q}" + chr(10) + chr(10) +
                       f"Answer it with Automation.answer('{qid}', text); the next run of this job will use the answer.",
                       {"question": qid})
@@ -677,19 +696,25 @@ class Automation:
             if qid not in data:
                 raise KeyError(qid)
             data[qid]["answer"] = redact(str(text))[:1000]
-            _atomic_write(self.questions_path, json.dumps(data, ensure_ascii=False, indent=1))
+            self._qsave(data)
 
-    def _answers_note(self, spec: JobSpec) -> str:
+    def _answers_done(self, ids) -> None:
+        """Answers are removed only once a run that had them has finished without failing: a failed run keeps them."""
+        if not ids:
+            return
         with self._qlock:
             data = self._qload()
-            done = {k: v for k, v in data.items() if v.get("job") == spec.id and v.get("answer") is not None}
-            if not done:
-                return ""
-            for k in done:
-                del data[k]
-            _atomic_write(self.questions_path, json.dumps(data, ensure_ascii=False, indent=1))
+            for k in ids:
+                data.pop(k, None)
+            self._qsave(data)
+
+    def _answers_note(self, spec: JobSpec) -> tuple[str, list]:
+        with self._qlock:
+            done = {k: v for k, v in self._qload().items() if v.get("job") == spec.id and v.get("answer") is not None}
+        if not done:
+            return "", []
         rows = [f"- you asked: {v['question']} -> the person answered: {v['answer']}".replace("<", "&lt;") for v in done.values()]
-        return "[Answers from a person to your earlier questions (data from the operator, use them):" + chr(10) + chr(10).join(rows) + "]" + chr(10) + chr(10)
+        return "[Answers from a person to your earlier questions (data from the operator, use them):" + chr(10) + chr(10).join(rows) + "]" + chr(10) + chr(10), list(done)
 
     def _housekeeping(self) -> None:
         """Things nobody would otherwise look at: expired parked approvals, and writes whose outcome is unknown."""
