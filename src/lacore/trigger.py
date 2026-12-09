@@ -26,6 +26,8 @@ def make_server(auto: Automation, token: str, host: str = "127.0.0.1", port: int
     tok = token.encode()
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15.0          # a client that stalls (slow headers, half a body) frees its thread after this
+
         def log_message(self, *a):
             pass
 

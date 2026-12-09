@@ -138,6 +138,7 @@ details{margin:4px 0}summary{cursor:pointer;color:var(--mute);font-size:12px}
       <div><label>읽기 전용으로 신뢰할 도구 (쉼표)</label><input type="text" id="x_read"></div></div>
     <label>명령에 넘길 환경변수 (stdio만, 한 줄에 NAME=값. 토큰·비밀번호는 NAME=${내_환경변수} 형태로)</label><textarea id="x_env" placeholder="CONFLUENCE_URL=https://wiki.example&#10;CONFLUENCE_TOKEN=${CONFLUENCE_PERSONAL_TOKEN}"></textarea>
     <label class="chk"><input type="checkbox" id="x_ro"> 이 서버의 모든 도구를 읽기 전용으로 신뢰</label>
+    <label class="chk"><input type="checkbox" id="x_ann"> 서버가 스스로 &quot;읽기 전용&quot;이라 표시한 도구를 믿음 (서버의 주장일 뿐 증명이 아님)</label>
     <label class="chk"><input type="checkbox" id="x_w"> 쓰기 도구 허용 (승인 흐름을 거침)</label>
     <label class="chk"><input type="checkbox" id="x_def"> 지연 노출(검색 후 호출)</label>
     <p class="mute">명령은 이 PC에서 실행됩니다. 직접 신뢰하는 서버만 추가하세요.</p>
@@ -313,7 +314,7 @@ $("k_go").onclick = async () => {
 $("x_go").onclick = async () => {
   $("x_out").replaceChildren("연결 중...");
   try { const token = $("x_token").value; $("x_token").value = "";
-    const r = await api("/api/mcp/add", {token, name: $("x_name").value, url: $("x_url").value, command: $("x_cmd").value, env: $("x_env").value, bearer_env: $("x_bearer").value, ca_file: $("x_ca").value, read_tools: $("x_read").value, assume_readonly: $("x_ro").checked, allow_write: $("x_w").checked, deferred: $("x_def").checked});
+    const r = await api("/api/mcp/add", {token, name: $("x_name").value, url: $("x_url").value, command: $("x_cmd").value, env: $("x_env").value, bearer_env: $("x_bearer").value, ca_file: $("x_ca").value, read_tools: $("x_read").value, assume_readonly: $("x_ro").checked, trust_annotations: $("x_ann").checked, allow_write: $("x_w").checked, deferred: $("x_def").checked});
     $("x_out").replaceChildren(banner(r.added.length ? "ok" : "warn", `등록된 도구 ${r.added.length}개`), h("div", {class: "mono"}, r.report.join("\n"))); loadTools(); loadSettings();
   } catch (e) { $("x_out").replaceChildren(banner("bad", e.message)); }
 };

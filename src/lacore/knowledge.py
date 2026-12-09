@@ -214,11 +214,20 @@ class KnowledgeBase:
                 continue
             seen.add(rel.as_posix())
             added += bool(self.add(rel.as_posix(), text, p.stat().st_mtime))
-        with self._lock:
-            known = [r[0] for r in self.db.execute("SELECT path FROM docs")]
+        # Only documents that an earlier add_tree of THIS folder put in can disappear with it. A note added by hand,
+        # or a document from another folder, is never removed by indexing this one.
+        rkey = root.as_posix()
+        with self._lock, self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS tree_roots(path TEXT, root TEXT, PRIMARY KEY(path, root))")
+            self.db.executemany("INSERT OR IGNORE INTO tree_roots(path, root) VALUES (?, ?)", [(k, rkey) for k in seen])
+            known = [r[0] for r in self.db.execute("SELECT path FROM tree_roots WHERE root=?", (rkey,))]
         gone = [k for k in known if k not in seen and not (root / k).exists()]
         for k in gone:
-            self.remove(k)
+            with self._lock, self.db:
+                self.db.execute("DELETE FROM tree_roots WHERE path=? AND root=?", (k, rkey))
+                others = self.db.execute("SELECT 1 FROM tree_roots WHERE path=?", (k,)).fetchone()
+            if not others:                                             # another folder may still own this path
+                self.remove(k)
         return {"indexed": added, "unchanged": len(seen) - added, "removed": len(gone), "skipped": skipped}
 
     def search(self, query: str, limit: int = 6, path: str | None = None, definitions_only: bool = False) -> list[Hit]:

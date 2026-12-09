@@ -27,6 +27,8 @@ class ToolSpec:
     retries: int = 0                  # extra attempts after an error; ONLY for read-only tools (a write is never repeated blindly)
     retry_wait: float = 0.5           # seconds between attempts (doubles each time, at most 8)
     timeout: float | None = None      # wall-clock seconds for one call (None = the registry default; 0 = no limit)
+    isolate: bool = False             # run in a separate process that is KILLED on timeout (fn and args must be picklable,
+                                      # fn defined at module level); costs a process start per call
 
 
 @dataclass
@@ -52,34 +54,44 @@ class ToolRegistry:
         self.ledger = ledger
         self.default_timeout = default_timeout   # seconds per call for tools that set no timeout of their own (None = unlimited)
         self._tools: dict[str, ToolSpec] = {}
+        self._rlock = threading.RLock()          # readers and writers of the table; MCPManager.refresh holds it while it rebuilds
         self.allow_mutating = allow_mutating
         self.sanitize_output = sanitize_output
 
     def register(self, spec: ToolSpec) -> None:
         if not spec.readonly and not self.allow_mutating:
             raise RegistryError(f"{spec.name}: mutating tools need ToolRegistry(allow_mutating=True)")
-        if spec.name in self._tools:
-            raise RegistryError(f"duplicate tool {spec.name}")
-        self._tools[spec.name] = spec
+        with self._rlock:
+            if spec.name in self._tools:
+                raise RegistryError(f"duplicate tool {spec.name}")
+            self._tools[spec.name] = spec
+
+    def unregister(self, name: str) -> None:
+        with self._rlock:
+            self._tools.pop(name, None)
 
     def get(self, name: str) -> ToolSpec | None:
-        return self._tools.get(name)
+        with self._rlock:
+            return self._tools.get(name)
 
     def names(self) -> list[str]:
-        return list(self._tools)
+        with self._rlock:
+            return list(self._tools)
 
     def schemas(self) -> list[dict]:
-        return [{"type": "function", "function": {"name": t.name, "description": t.description,
-                                                   "parameters": t.parameters}} for t in self._tools.values()]
+        with self._rlock:
+            return [{"type": "function", "function": {"name": t.name, "description": t.description,
+                                                       "parameters": t.parameters}} for t in self._tools.values()]
 
     def repair_name(self, name: str) -> str | None:
         """Exact, or equal after lower-casing and dropping separators (get-Page == get_page).
         Deliberately NO fuzzy matching: a near-miss name can be a different verb (get_ vs set_)."""
-        if name in self._tools:
-            return name
-        n = _norm(name)
-        hits = [k for k in self._tools if _norm(k) == n]
-        return hits[0] if len(hits) == 1 else None
+        with self._rlock:
+            if name in self._tools:
+                return name
+            n = _norm(name)
+            hits = [k for k in self._tools if _norm(k) == n]
+            return hits[0] if len(hits) == 1 else None
 
     def _invoke_retry(self, spec: ToolSpec, args: dict):
         """Read-only tools may retry after an ordinary error. A timeout is not retried (the abandoned call may still be
@@ -101,6 +113,8 @@ class ToolRegistry:
         abandoned (it may still be running and may still finish its side effect), the caller gets a TimeoutError and
         a ledger entry becomes UNKNOWN, so an identical write is not repeated blindly."""
         limit = spec.timeout if spec.timeout is not None else self.default_timeout
+        if spec.isolate:
+            return _run_isolated(spec, args, limit if limit and limit > 0 else None)
         if not limit or limit <= 0:
             return spec.fn(**args)
         box: dict = {}
@@ -169,6 +183,43 @@ class ToolRegistry:
                 return ToolResult(True, truncate_to_tokens(text, max_tokens)
                                   + f"\n[output cut to fit; the full text is kept: read it with recall_result id={ref}]")
         return ToolResult(True, truncate_to_tokens(text, max_tokens))
+
+
+def _isolated_child(conn, fn, args) -> None:
+    try:
+        conn.send(("ok", fn(**args)))
+    except BaseException as e:                       # noqa: BLE001 - everything must reach the parent
+        try:
+            conn.send(("err", type(e).__name__, str(e)))
+        except Exception:
+            conn.send(("err", "RuntimeError", "the isolated call failed and its error could not be sent"))
+    finally:
+        conn.close()
+
+
+def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
+    """Run the call in a fresh process and kill it when the time is up: unlike a thread, it really stops."""
+    import multiprocessing
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_isolated_child, args=(child, spec.fn, args), daemon=True)
+    proc.start()
+    child.close()
+    try:
+        if not parent.poll(limit):
+            raise TimeoutError(f"{spec.name} did not finish within {limit:g}s and was stopped (its process was killed)")
+        try:
+            msg = parent.recv()
+        except EOFError:
+            raise RuntimeError(f"{spec.name}: the isolated process died without an answer") from None
+    finally:
+        if proc.is_alive():
+            proc.kill()
+        proc.join(5)
+        parent.close()
+    if msg[0] == "ok":
+        return msg[1]
+    raise RuntimeError(f"{msg[1]}: {msg[2]}")
 
 
 _FENCE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\r?\n?(.*?)\r?\n?```$", re.S)

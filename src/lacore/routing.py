@@ -213,7 +213,9 @@ class AdaptiveAgent:
         from .budget import RunBudget, content_text, messages_tokens
         limits = limits or self.limits or (RunBudget(max_calls=self.max_calls) if self.max_calls else None)
         cancel = cancel or self.cancel
-        d = self.selector.pick(content_text(task), history_tokens=messages_tokens(history or []),
+        from .budget import ATTACHMENT_BLOCK
+        # Score what the PERSON wrote, not the attached files: a log that mentions "trace" and "error" is not a hard question.
+        d = self.selector.pick(ATTACHMENT_BLOCK.sub(" ", content_text(task)), history_tokens=messages_tokens(history or []),
                                has_tools=bool(self.registry.names()), hint=hint, limits=limits)
         tier, tiers, why = d.tier, [], [f"initial: {','.join(d.reasons) or 'default'} (score {d.score:.2f})"]
         total = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}

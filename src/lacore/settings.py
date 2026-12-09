@@ -31,10 +31,10 @@ DEFAULTS: dict = {
                  "text_field": "text", "source_field": "source", "vector_name": "", "limit": 6},
 }
 MCP_KEYS = {"url", "command", "env", "bearer_env", "ca_file", "read_tools", "assume_readonly", "allow_write", "verify_tls",
-            "timeout", "deferred"}
+            "timeout", "deferred", "trust_annotations"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _ENV_REF = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
-_SECRET_NAME = re.compile(r"(?i)token|secret|passw|api_?key|credential|auth|cookie|private")
+_SECRET_NAME = re.compile(r"(?i)token|secret|passw|(?:^|_)(?:pass|pwd|pw)(?:_|$)|api_?key|(?:^|_)key$|credential|auth|cookie|private|signature|(?:^|_)salt(?:_|$)")
 
 
 def default_path() -> Path:
@@ -139,7 +139,7 @@ def mcp_entry(entry: dict) -> dict:
     if not isinstance(entry, dict) or set(entry) - MCP_KEYS:
         raise ValueError(f"unknown MCP keys: {sorted(set(entry) - MCP_KEYS) if isinstance(entry, dict) else entry!r}")
     e = dict(entry)
-    for flag in ("allow_write", "assume_readonly", "verify_tls", "deferred"):
+    for flag in ("allow_write", "assume_readonly", "verify_tls", "deferred", "trust_annotations"):
         if flag in e:
             e[flag] = _bool(e[flag], f"mcp.{flag}")
     if "timeout" in e:

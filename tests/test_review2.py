@@ -284,7 +284,7 @@ class PolicyTests(unittest.TestCase):
     def test_deferred_inner_tool_goes_through_the_gate_and_audit(self):
         reg = ToolRegistry()
         ft = FakeTransport([READ_TOOL])
-        MCPManager(reg).add_server(ServerConfig("rh", url="http://x"), ft, deferred=True)
+        MCPManager(reg).add_server(ServerConfig("rh", trust_annotations=True, url="http://x"), ft, deferred=True)
         stub = Stub()
         stub.responder = lambda req: ok("end") if has_tool_msg(req) else \
             tool_call("mcp_call_tool", {"name": "mcp__rh__get_ticket", "arguments": {}})
@@ -298,7 +298,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_children_do_not_inherit_meta_tools_when_narrowed(self):
         reg = ToolRegistry()
-        MCPManager(reg).add_server(ServerConfig("rh", url="http://x"), FakeTransport([READ_TOOL]), deferred=True)
+        MCPManager(reg).add_server(ServerConfig("rh", trust_annotations=True, url="http://x"), FakeTransport([READ_TOOL]), deferred=True)
         d = Delegator(Router(ChatClient("http://127.0.0.1:1"), role_map=ROLE_MAP), reg, max_depth=3)
         from lacore import SubTask
         grand = d._child_registry(SubTask("t"), 1, "s", allowed=("mcp_call_tool", "mcp_search_tools"))

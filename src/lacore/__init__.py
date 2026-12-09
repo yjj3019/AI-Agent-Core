@@ -9,14 +9,17 @@ from .errors import LLMError, Reason
 from .goal import Contract, GateResult, GoalLoop, VerifiedAgent, command_gate, independent_verify
 from .knowledge import KnowledgeBase, citation_gate
 from .learn import Notes, Reviewer, SkillStore
-from .loop import AgentLoop, RunResult
+from .loop import AgentLoop, ResumeRefused, RunResult
 from .mcp import MCPClient, MCPError, MCPManager, ServerConfig, connect_all, load_config
 from .memory import MemoryStore, SessionStore, SkillLibrary, memory_tools, skill_tool
 from .models import Catalog, ModelProfile
-from .policy import Decision, PolicyGate
+from .policy import Decision, ExecEnv, PolicyGate
+from .pii import mask as mask_pii
+from .resume import CheckpointStore, repair_history
+from .proactive import HEARTBEAT_PROMPT, silent
 from .proactive import Scheduler, Suggestions, Watcher
 from .assist import ask_tool, smart_approver
-from .automation import Automation, JobSpec
+from .automation import Automation, JobSpec, ToolUnavailable
 from .notify import CallableSink, FileSink, Notifier, WebhookSink
 from .sidefx import SideEffectLedger
 from .trigger import make_server as trigger_server
@@ -29,6 +32,7 @@ from .textcall import extract_text_tool_calls
 from .tools import ToolRegistry, ToolSpec
 
 __all__ = [
+    "ResumeRefused", "ToolUnavailable", "ExecEnv", "mask_pii", "CheckpointStore", "repair_history", "HEARTBEAT_PROMPT", "silent",
     "QdrantSearch", "VectorDBError", "vector_tool", "AttachmentError", "AttachmentSet", "Contract", "GateResult", "GoalLoop", "KnowledgeBase", "Notes", "PlanBoard",
     "ResultVault", "Reviewer", "Scheduler", "SkillStore", "Suggestions", "VerifiedAgent", "Watcher", "ask_tool",
     "citation_gate", "command_gate", "independent_verify", "llm_summarizer", "smart_approver",

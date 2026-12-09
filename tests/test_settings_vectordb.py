@@ -223,7 +223,7 @@ class Console(unittest.TestCase):
         status, err = self.call("/api/settings", {"section": "embedding", "value": {"api_key_env": "sk-live-123"}})
         self.assertEqual(status, 400)
         self.assertNotIn("sk-live-123", json.dumps(err))
-        status, _ = self.call("/api/mcp/add", {"name": "stub", "command": f'"{sys.executable}" "{ROOT / "tests" / "mcp_stub_stdio.py"}"'})
+        status, _ = self.call("/api/mcp/add", {"name": "stub", "trust_annotations": True, "command": f'"{sys.executable}" "{ROOT / "tests" / "mcp_stub_stdio.py"}"'})
         self.assertEqual(status, 200)
         _, j = self.call("/api/bench", {"runners": ["baseline", "verified"], "limit": 2})
         for _ in range(300):

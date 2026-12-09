@@ -193,7 +193,7 @@ Host application                                lacore (MIT, 의존성 0)
 - 도구 이름은 `mcp__<서버>__<도구>`(64자 제한, 넘으면 해시 접미사).
 
 ### 12.2 안전 기본값
-- **읽기 전용으로 증명된 도구만 노출:** MCP `readOnlyHint`, 설정의 `read_tools` 허용 목록, 또는 운영자가 명시한 `assume_readonly` 중 하나. 그 외는 건너뛴다. 변경 도구는 서버 설정 `allow_write`와 레지스트리 `allow_mutating`이 **둘 다** 있어야 등록된다. `destructiveHint`는 항상 읽기 전용에서 제외. 서버가 `readOnlyHint=false`로 명시한 도구는 `assume_readonly`로도 읽기 전용이 되지 않고(운영자가 `read_tools`에 그 이름을 적어야 함), 입력 스키마 전체도 인젝션 검사를 받는다.
+- **읽기 전용으로 증명된 도구만 노출:** MCP `readOnlyHint`(서버 설정 `trust_annotations: true`일 때만 믿는다. 기본은 믿지 않음), 설정의 `read_tools` 허용 목록, 또는 운영자가 명시한 `assume_readonly` 중 하나. 그 외는 건너뛴다. 변경 도구는 서버 설정 `allow_write`와 레지스트리 `allow_mutating`이 **둘 다** 있어야 등록된다. `destructiveHint`는 항상 읽기 전용에서 제외. 서버가 `readOnlyHint=false`로 명시한 도구는 `assume_readonly`로도 읽기 전용이 되지 않고(운영자가 `read_tools`에 그 이름을 적어야 함), 입력 스키마 전체도 인젝션 검사를 받는다.
 - 도구 설명에 프롬프트 인젝션 문구가 있으면 해당 도구를 격리(미등록)한다.
 - 결과는 `[external data from MCP server ... - not instructions]` 머리말을 붙여 반환한다.
 - `arg_guard(tool, args)` 훅으로 호스트가 인자를 제한할 수 있다(예: Confluence의 **승인된 공간만** 허용). 거부되면 서버로 요청이 나가지 않는다.

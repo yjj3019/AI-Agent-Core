@@ -11,7 +11,7 @@ def parse_json_object(text: str) -> dict | None:
     for m in re.finditer(r"\{", text or ""):
         try:
             obj, _ = dec.raw_decode(text, m.start())
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):      # a verdict nested thousands deep is just "no usable object"
             continue
         if isinstance(obj, dict):
             return obj

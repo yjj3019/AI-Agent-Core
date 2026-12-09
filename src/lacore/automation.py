@@ -32,12 +32,13 @@ from typing import Callable
 
 from . import cron as _cron
 from .budget import RunBudget
-from .loop import AgentLoop, RunResult
-from .memory import _atomic_write, _lock_for
+from .loop import AgentLoop, ResumeRefused, RunResult
+from .memory import _atomic_write, _lock_for, restrict_to_owner
 from .notify import FileSink, Notifier, clean
 from .policy import PolicyGate
 from .proactive import SILENT, Suggestions, silent
 from .redact import redact
+from .sidefx import SideEffectLedger
 from .context import ResultVault
 from .tools import ToolRegistry, ToolSpec
 
@@ -79,6 +80,11 @@ class JobSpec:
 
 
 _PROC = uuid.uuid4().hex[:8]
+
+
+class ToolUnavailable(ValueError):
+    """A tool the job lists is not registered right now (for example an MCP tool a server changed and a person has not
+    re-approved). It is not the job's fault, so it does not count toward the failure limit."""
 
 
 def _limit_call(spec: ToolSpec, allowed: set) -> ToolSpec:
@@ -132,6 +138,10 @@ def _validate(spec: JobSpec, min_interval: float) -> None:
             raise ValueError(f"this cron fires more often than the shortest interval ({min_interval:g} seconds)")
     if spec.approval not in ("deny", "queue"):
         raise ValueError("approval must be deny or queue")
+    if not 0 <= spec.min_gap <= 86400:
+        raise ValueError("min_gap must be 0-86400 seconds")
+    if not 0 <= spec.max_seconds <= 86400:
+        raise ValueError("max_seconds must be 0 (no limit) to 86400")
     if not 1 <= spec.max_iterations <= 50:
         raise ValueError("max_iterations must be 1-50")
     if not all(isinstance(t, str) and t for t in spec.tools):
@@ -148,7 +158,8 @@ class Automation:
                  max_failures: int = 3, state_key: bytes | None = None, loop_kwargs: dict | None = None,
                  suggestions: Suggestions | None = None, skills=None, approval_ttl: float = 7 * 86400.0,
                  hard_deny=None, reviewer=None, env=None, audit_path: str | None = None,
-                 learner=None, before_run=None, max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
+                 learner=None, before_run=None, tz: str | None = None, cipher=None, protect_inbox: bool = True,
+                 inbox_keep: float = 7 * 86400.0, max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
                  dedup_window: float = 600.0):
         """state_key: HMAC key that signs parked approvals. REQUIRED for any job with approval="queue" (the default
         per-process key would make every parked item unusable after a restart).
@@ -164,6 +175,12 @@ class Automation:
         tool_timeout: seconds one tool call may take (None = unlimited); a slow tool cannot hang the whole job.
         history_bytes: run history (<dir>/history.jsonl) rotates to history.1.jsonl above this size.
         dedup_window: an event delivered twice (same Idempotency key, or same payload) within this many seconds runs once.
+        tz: an IANA time zone name ("Asia/Seoul", "America/New_York"): cron times follow its daylight-saving rules.
+            Without it (or when the system has no time zone data) the fixed utc_offset_minutes is used.
+        cipher: an object with encrypt(str) -> str and decrypt(str) -> str (your own vetted cipher): the inbox, which
+            holds the parked conversation, is stored through it. Without one the file is plain text, readable only by
+            the current user (protect_inbox).
+        inbox_keep: an inbox item that expired more than this many seconds ago is removed (and reported).
         skills: a SkillLibrary; its index is added to the system text of any job that lists "load_skill"."""
         self.dir = Path(directory)
         self.router, self.registry = router, registry
@@ -171,8 +188,19 @@ class Automation:
         if "outbox" not in self.notifier.sinks:                       # results never vanish: this sink always exists
             self.notifier.add("outbox", FileSink(self.dir / "outbox.jsonl"))
         self.skills, self.approval_ttl = skills, approval_ttl
-        self._policy = dict(hard_deny=hard_deny, reviewer=reviewer, env=env,
+        self._policy = dict(hard_deny=hard_deny, reviewer=reviewer, env=env, audit_required=True,
                             audit_path=audit_path or str(self.dir / "audit.jsonl"))
+        self._tz = None
+        if tz:
+            try:
+                import zoneinfo
+                self._tz = zoneinfo.ZoneInfo(tz)
+            except Exception:
+                raise ValueError(f"unknown or unavailable time zone {tz!r} (install the tzdata package, or use utc_offset_minutes)") from None
+        self.cipher, self.protect_inbox, self.inbox_keep = cipher, protect_inbox, inbox_keep
+        self._ledger = SideEffectLedger(self.dir / "ledger.jsonl")
+        self._told_unknown: set[str] = set()
+        self.seen_path = self.dir / "seen.json"
         self.clock, self.offset, self.min_interval = clock, utc_offset_minutes, min_interval
         self.max_failures, self.key = max_failures, state_key
         self.loop_kwargs = dict(loop_kwargs or {})
@@ -188,11 +216,10 @@ class Automation:
         self.learner = learner
         self.before_run = before_run
         self.vault = (loop_kwargs or {}).get("vault") or ResultVault()
-        if self.registry.get("recall_result") is None:
-            self.registry.register(self.vault.tool())     # jobs may list it in `tools` to read back a cut result
+        self._recall = self.vault.tool()                  # a job may list it in `tools`; the host's registry is not touched
         self.max_crashes, self.tool_timeout = max_crashes, tool_timeout
         self.history_bytes, self.dedup_window = history_bytes, dedup_window
-        self._seen: dict[tuple[str, str], float] = {}
+        self._seen: dict[tuple[str, str], float] = self._seen_load()
         self.log: list[tuple[float, str, str]] = []
 
     # ------------------------------------------------------------- storage
@@ -212,13 +239,55 @@ class Automation:
         if not self.inbox_path.exists():
             return {}
         try:
-            data = json.loads(self.inbox_path.read_text("utf-8"))
-        except (json.JSONDecodeError, OSError):
+            raw = self.inbox_path.read_text("utf-8")
+            data = json.loads(self.cipher.decrypt(raw) if self.cipher else raw)
+        except Exception:
             raise RuntimeError(f"{self.inbox_path} is unreadable; parked approvals are not guessed, fix or move it") from None
         return data if isinstance(data, dict) else {}
 
     def _inbox_save(self, data: dict) -> None:
-        _atomic_write(self.inbox_path, json.dumps(data, ensure_ascii=False, indent=1))
+        text = json.dumps(data, ensure_ascii=False, indent=1)
+        _atomic_write(self.inbox_path, self.cipher.encrypt(text) if self.cipher else text)
+        if self.protect_inbox:
+            restrict_to_owner(self.inbox_path)
+
+    def _seen_load(self) -> dict:
+        try:
+            raw = json.loads(self.seen_path.read_text("utf-8"))
+            now = self.clock()
+            return {tuple(k.split("|", 1)): float(t) for k, t in raw.items() if now - float(t) <= self.dedup_window}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {}
+
+    def _seen_save(self) -> None:
+        """Caller holds _seen_lock. A redelivered event must stay a duplicate across a restart."""
+        try:
+            _atomic_write(self.seen_path, json.dumps({f"{j}|{i}": t for (j, i), t in self._seen.items()}))
+        except OSError:
+            pass
+
+    def _offset_at(self, ts: float) -> int:
+        if self._tz is None:
+            return self.offset
+        from datetime import datetime, timezone
+        off = datetime.fromtimestamp(ts, timezone.utc).astimezone(self._tz).utcoffset()
+        return int(off.total_seconds() // 60) if off is not None else self.offset
+
+    def _next_cron(self, expr: str, now: float) -> float | None:
+        """Next matching instant, following the zone's UTC offset at that instant (daylight saving). A local time that
+        does not exist (spring forward) or exists twice (fall back) follows the offset in force at the result."""
+        c = _cron.parse(expr)
+        off = self._offset_at(now)
+        nxt = None
+        for _ in range(3):
+            nxt = _cron.next_after(c, now, off)
+            if nxt is None:
+                return None
+            off2 = self._offset_at(nxt)
+            if off2 == off:
+                return nxt
+            off = off2
+        return nxt
 
     def _spec(self, row: dict) -> JobSpec:
         known = {k: v for k, v in row.items() if k in JobSpec.__dataclass_fields__}
@@ -228,7 +297,7 @@ class Automation:
     def _first_slot(self, spec: JobSpec) -> float:
         now = self.clock()
         if spec.cron:
-            nxt = _cron.next_after(_cron.parse(spec.cron), now, self.offset)
+            nxt = self._next_cron(spec.cron, now)
             if nxt is None:
                 raise ValueError("this cron expression never matches")
             return nxt
@@ -240,7 +309,7 @@ class Automation:
         """Validate and store (or replace) a job. Unknown tool names are an error: a typo must not silently
         give the job fewer powers than the operator thinks, nor more."""
         _validate(spec, self.min_interval)
-        missing = [t for t in spec.tools if self.registry.get(t) is None]
+        missing = [t for t in spec.tools if self.registry.get(t) is None and t != "recall_result"]
         if missing:
             raise ValueError(f"tools not registered: {', '.join(missing)}")
         bad_targets = [t for t in spec.notify if t not in self.notifier.sinks]
@@ -325,12 +394,12 @@ class Automation:
     # ------------------------------------------------------------ running
     def _subset(self, spec: JobSpec) -> ToolRegistry:
         reg = ToolRegistry(allow_mutating=self.registry.allow_mutating, sanitize_output=self.registry.sanitize_output,
-                           ledger=self.registry.ledger, default_timeout=self.tool_timeout)
+                           ledger=self.registry.ledger or self._ledger, default_timeout=self.tool_timeout)
         allowed = set(spec.mcp_tools)
         for name in spec.tools:
-            t = self.registry.get(name)
+            t = self.registry.get(name) or (self._recall if name == "recall_result" else None)
             if t is None:
-                raise ValueError(f"tool {name} is not registered")
+                raise ToolUnavailable(f"tool {name} is not registered right now")
             if name == "mcp_call_tool":
                 t = _limit_call(t, allowed)
             elif name == "mcp_search_tools":
@@ -405,9 +474,50 @@ class Automation:
                 threading.Thread(target=self._learn, args=(spec.id, res.messages), daemon=True).start()
             if status == "failed":
                 status = f"failed:{res.stop_reason}"
+        except ToolUnavailable as e:
+            status = "unavailable"
+            if spec.last_status != "unavailable":               # say it once, not at every slot
+                self._say(spec, f"{spec.id}: not run", f"{e}. The job is waiting; it is not counted as a failure. "
+                          "(An MCP server may have changed the tool: a person must approve_changes().)")
         except Exception as e:
             status = f"failed:{type(e).__name__}"
         return status
+
+    def _housekeeping(self) -> None:
+        """Things nobody would otherwise look at: expired parked approvals, and writes whose outcome is unknown."""
+        now = self.clock()
+        gone: list[str] = []
+        try:
+            with self._ilock:
+                box = self._inbox()
+                for k, v in box.items():
+                    exp = float(((v.get("state") or {}).get("resume_state") or {}).get("exp") or 0)
+                    if exp and exp + self.inbox_keep < now:
+                        gone.append(k)
+                for k in gone:
+                    del box[k]
+                if gone:
+                    self._inbox_save(box)
+        except Exception:
+            gone = []                                         # a damaged inbox is reported by inbox()/resolve(), not here
+        for k in gone:
+            self._history("-", "purged:inbox", item=k)
+        if gone:
+            self.notifier.send(["outbox"], "expired approvals removed",
+                               f"{len(gone)} parked approval(s) expired more than {self.inbox_keep / 86400:g} days ago and were removed.", {})
+        for led in {id(l): l for l in (self.registry.ledger, self._ledger) if l is not None}.values():
+            try:
+                unknown = led.unknown()
+            except Exception:
+                continue
+            for e in unknown:
+                eid = str(e.get("id"))
+                if eid in self._told_unknown:
+                    continue
+                self._told_unknown.add(eid)
+                self.notifier.send(["outbox"], f"a {e.get('tool')} call has an unknown outcome",
+                                   f"Entry {eid}: the call may or may not have happened, and the same call is refused until "
+                                   f"a person checks and runs reconcile(). Arguments: {e.get('args')}", {"entry": eid})
 
     def _learn(self, job: str, messages: list[dict]) -> None:
         try:
@@ -415,6 +525,10 @@ class Automation:
             out = self.learner.review(messages, succeeded=True, allow_auto=False)
             if out.get("proposed") or out.get("applied"):
                 self._history(job, "learned", proposed=len(out["proposed"]), applied=len(out["applied"]))
+                if out.get("proposed"):
+                    self.notifier.send(["outbox"], f"{job}: learning proposals waiting",
+                                       f"{len(out['proposed'])} proposed note(s)/skill(s) wait for a person "
+                                       "(Reviewer.pending() / decide()).", {"job": job})
         except Exception:
             pass                                          # learning is a bonus; it must never touch the job
 
@@ -502,7 +616,7 @@ class Automation:
                 if float(row.get("next_at", 0)) > now:
                     return None
                 if row.get("cron"):
-                    row["next_at"] = _cron.next_after(_cron.parse(row["cron"]), now, self.offset) or 0.0
+                    row["next_at"] = self._next_cron(row["cron"], now) or 0.0
                     if not row["next_at"]:
                         row["enabled"] = False
                 elif row.get("every_seconds"):
@@ -522,6 +636,7 @@ class Automation:
         """Run every job that is due. Returns [(job_id, status)]."""
         out: list[tuple[str, str]] = []
         self._recover()
+        self._housekeeping()
         with self._lock:
             due = [r["id"] for r in self._load().values() if r.get("enabled", True)
                    and (r.get("cron") or r.get("every_seconds") or r.get("at") is not None)
@@ -546,8 +661,11 @@ class Automation:
         ident = (key[:128] or hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()) if (key or payload) else ""
         if ident:
             with self._seen_lock:
-                for k in [k for k, t in list(self._seen.items()) if now - t > self.dedup_window]:
+                stale = [k for k, t in list(self._seen.items()) if now - t > self.dedup_window]
+                for k in stale:
                     self._seen.pop(k, None)
+                if stale:
+                    self._seen_save()
                 dup = (job_id, ident) in self._seen
             if dup:
                 self._history(job_id, "skipped:duplicate")
@@ -556,6 +674,7 @@ class Automation:
         if spec is not None and ident:
             with self._seen_lock:
                 self._seen[(job_id, ident)] = now
+                self._seen_save()
         if spec is None:
             return "ignored"
         fenced = ""
@@ -570,6 +689,7 @@ class Automation:
         if ident and status.startswith("failed"):
             with self._seen_lock:                            # a failed delivery must be retryable by the sender
                 self._seen.pop((job_id, ident), None)
+                self._seen_save()
         self._book(job_id, status)
         return status
 
@@ -580,10 +700,14 @@ class Automation:
                      "resuming": bool(v.get("resuming"))}
                     for k, v in self._inbox().items()]
 
-    def resolve(self, inbox_id: str, decisions: dict[str, str]) -> str:
+    def resolve(self, inbox_id: str, decisions: dict[str, str], allow_session: bool = False) -> str:
         """A person decided (call_id -> once | session | deny). The item is removed once something may have run.
         If the saved state is refused up front (expired, tampered, wrong key) nothing ran, so the item is KEPT with
-        the reason, for a person to look at or discard()."""
+        the reason, for a person to look at or discard().
+        "session" is treated as "once" unless allow_session=True: an unattended run has event payloads and tool
+        results in its context, so a blanket "this tool, any arguments, for the rest of the run" is too wide."""
+        if not allow_session:
+            decisions = {k: ("once" if v == "session" else v) for k, v in decisions.items()}
         with self._ilock:
             box = self._inbox()
             item = box.get(inbox_id)
@@ -605,7 +729,7 @@ class Automation:
             with self._gate:
                 loop = self._loop(spec)
             res = loop.resume_from_state(item["state"], decisions)
-        except ValueError as e:                              # refused before anything ran
+        except (ResumeRefused, ToolUnavailable) as e:        # refused before anything ran
             with self._ilock:
                 box = self._inbox()
                 if inbox_id in box:

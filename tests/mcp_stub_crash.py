@@ -25,6 +25,9 @@ for line in sys.stdin:
         if msg["params"]["arguments"].get("mode") == "crash" or (
                 msg["params"]["name"] == "send" and msg["params"]["arguments"].get("to") == "crash"):
             sys.exit(3)
+        if msg["params"]["arguments"].get("mode") == "hang":
+            import time
+            time.sleep(60)
         if msg["params"]["arguments"].get("mode") == "grow":
             grown = True
             print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)

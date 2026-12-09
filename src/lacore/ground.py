@@ -340,7 +340,7 @@ _NUMVAL = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(%|ms|초|분|시간|일|대|
 
 def _command_flags(text: str) -> list[tuple[str, str]]:
     """(command phrase, long flag) pairs the text writes on one command line (fences and code spans)."""
-    text = re.sub(r"\\r?\n[ \t]*", " ", text or "")
+    text = re.sub(r"\\\r?\n[ \t]*", " ", text or "")
     lines = []
     for m in _FENCE.finditer(text):
         if m.group(1).strip().lower() not in ("yaml", "yml", "json", "xml", "ini", "toml"):
@@ -504,7 +504,8 @@ class Lexicon:
             if not isinstance(b, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", b):
                 continue
             try:
-                p = subprocess.Popen([b, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                import shutil
+                p = subprocess.Popen([shutil.which(b) or b, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL)
             except OSError:
                 continue
