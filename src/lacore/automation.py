@@ -35,6 +35,7 @@ from .notify import FileSink, Notifier, clean
 from .policy import PolicyGate
 from .proactive import SILENT, Suggestions, silent
 from .redact import redact
+from .context import ResultVault
 from .tools import ToolRegistry, ToolSpec
 
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -110,13 +111,14 @@ class Automation:
                  max_failures: int = 3, state_key: bytes | None = None, loop_kwargs: dict | None = None,
                  suggestions: Suggestions | None = None, skills=None, approval_ttl: float = 7 * 86400.0,
                  hard_deny=None, reviewer=None, env=None, audit_path: str | None = None,
-                 learner=None, max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
+                 learner=None, before_run=None, max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
                  dedup_window: float = 600.0):
         """state_key: HMAC key that signs parked approvals. REQUIRED for any job with approval="queue" (the default
         per-process key would make every parked item unusable after a restart).
         approval_ttl: how long a parked approval stays valid (default 7 days).
         hard_deny / reviewer / env / audit_path: the host's policy, applied to unattended runs exactly as to attended
         ones; audit_path defaults to <directory>/audit.jsonl so unattended calls always leave a trail.
+        before_run: a callable run before each job run (for example `mcp_manager.refresh`); its errors are ignored.
         learner: a learn.Reviewer. After a run that ended normally, the transcript is reviewed on a background thread
         and anything it proposes (notes, skills) waits in the Reviewer's queue for a person; nothing is applied unless
         the Reviewer itself was built with auto_apply. A failing review never affects the job.
@@ -144,6 +146,10 @@ class Automation:
         self._running: set[str] = set()
         self._proc = uuid.uuid4().hex[:8]
         self.learner = learner
+        self.before_run = before_run
+        self.vault = (loop_kwargs or {}).get("vault") or ResultVault()
+        if self.registry.get("recall_result") is None:
+            self.registry.register(self.vault.tool())     # jobs may list it in `tools` to read back a cut result
         self.max_crashes, self.tool_timeout = max_crashes, tool_timeout
         self.history_bytes, self.dedup_window = history_bytes, dedup_window
         self._seen: dict[tuple[str, str], float] = {}
@@ -283,6 +289,8 @@ class Automation:
     def _loop(self, spec: JobSpec) -> AgentLoop:
         gate = PolicyGate(approver=(lambda s, a: "pending") if spec.approval == "queue" else None, **self._policy)
         kw = dict(self.loop_kwargs)
+        if "recall_result" in spec.tools:                 # the allow-list rules: a job only gets the read-back tool if it lists it
+            kw.setdefault("vault", self.vault)    # a cut or pruned tool result then stays readable
         kw.setdefault("max_iterations", spec.max_iterations)
         kw.setdefault("approval_ttl", self.approval_ttl)
         if spec.max_seconds:
@@ -332,6 +340,11 @@ class Automation:
                 idx = self.skills.index_text()
                 if idx:
                     system += "\nSkills you may load with load_skill:\n" + idx
+            if self.before_run is not None:
+                try:
+                    self.before_run()                 # e.g. MCPManager.refresh: pick up tools a server added since the last run
+                except Exception:
+                    pass                              # a failing refresh must not stop the job; the old tools stay
             res = self._loop(spec).run(prompt, system=system, session_id=f"job:{spec.id}")
             status = self._finish(spec, res)
             if self.learner is not None and res.ok:
@@ -344,7 +357,8 @@ class Automation:
 
     def _learn(self, job: str, messages: list[dict]) -> None:
         try:
-            out = self.learner.review(messages, succeeded=True)
+            # unattended: an event payload or a tool result may sit in the transcript, so nothing is saved unseen
+            out = self.learner.review(messages, succeeded=True, allow_auto=False)
             if out.get("proposed") or out.get("applied"):
                 self._history(job, "learned", proposed=len(out["proposed"]), applied=len(out["applied"]))
         except Exception:

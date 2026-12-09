@@ -1,6 +1,7 @@
 """Tool registry: read-only by default, schema-guided argument repair and validation."""
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import threading
@@ -104,9 +105,11 @@ class ToolRegistry:
             return spec.fn(**args)
         box: dict = {}
 
+        ctx = contextvars.copy_context()      # the run context (session, cancel, budget, gate) must follow the call into its thread
+
         def work():
             try:
-                box["v"] = spec.fn(**args)
+                box["v"] = ctx.run(lambda: spec.fn(**args))
             except BaseException as e:
                 box["e"] = e
         th = threading.Thread(target=work, daemon=True, name=f"tool:{spec.name}")

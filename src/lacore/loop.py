@@ -689,7 +689,8 @@ class AgentLoop:
         tok = RUN_CONTEXT.set((st.cancel, st.limits or st.deleg, self.gate, st.session,
                                tuple(self.registry.names())))   # delegate_task inherits these
         try:
-            out = self.registry.call(spec, args, max_tokens=self.budget.tool_result_cap, spill=self._keeper(st))
+            out = self.registry.call(spec, args, max_tokens=self.budget.tool_result_cap,
+                                spill=None if spec.name == "recall_result" else self._keeper(st))
         finally:
             RUN_CONTEXT.reset(tok)
         return out.content if out.ok else f"ERROR: {out.content}"
