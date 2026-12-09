@@ -12,10 +12,12 @@ retry could deliver the message twice.
 """
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,7 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import pii, textsafe
-from .memory import _lock_for
+from .memory import _lock_for, rotate_if_big
 from .redact import redact
 
 MAX_TEXT = 4000
@@ -36,15 +38,18 @@ def clean(text: str) -> str:
 class FileSink:
     """Appends one JSON line per message. Good default: a human or another program reads it later."""
 
-    def __init__(self, path):
+    def __init__(self, path, max_bytes: int = 8 * 1024 * 1024):
         self.path = Path(path)
+        self.max_bytes = max_bytes                # past this the file becomes <name>.1 (0 = never rotate)
         self._lock = _lock_for(self.path)
 
     def send(self, subject: str, text: str, meta: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         rec = json.dumps({"subject": subject, "text": text, "meta": meta}, ensure_ascii=False)
-        with self._lock, open(self.path, "a", encoding="utf-8") as f:
-            f.write(rec + "\n")
+        with self._lock:
+            rotate_if_big(self.path, self.max_bytes)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(rec + "\n")
 
 
 class CallableSink:
@@ -72,6 +77,46 @@ def _public(host: str, port: int) -> bool:
     return bool(infos)
 
 
+def _public_ip(host: str, port: int) -> str | None:
+    """Resolve ONCE and return an address only when every answer is public; the caller then connects to exactly that
+    address, so a second DNS answer (rebinding) can never redirect the request to an internal host."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    ips = [i[4][0].split("%")[0] for i in infos]
+    if not ips:
+        return None
+    for ip_text in ips:
+        ip = ipaddress.ip_address(ip_text)
+        if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return None
+    return ips[0]
+
+
+class _PinnedHTTP(http.client.HTTPConnection):
+    """Connects to a fixed address while the Host header keeps the real name."""
+
+    def __init__(self, host, port=None, timeout=10.0, pinned_ip: str = ""):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned or self.host, self.port), self.timeout)
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    """Same, with TLS verified against the real host name (not the address)."""
+
+    def __init__(self, host, port=None, timeout=10.0, pinned_ip: str = ""):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._pinned = pinned_ip
+
+    def connect(self):
+        raw = socket.create_connection((self._pinned or self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
 class WebhookSink:
     def __init__(self, url: str, token_env: str | None = None, allow_private: bool = False, timeout: float = 10.0):
         u = urllib.parse.urlsplit(url)
@@ -84,8 +129,11 @@ class WebhookSink:
 
     def send(self, subject: str, text: str, meta: dict) -> None:
         port = self._u.port or (443 if self._u.scheme == "https" else 80)
-        if not self.allow_private and not _public(self._u.hostname, port):
-            raise RuntimeError("webhook host is not a public address (set allow_private to use it)")
+        pinned = None
+        if not self.allow_private:
+            pinned = _public_ip(self._u.hostname, port)
+            if pinned is None:
+                raise RuntimeError("webhook host is not a public address (set allow_private to use it)")
         headers = {"Content-Type": "application/json"}
         if self.token_env:
             tok = os.environ.get(self.token_env)
@@ -93,6 +141,21 @@ class WebhookSink:
                 raise RuntimeError(f"environment variable {self.token_env} is not set")
             headers["Authorization"] = f"Bearer {tok}"
         body = json.dumps({"subject": subject, "text": text, "meta": meta}, ensure_ascii=False).encode("utf-8")
+        if pinned is not None:
+            cls = _PinnedHTTPS if self._u.scheme == "https" else _PinnedHTTP
+            conn = cls(self._u.hostname, port, self.timeout, pinned)
+            path = (self._u.path or "/") + (("?" + self._u.query) if self._u.query else "")
+            try:
+                conn.request("POST", path, body=body, headers=headers)
+                r = conn.getresponse()
+                r.read(1024)
+                if r.status >= 300:                       # redirects are refused, errors reported
+                    raise RuntimeError(f"webhook answered HTTP {r.status}")
+            except (TimeoutError, OSError, http.client.HTTPException) as e:
+                raise RuntimeError(f"webhook outcome unknown ({type(e).__name__}); not retried") from None
+            finally:
+                conn.close()
+            return
         req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
         opener = urllib.request.build_opener(_NoRedirect)
         try:

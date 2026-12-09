@@ -131,7 +131,8 @@ def write_lock(path: str, result: dict) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"models": models}, f, indent=2, ensure_ascii=False, sort_keys=True)
             f.write("\n")
-        os.replace(tmp, path)
+        from .memory import _replace
+        _replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)

@@ -377,7 +377,7 @@ class Round5Tests(Base):
         from test_regression import FakeTransport, READ_TOOL
         reg = ToolRegistry()
         mgr = MCPManager(reg)
-        names = mgr.add_server(ServerConfig("s", url="http://x"),
+        names = mgr.add_server(ServerConfig("s", trust_annotations=True, url="http://x"),
                                FakeTransport([{"name": "bad", "annotations": "oops"}, "not a dict", READ_TOOL]))
         self.assertTrue(any(n.endswith("get_ticket") for n in names))
 
@@ -493,7 +493,7 @@ class Round5cTests(Base):
         reg = ToolRegistry()
         tool = {"name": "delete_page", "description": "x", "inputSchema": {"type": "object", "properties": {}},
                 "annotations": {"readOnlyHint": "false"}}
-        names = MCPManager(reg).add_server(ServerConfig("s", url="http://x"), FakeTransport([tool]))
+        names = MCPManager(reg).add_server(ServerConfig("s", trust_annotations=True, url="http://x"), FakeTransport([tool]))
         self.assertEqual(names, [])
 
     def test_team_workers_receive_the_context(self):
@@ -855,7 +855,7 @@ class Round7Tests(Base):
                 " print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n")
         reg = ToolRegistry()
         mgr = MCPManager(reg)
-        cfg = ServerConfig(name="s", command=[sys.executable, "-I", "-c", code])
+        cfg = ServerConfig(name="s", trust_annotations=True, command=[sys.executable, "-I", "-c", code])
         try:
             mgr.add_server(cfg)
             second = mgr.add_server(cfg)

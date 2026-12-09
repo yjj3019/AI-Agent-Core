@@ -50,6 +50,15 @@ class Console(unittest.TestCase):
             finally:
                 e.close()
 
+    def test_a_non_ascii_token_header_is_a_401_not_a_crash(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        c.putrequest("GET", "/api/state")
+        c.putheader("X-Lacore-Token", "caf" + chr(0xe9))
+        c.endheaders()
+        self.assertEqual(c.getresponse().status, 401)
+        c.close()
+
     def wait(self, job, until=("done", "error", "needs_approval"), limit=60):
         t0 = time.time()
         while time.time() - t0 < limit:
@@ -130,7 +139,7 @@ class Console(unittest.TestCase):
         self.assertGreaterEqual(r["test"]["within_one"], 0.85)
 
     def test_mcp_add_list_and_direct_call_only_for_read_tools(self):
-        s, r = self.call("/api/mcp/add", {"name": "stub", "command": f'"{sys.executable}" -I "{HERE / "mcp_stub_stdio.py"}"'})
+        s, r = self.call("/api/mcp/add", {"name": "stub", "trust_annotations": True, "command": f'"{sys.executable}" -I "{HERE / "mcp_stub_stdio.py"}"'})
         self.assertEqual(s, 200, r)
         self.assertTrue(any(a.endswith("get_page") for a in r["added"]), r)
         tools = {t["name"]: t for t in self.call("/api/tools")[1]["tools"]}

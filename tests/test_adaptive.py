@@ -87,6 +87,12 @@ class AdaptiveAgentTests(Base):
         AdaptiveAgent(self.router).run(HARD)
         self.assertEqual(self.models, ["m-fast", "m-reason"])
 
+    def test_attached_file_text_does_not_raise_the_difficulty(self):
+        self.stub.responder = lambda req: (self.track(req), ok("fine"))[1]
+        log = chr(10).join("DEBUG trace stack error analysis root cause investigate" for _ in range(40))
+        AdaptiveAgent(self.router).run("로그 요약해줘" + chr(10) + f'<attachment name="app.log">{log}</attachment>')
+        self.assertEqual(self.models, ["m-fast"])                                    # it started on the reasoning tier before
+
     def test_escalates_when_cheap_model_returns_nothing(self):
         self.stub.responder = lambda req: (self.track(req), ok("" if req["model"] == "m-fast" else "good"))[1]
         r = AdaptiveAgent(self.router).run(EASY)

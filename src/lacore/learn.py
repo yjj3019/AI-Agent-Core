@@ -266,12 +266,20 @@ class Reviewer:
     """Run after the answer is delivered (a background thread or an idle job); it never changes that answer."""
 
     def __init__(self, router, notes: Notes | None = None, skills: SkillStore | None = None, role: str = "fast",
-                 auto_apply: bool = False, queue_limit: int = 50, min_tool_results_for_skill: int = 2):
+                 auto_apply: bool = False, queue_limit: int = 50, min_tool_results_for_skill: int = 2,
+                 queue_path=None):
         self.router, self.notes, self.skills, self.role = router, notes, skills, role
         self.auto_apply, self.queue_limit = auto_apply, queue_limit
         self.min_tools = min_tool_results_for_skill
         self._pending: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self._qpath = Path(queue_path) if queue_path else None      # proposals survive a restart when this is set
+        if self._qpath is not None and self._qpath.exists():
+            try:
+                data = json.loads(self._qpath.read_text("utf-8"))
+                self._pending = {k: v for k, v in data.items() if isinstance(v, dict) and k.startswith("p")}
+            except (OSError, ValueError, AttributeError):
+                self._pending = {}                                  # an unreadable queue is empty, never a crash
         self._busy = False                       # one review at a time: a second call would double the model call and the proposals
 
     def review(self, messages: list[dict], succeeded: bool = True, allow_auto: bool = True) -> dict:
@@ -342,7 +350,17 @@ class Reviewer:
             self._pending[item["id"]] = item
             while len(self._pending) > self.queue_limit:
                 self._pending.pop(next(iter(self._pending)))
+            self._persist()
         out["proposed"].append(item)
+
+    def _persist(self) -> None:
+        """Caller holds the lock."""
+        if self._qpath is None:
+            return
+        try:
+            _atomic_write(self._qpath, json.dumps(self._pending, ensure_ascii=False))
+        except OSError:
+            pass                                                    # the in-memory queue still works
 
     def pending(self) -> list[dict]:
         with self._lock:
@@ -364,3 +382,4 @@ class Reviewer:
             self._apply(item)
         with self._lock:
             self._pending.pop(proposal_id, None)
+            self._persist()

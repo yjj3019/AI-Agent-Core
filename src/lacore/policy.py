@@ -13,10 +13,12 @@ import enum
 import json
 import threading
 import time
+from pathlib import Path
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
+from .memory import rotate_if_big
 from .redact import redact
 from .tools import ToolSpec
 
@@ -81,12 +83,14 @@ class PolicyGate:
     """Thread-safe; one instance may be shared by many sessions (state is keyed by session id)."""
 
     def __init__(self, approver: Approver | None = None, hard_deny: Callable[[ToolSpec, dict], str | None] | None = None,
-                 audit_path: str | None = None, max_events: int = 10000,
+                 audit_path: str | None = None, max_events: int = 10000, audit_required: bool = False,
+                 audit_max_bytes: int = 8 * 1024 * 1024,
                  reviewer: "Callable[[ToolSpec, dict], tuple[bool, str]] | None" = None, env: "ExecEnv | None" = None):
         """reviewer(spec, args) -> (ok, reason): an optional extra check for calls that would need approval. It can
         only deny (never approve); an exception denies. env: the host's declaration of its execution isolation;
         it is added to the audit reason of exec-kind calls."""
         self.approver, self.hard_deny, self.audit_path = approver, hard_deny, audit_path
+        self.audit_required, self.audit_max_bytes = audit_required, audit_max_bytes     # required: no trail, no ALLOW
         self.reviewer, self.env = reviewer, env
         self.events: deque[AuditEvent] = deque(maxlen=max_events)
         self._session_allowed: set[tuple[str, str]] = set()   # (session_id, tool): never shared across sessions
@@ -143,12 +147,16 @@ class PolicyGate:
             shown = f"{reason} [isolation: {self.env.level()}]"   # audit only: the model never sees it
         ev = AuditEvent(time.time(), session, spec.name, spec.kind, decision.value, redact(shown),
                         redact(json.dumps(args, ensure_ascii=False, default=str))[:1000])
+        unwritten = False
         with self._lock:                  # list append + file write are serialized together
             self.events.append(ev)
             if self.audit_path:
                 try:
+                    rotate_if_big(Path(self.audit_path), self.audit_max_bytes)
                     with open(self.audit_path, "a", encoding="utf-8") as f:
                         f.write(json.dumps(ev.__dict__, ensure_ascii=False) + "\n")
                 except (OSError, UnicodeError):
-                    pass                           # the in-memory trail still has the event
+                    unwritten = True               # the in-memory trail still has the event
+        if unwritten and self.audit_required and decision is Decision.ALLOW:
+            return Decision.DENY, "the audit log cannot be written, so nothing is allowed to run unrecorded"
         return decision, reason

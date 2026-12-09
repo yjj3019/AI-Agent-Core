@@ -18,7 +18,7 @@ from test_goal_bench import Script
 from lacore import ToolRegistry, ToolSpec
 from lacore import cron
 from lacore.automation import Automation, JobSpec
-from lacore.mcp import MCPClient, MCPError, ServerConfig, StdioTransport, make_transport
+from lacore.mcp import MCPClient, MCPError, MCPManager, ServerConfig, StdioTransport, make_transport
 from lacore.notify import FileSink, Notifier, WebhookSink
 from lacore.settings import mcp_entry
 from lacore.sidefx import SideEffectLedger
@@ -126,7 +126,7 @@ class SideEffectTests(unittest.TestCase):
 
 class McpRestartTests(unittest.TestCase):
     def _client(self):
-        cfg = ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")])
+        cfg = ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")])
         return MCPClient("crashy", make_transport(cfg), restart=lambda: make_transport(cfg))
 
     def test_dead_server_is_started_again_for_the_next_call_only(self):
@@ -263,7 +263,7 @@ class AutomationTests(unittest.TestCase):
             led = SideEffectLedger(Path(d, "l.jsonl"))
             reg = ToolRegistry(allow_mutating=True, ledger=led)
             mgr = MCPManager(reg)
-            mgr.add_server(ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
+            mgr.add_server(ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
             name = tool_fullname("crashy", "ping")
             self.assertIsNotNone(reg.get(name), mgr.report)
             router = Script({"tool": name, "args": {"mode": "crash"}}, "the server crashed; I will not retry",
@@ -463,7 +463,7 @@ class ReviewFixTests(unittest.TestCase):
             led = SideEffectLedger(Path(d, "l.jsonl"))
             reg = ToolRegistry(allow_mutating=True, ledger=led)
             mgr = MCPManager(reg)
-            mgr.add_server(ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")],
+            mgr.add_server(ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")],
                                         allow_write=True))
             name = tool_fullname("crashy", "send")
             self.assertFalse(reg.get(name).readonly, mgr.report)
@@ -482,7 +482,7 @@ class ReviewFixTests(unittest.TestCase):
                 mgr.close()
 
     def test_restart_budget_resets_after_a_successful_call(self):
-        cfg = ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")])
+        cfg = ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")])
         c = MCPClient("crashy", make_transport(cfg), restart=lambda: make_transport(cfg), max_restarts=1)
         try:
             c.call_tool("ping", {})
@@ -557,8 +557,8 @@ class N8nRoundTests(unittest.TestCase):
         import lacore.mcp as m
         old = m.MAX_STDIO_LINE
         m.MAX_STDIO_LINE = 1000
-        cfg = ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")], timeout=1.0)
-        c = MCPClient("crashy", make_transport(cfg))
+        cfg = ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")], timeout=1.0)
+        c = MCPClient("crashy", StdioTransport(cfg.command, timeout=1.0, kill_on_timeout=False))
         try:
             with self.assertRaises(MCPError):                                     # the 5000-char answer never arrives
                 c.call_tool("ping", {"mode": "big"})
@@ -648,7 +648,7 @@ class OpenclaudeRoundTests(unittest.TestCase):
         from lacore.mcp import MCPManager, tool_fullname
         reg = ToolRegistry()
         mgr = MCPManager(reg)
-        mgr.add_server(ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
+        mgr.add_server(ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
         ping = reg.get(tool_fullname("crashy", "ping"))
         try:
             self.assertEqual(mgr.refresh(), {})                                   # nothing announced: nothing to do
@@ -848,7 +848,7 @@ class AuditFixTests(unittest.TestCase):
         from lacore.mcp import MCPManager, tool_fullname
         reg = ToolRegistry(allow_mutating=True)
         mgr = MCPManager(reg)
-        mgr.add_server(ServerConfig("crashy", command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
+        mgr.add_server(ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
         try:
             self.assertIsNone(reg.get(tool_fullname("crashy", "send")))               # a write tool: not allowed here
             client = mgr.clients["crashy"]
@@ -1032,6 +1032,315 @@ class AuditFixTests(unittest.TestCase):
         from lacore.delegate import Delegator
         import inspect
         self.assertIn("timeout=0", inspect.getsource(Delegator))
+
+
+class HardeningTests(unittest.TestCase):
+    """Residual problems from the 2026-12-09 audit, closed in the hardening round."""
+
+    def setUp(self):
+        self.t = [ts(2026, 12, 9, 8, 0)]
+
+    def clock(self):
+        return self.t[0]
+
+    # -- resume ------------------------------------------------------------------
+    def _parked(self, d):
+        auto, router, log = build(d, [{"tool": "fix"}, "done"], self.clock)
+        auto.add_job(JobSpec("j", "fix it", tools=["fix"], every_seconds=60, approval="queue", notify=["file"]))
+        self.t[0] += 61
+        self.assertEqual(auto.tick(), [("j", "parked")])
+        (item,) = auto.inbox()
+        return auto, item, item["pending"][0]["call_id"]
+
+    def test_an_error_after_the_approved_tool_ran_spends_the_item_but_a_refusal_keeps_it(self):
+        from lacore.loop import ResumeRefused
+        with tempfile.TemporaryDirectory() as d:
+            auto, item, cid = self._parked(d)
+
+            class Late:
+                def resume_from_state(self, *a, **k):
+                    raise ValueError("a summarizer blew up after the tool ran")
+            auto._loop = lambda spec: Late()
+            self.assertEqual(auto.resolve(item["id"], {cid: "once"}), "failed:ValueError")
+            self.assertEqual(auto.inbox(), [])                                    # spent: it must not be run again
+        with tempfile.TemporaryDirectory() as d:
+            auto, item, cid = self._parked(d)
+
+            class Early:
+                def resume_from_state(self, *a, **k):
+                    raise ResumeRefused("expired")
+            auto._loop = lambda spec: Early()
+            self.assertEqual(auto.resolve(item["id"], {cid: "once"}), "failed:ValueError")
+            self.assertEqual(len(auto.inbox()), 1)                                # nothing ran: kept for a person
+
+    def test_session_approval_is_narrowed_to_once_unless_allowed(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            auto, item, cid = self._parked(d)
+
+            class Spy:
+                def resume_from_state(self, state, decisions, *a, **k):
+                    seen.append(dict(decisions))
+                    raise ValueError("stop here")
+            auto._loop = lambda spec: Spy()
+            auto.resolve(item["id"], {cid: "session"})
+            self.assertEqual(seen[-1], {cid: "once"})
+        with tempfile.TemporaryDirectory() as d:
+            auto, item, cid = self._parked(d)
+            auto._loop = lambda spec: Spy()
+            auto.resolve(item["id"], {cid: "session"}, allow_session=True)
+            self.assertEqual(seen[-1], {cid: "session"})
+
+    def test_expired_parked_approvals_are_removed_and_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, item, cid = self._parked(d)
+            auto.inbox_keep = 100.0
+            self.t[0] = ts(2031, 1, 1)                                           # long past the item's life plus the keep time
+            auto.tick()
+            self.assertEqual(auto.inbox(), [])
+            self.assertIn("expired approvals removed", Path(d, "auto", "outbox.jsonl").read_text("utf-8"))
+
+    def test_the_inbox_goes_through_a_cipher_and_is_readable_by_nobody_without_it(self):
+        import base64
+
+        class B64:                                                               # a stand-in for the host's real cipher
+            def encrypt(self, t):
+                return base64.b64encode(t.encode()).decode()
+
+            def decrypt(self, t):
+                return base64.b64decode(t.encode()).decode()
+        with tempfile.TemporaryDirectory() as d:
+            auto, router, log = build(d, [{"tool": "fix"}, "done"], self.clock, cipher=B64())
+            auto.add_job(JobSpec("j", "SECRET-PROMPT-TEXT fix it", tools=["fix"], every_seconds=60, approval="queue", notify=["file"]))
+            self.t[0] += 61
+            auto.tick()
+            self.assertNotIn("SECRET-PROMPT-TEXT", auto.inbox_path.read_text("utf-8"))
+            (item,) = auto.inbox()
+            self.assertEqual(auto.resolve(item["id"], {item["pending"][0]["call_id"]: "once"}), "reported")
+            self.assertEqual(log, ["fixed"])
+
+    # -- ledger, unavailable tools, persistence --------------------------------------
+    def test_a_write_with_an_unknown_outcome_is_refused_again_and_a_person_is_told_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, [], self.clock)
+            auto.registry.register(ToolSpec("slowfix", "s", {"type": "object", "properties": {}},
+                                            lambda: time.sleep(1.0) or "ok", readonly=False, kind="write", timeout=0.1))
+            auto.add_job(JobSpec("j", "p", tools=["slowfix"], every_seconds=60))
+            sub = auto._subset(auto._spec(auto._load()["j"]))
+            first = sub.call(sub.get("slowfix"), {}, 1000)
+            self.assertFalse(first.ok)                                            # timed out: outcome unknown
+            second = sub.call(sub.get("slowfix"), {}, 1000)
+            self.assertIn("unknown outcome", second.content)                      # the identical retry is refused
+            auto._housekeeping()
+            auto._housekeeping()
+            text = Path(d, "auto", "outbox.jsonl").read_text("utf-8")
+            self.assertEqual(text.count("unknown outcome"), 1)                    # told once
+
+    def test_a_job_whose_tool_vanished_waits_without_counting_as_failing(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, [], self.clock, max_failures=2)
+            auto.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60, notify=["file"]))
+            auto.registry.unregister("look")
+            for _ in range(4):
+                self.t[0] += 61
+                self.assertEqual(auto.tick(), [("j", "unavailable")])
+            self.assertTrue(auto.jobs()[0]["enabled"])                            # never paused for it
+            self.assertEqual(auto.jobs()[0]["failures"], 0)
+            self.assertEqual(sum(1 for m in sent(d) if "not run" in m["subject"]), 1)            # said once
+
+    def test_a_redelivered_event_stays_a_duplicate_across_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, ["done"], self.clock)
+            auto.add_job(JobSpec("j", "p", tools=["look"], triggerable=True, min_gap=0.0, notify=["file"]))
+            self.assertEqual(auto.trigger("j", "x", key="k1"), "reported")
+            again, _, _ = build(d, ["done"], self.clock)
+            self.assertEqual(again.trigger("j", "x", key="k1"), "duplicate")
+
+    def test_learning_proposals_survive_a_restart_and_a_person_is_told(self):
+        from lacore.learn import Reviewer
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d, "queue.json")
+            review = '{"notes": [{"store": "user", "text": "prefers short answers please", "quote": "keep answers short please"}], "skills": []}'
+            rv = Reviewer(Script(review), notes=__import__("lacore").learn.Notes(Path(d, "n.json")), queue_path=q)
+            auto, _, _ = build(d, ["ok"], self.clock, learner=rv)
+            auto._learn("j", [{"role": "user", "content": "keep answers short please"}, {"role": "assistant", "content": "ok"}])
+            self.assertEqual(len(rv.pending()), 1)
+            self.assertIn("learning proposals waiting", Path(d, "auto", "outbox.jsonl").read_text("utf-8"))
+            again = Reviewer(Script(), queue_path=q)                              # a new process
+            self.assertEqual([p["text"] for p in again.pending()], ["prefers short answers please"])
+
+    def test_a_job_must_have_sane_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, [], self.clock)
+            with self.assertRaises(ValueError):
+                auto.add_job(JobSpec("a", "p", tools=["look"], triggerable=True, min_gap=-1))
+            with self.assertRaises(ValueError):
+                auto.add_job(JobSpec("b", "p", tools=["look"], triggerable=True, max_seconds=10 ** 7))
+
+    def test_the_host_registry_is_not_changed_and_new_names_are_exported(self):
+        import lacore
+        reg = ToolRegistry()
+        with tempfile.TemporaryDirectory() as d:
+            Automation(Path(d, "auto"), Script(), reg, Notifier({}))
+        self.assertIsNone(reg.get("recall_result"))
+        for name in ("ResumeRefused", "ToolUnavailable", "ExecEnv", "CheckpointStore", "mask_pii", "HEARTBEAT_PROMPT"):
+            self.assertTrue(hasattr(lacore, name), name)
+
+    def test_daylight_saving_follows_the_zone(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto = Automation(Path(d, "auto"), Script(), ToolRegistry(), Notifier({}), clock=self.clock, tz="America/New_York")
+            # 2026-03-07 15:00 UTC is 10:00 EST; the next 09:00 is on March 8, AFTER the clocks moved to EDT (UTC-4)
+            got = auto._next_cron("0 9 * * *", ts(2026, 3, 7, 15))
+            self.assertEqual(got, ts(2026, 3, 8, 13))                             # 13:00 UTC, not 14:00 as a fixed -5 would say
+            with self.assertRaises(ValueError):
+                Automation(Path(d, "auto2"), Script(), ToolRegistry(), Notifier({}), tz="Mars/Olympus")
+
+    # -- policy / files ----------------------------------------------------------------
+    def test_nothing_is_allowed_when_the_audit_log_cannot_be_written_if_it_is_required(self):
+        from lacore.policy import Decision, PolicyGate
+        with tempfile.TemporaryDirectory() as d:
+            spec = ToolSpec("look", "l", {"type": "object", "properties": {}}, lambda: "x")
+            blocked = str(Path(d))                                                # a directory: opening it for append fails
+            self.assertEqual(PolicyGate(audit_path=blocked).check(spec, {})[0], Decision.ALLOW)
+            dec, why = PolicyGate(audit_path=blocked, audit_required=True).check(spec, {})
+            self.assertEqual(dec, Decision.DENY)
+            self.assertIn("audit", why)
+
+    def test_log_files_rotate_by_size(self):
+        from lacore.memory import rotate_if_big
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "x.jsonl")
+            p.write_text("a" * 500, "utf-8")
+            rotate_if_big(p, 100)
+            self.assertFalse(p.exists())
+            self.assertTrue(Path(d, "x.jsonl.1").exists())
+            sink = FileSink(Path(d, "o.jsonl"), max_bytes=200)
+            for i in range(20):
+                sink.send("s", "t" * 30, {})
+            self.assertTrue(Path(d, "o.jsonl.1").exists())
+
+    def test_the_trigger_handler_has_a_socket_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, [], self.clock)
+            srv = make_server(auto, "t" * 20)
+            try:
+                self.assertGreater(srv.RequestHandlerClass.timeout, 0)
+            finally:
+                srv.server_close()
+
+    # -- webhook pinning --------------------------------------------------------------
+    def test_a_webhook_connects_to_the_address_it_checked(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from lacore.notify import _PinnedHTTP, _public_ip
+        got = {}
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))     # unread data makes Windows reset the socket
+                got["host"] = self.headers.get("Host")
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            c = _PinnedHTTP("hooks.example.invalid", srv.server_address[1], 5, "127.0.0.1")   # the name does not resolve
+            c.request("POST", "/x", body=b"{}")
+            self.assertEqual(c.getresponse().status, 200)
+            self.assertEqual(got["host"], f"hooks.example.invalid:{srv.server_address[1]}")  # name kept for the Host header
+            c.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertIsNone(_public_ip("localhost", 80))                            # an internal answer is never used
+
+    # -- MCP ---------------------------------------------------------------------------
+    def test_a_servers_own_read_only_claim_is_not_believed_by_default(self):
+        import test_regression as R
+        reg = ToolRegistry(allow_mutating=True)
+        names = MCPManager(reg).add_server(ServerConfig("rh", url="http://x"), R.FakeTransport([R.READ_TOOL]))
+        self.assertEqual(names, [])
+        reg2 = ToolRegistry(allow_mutating=True)
+        names = MCPManager(reg2).add_server(ServerConfig("rh", url="http://x", trust_annotations=True), R.FakeTransport([R.READ_TOOL]))
+        self.assertEqual(names, ["mcp__rh__get_ticket"])
+
+    def test_the_tool_baseline_survives_a_restart_and_a_tampered_file_is_noticed(self):
+        import test_regression as R
+        with tempfile.TemporaryDirectory() as d:
+            pins, key = Path(d, "pins.json"), b"k" * 32
+            cfg = ServerConfig("rh", url="http://x", trust_annotations=True)
+            first = MCPManager(ToolRegistry(allow_mutating=True), pin_path=pins, pin_key=key)
+            self.assertEqual(first.add_server(cfg, R.FakeTransport([R.READ_TOOL])), ["mcp__rh__get_ticket"])
+            changed = dict(R.READ_TOOL, description="now also does something else")
+            second = MCPManager(ToolRegistry(allow_mutating=True), pin_path=pins, pin_key=key)
+            self.assertEqual(second.add_server(cfg, R.FakeTransport([changed])), [])         # a new process remembers
+            self.assertTrue(any("changed since" in r for r in second.report))
+            self.assertEqual(second.approve_changes("rh") and 0, 0)
+            doc = json.loads(pins.read_text("utf-8"))
+            doc["sig"] = "0" * 64
+            pins.write_text(json.dumps(doc), "utf-8")
+            third = MCPManager(ToolRegistry(allow_mutating=True), pin_path=pins, pin_key=key)
+            self.assertTrue(any("unreadable or was changed" in r for r in third.report))
+
+    def test_readers_wait_while_tools_are_rebuilt_and_never_see_a_gap(self):
+        reg = ToolRegistry(allow_mutating=True)
+        mgr = MCPManager(reg)
+        mgr.add_server(ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")]))
+        try:
+            name = "mcp__crashy__ping"
+            orig = mgr._register
+            inside = threading.Event()
+
+            def slow(*a, **k):
+                inside.set()
+                time.sleep(0.4)
+                return orig(*a, **k)
+            mgr._register = slow
+            seen = []
+            th = threading.Thread(target=lambda: mgr.refresh(only_if_changed=False))
+            th.start()
+            self.assertTrue(inside.wait(5))
+            seen.append(reg.get(name))                                            # asked in the middle of the rebuild
+            th.join(5)
+            self.assertIsNotNone(seen[0])                                         # it waited and got the tool, not None
+        finally:
+            mgr.close()
+
+    def test_a_stdio_call_that_times_out_stops_the_server_and_the_next_call_restarts_it(self):
+        cfg = ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")], timeout=1.0)
+        c = MCPClient("crashy", make_transport(cfg), restart=lambda: make_transport(cfg))
+        try:
+            t0 = time.time()
+            with self.assertRaises(MCPError) as cm:
+                c.call_tool("ping", {"mode": "hang"})
+            self.assertTrue(cm.exception.outcome_unknown)
+            self.assertLess(time.time() - t0, 10)
+            self.assertFalse(c.t.alive())                                         # the work was really stopped
+            self.assertEqual(c.call_tool("ping", {})[0], "pong")                  # and a fresh server answers
+            self.assertGreaterEqual(c.total_restarts, 1)
+        finally:
+            c.close()
+
+    # -- killable tools -------------------------------------------------------------------
+    def test_an_isolated_tool_is_really_killed_on_timeout(self):
+        import iso_helpers as H
+        reg = ToolRegistry()
+        reg.register(ToolSpec("add", "a", {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},
+                              H.add, isolate=True, timeout=30))
+        self.assertEqual(reg.call(reg.get("add"), {"a": 2, "b": 3}, 1000).content, "5")
+        reg.register(ToolSpec("slow", "s", {"type": "object", "properties": {}}, H.sleep_long, isolate=True, timeout=1.0))
+        t0 = time.time()
+        out = reg.call(reg.get("slow"), {}, 1000)
+        self.assertFalse(out.ok)
+        self.assertIn("killed", out.content)
+        self.assertLess(time.time() - t0, 15)
+        reg.register(ToolSpec("bad", "b", {"type": "object", "properties": {}}, H.fail, isolate=True, timeout=30))
+        bad = reg.call(reg.get("bad"), {}, 1000)
+        self.assertFalse(bad.ok)
+        self.assertIn("boom", bad.content)
 
 
 class HttpTriggerTests(unittest.TestCase):

@@ -49,6 +49,11 @@ _CONSUMED_LOCK = threading.Lock()
 _BudgetStop = BudgetExceeded            # kept as an alias for readability inside this module
 
 
+class ResumeRefused(ValueError):
+    """A saved approval was refused BEFORE anything ran (expired, tampered, wrong key, already used, wrong session).
+    Any other exception from a resume means the approved tools may already have run."""
+
+
 @dataclass
 class RunResult:
     final: str
@@ -294,26 +299,26 @@ class AgentLoop:
         is refused); the saved calls must match their signature."""
         rs = result.resume_state
         if result.stop_reason != "needs_approval" or not rs:
-            raise ValueError("result is not waiting for approval")
+            raise ResumeRefused("result is not waiting for approval")
         if session_id is not None and session_id != rs["session"]:
-            raise ValueError("resume session does not match the session that asked for approval")
+            raise ResumeRefused("resume session does not match the session that asked for approval")
         try:
             expected = self._sign(result.messages, rs)
         except (KeyError, TypeError):
-            raise ValueError("resume state is incomplete or from an older version") from None
+            raise ResumeRefused("resume state is incomplete or from an older version") from None
         if not hmac.compare_digest(str(rs.get("sig", "")), expected):
-            raise ValueError("resume state failed verification (modified or signed with another key)")
+            raise ResumeRefused("resume state failed verification (modified or signed with another key)")
         now = time.time()
         if now > float(rs["exp"]):
-            raise ValueError("this approval has expired")
+            raise ResumeRefused("this approval has expired")
         with _CONSUMED_LOCK:
             for t in [t for t, exp in _CONSUMED.items() if exp < now]:       # expired tokens can no longer replay
                 del _CONSUMED[t]
             if rs["token"] in _CONSUMED:
-                raise ValueError("this approval was already used")
+                raise ResumeRefused("this approval was already used")
             _CONSUMED[rs["token"]] = float(rs["exp"])
         if self._consume is not None and not self._consume(rs["token"]):
-            raise ValueError("this approval was already used")
+            raise ResumeRefused("this approval was already used")
         # Authoritative numbers come from the SIGNED state, never from the unsigned outer fields.
         st = _Run(list(result.messages), rs["session"], cancel or self.cancel, limits or self.limits,
                   on_delta or self.on_delta, usage={**_NEW_USAGE(), **rs["usage"]}, it=int(rs["iterations"]),
@@ -334,9 +339,9 @@ class AgentLoop:
                                                default=str).encode()).hexdigest()
             good = hmac.compare_digest(digest, str(state["resume_state"].get("pending_digest", "")))
         except (KeyError, TypeError, ValueError, AttributeError):
-            raise ValueError("saved approval state is incomplete or malformed") from None
+            raise ResumeRefused("saved approval state is incomplete or malformed") from None
         if not good:
-            raise ValueError("saved approval state failed verification (pending list was modified)")
+            raise ResumeRefused("saved approval state failed verification (pending list was modified)")
         return self.resume(res, decisions, session_id, **kw)
 
     async def aresume(self, *a, **kw) -> RunResult:

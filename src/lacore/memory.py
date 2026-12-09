@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
+import hashlib
 import uuid
 from pathlib import Path
 
@@ -28,6 +29,39 @@ def _replace(src, dst, attempts: int = 40) -> None:
             if i == attempts - 1 or os.name != "nt":
                 raise
             time.sleep(0.01 * (i + 1))
+
+
+_PROTECTED: set[str] = set()
+
+
+def restrict_to_owner(path: Path) -> None:
+    """Best effort: only the current user may read this file (mode 600; on Windows an ACL with inheritance removed).
+    Done once per file per process. Failure is silent: it is a second line of defence, not the first."""
+    key = str(path)
+    if key in _PROTECTED or not path.exists():
+        return
+    _PROTECTED.add(key)
+    try:
+        if os.name == "nt":
+            import subprocess
+            user = os.environ.get("USERNAME")
+            if user:
+                subprocess.run(["icacls", key, "/inheritance:r", "/grant:r", f"{user}:F"],
+                               capture_output=True, timeout=15, check=False)
+        else:
+            os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def rotate_if_big(path: Path, max_bytes: int) -> None:
+    """A log file past max_bytes becomes <name>.1 (the previous .1 is replaced). Never raises: when the file is held
+    open elsewhere the rotation simply happens on a later call."""
+    try:
+        if max_bytes and path.exists() and path.stat().st_size > max_bytes:
+            _replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -109,8 +143,8 @@ class MemoryStore:
             n["tags"] = [str(t) for t in n["tags"]]
             if not isinstance(n.get("ts"), (int, float)) or isinstance(n.get("ts"), bool):
                 n["ts"] = 0
-            if not isinstance(n.get("id"), str):
-                n["id"] = uuid.uuid4().hex[:12]
+            if not isinstance(n.get("id"), str):          # stable: derived from the text, so the same note keeps its id
+                n["id"] = "h" + hashlib.sha256(str(n.get("text", "")).encode("utf-8", "replace")).hexdigest()[:11]
         return data
 
     def _write(self, notes: list[dict]) -> None:
@@ -374,6 +408,11 @@ class SessionStore:
                 pass
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
             _replace(tmp, path)
         except BaseException:
             try:

@@ -94,6 +94,14 @@ def decode_text(data: bytes) -> str | None:
 
 
 # -- office formats -------------------------------------------------------------------------------------
+def _spend(budget: list[int], text: str) -> None:
+    """Every character of extracted text is paid for: a 5 KB workbook whose cells all point at one long shared string
+    would otherwise grow to hundreds of MB before any limit sees it."""
+    budget[1] -= len(text)
+    if budget[1] < 0:
+        raise AttachmentError("the document expands to more text than the limit allows")
+
+
 def _xml(z: zipfile.ZipFile, name: str, budget: list[int]) -> ET.Element:
     info = z.getinfo(name)
     if info.file_size > MAX_MEMBER_BYTES or info.file_size > budget[0]:
@@ -120,24 +128,54 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def _paragraphs(root: ET.Element, para: str = "p", run: str = "t") -> list[str]:
-    out = []
-    for p in root.iter():
-        if _local(p.tag) != para:
+def _paragraphs(root: ET.Element, para: str = "p", run: str = "t", budget: list[int] | None = None) -> list[str]:
+    """One pass over the tree. A paragraph nested inside another is part of the outer one (its text appears once);
+    walking the subtree again for every paragraph made nested input cost far more than quadratic time."""
+    out: list[str] = []
+    parts: list[str] = []
+    depth = 0
+    stack: list[tuple[ET.Element, bool]] = [(root, False)]
+    while stack:
+        e, closing = stack.pop()
+        if closing:
+            depth -= 1
+            if depth == 0:
+                text = "".join(parts)
+                if text.strip():
+                    if budget is not None:
+                        _spend(budget, text)
+                    out.append(text)
             continue
-        parts = []
-        for e in p.iter():
-            if _local(e.tag) == run and e.text:
+        tag = _local(e.tag)
+        if tag == para:
+            if depth == 0:
+                parts = []
+            depth += 1
+            stack.append((e, True))
+        elif depth:
+            if tag == run and e.text:
                 parts.append(e.text)
-            elif _local(e.tag) == "tab":
+            elif tag == "tab":
                 parts.append("\t")
-        if "".join(parts).strip():
-            out.append("".join(parts))
+        stack.extend((c, False) for c in reversed(list(e)))
     return out
 
 
 def _natural(name: str):
     return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", name)]
+
+
+def _own_rows(tbl: ET.Element):
+    """The rows of THIS table, including rows wrapped in content controls (w:sdt) or custom XML, but not the rows of
+    a table nested in a cell (its text already belongs to that cell)."""
+    stack = list(reversed(list(tbl)))
+    while stack:
+        e = stack.pop()
+        tag = _local(e.tag)
+        if tag == "tr":
+            yield e
+        elif tag in ("sdt", "sdtContent", "customXml"):
+            stack.extend(reversed(list(e)))
 
 
 def _docx(z, budget):
@@ -146,28 +184,30 @@ def _docx(z, budget):
     lines = []
     for child in body:
         if _local(child.tag) == "tbl":
-            for row in (r for r in child.iter() if _local(r.tag) == "tr"):
-                lines.append(" | ".join(" ".join(_paragraphs(c)) for c in row if _local(c.tag) == "tc"))
+            for row in _own_rows(child):
+                lines.append(" | ".join(" ".join(_paragraphs(c, budget=budget)) for c in row if _local(c.tag) == "tc"))
         else:
-            lines += _paragraphs(child)
+            lines += _paragraphs(child, budget=budget)
     return "\n".join(lines)
 
 
 def _pptx(z, budget):
     slides = sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=_natural)
-    return "\n".join(f"## slide {i}\n" + "\n".join(_paragraphs(_xml(z, n, budget))) for i, n in enumerate(slides, 1))
+    return "\n".join(f"## slide {i}\n" + "\n".join(_paragraphs(_xml(z, n, budget), budget=budget)) for i, n in enumerate(slides, 1))
 
 
 def _hwpx(z, budget):
     secs = sorted((n for n in z.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)), key=_natural)
-    return "\n".join(line for n in secs for line in _paragraphs(_xml(z, n, budget)))
+    return "\n".join(line for n in secs for line in _paragraphs(_xml(z, n, budget), budget=budget))
 
 
 def _xlsx(z, budget):
     shared: list[str] = []
     if "xl/sharedStrings.xml" in z.namelist():
         for si in _xml(z, "xl/sharedStrings.xml", budget):
-            shared.append("".join(e.text or "" for e in si.iter() if _local(e.tag) == "t"))
+            one = "".join(e.text or "" for e in si.iter() if _local(e.tag) == "t")
+            _spend(budget, one)
+            shared.append(one)
     names = set(z.namelist())
     targets: dict[str, str] = {}
     if "xl/_rels/workbook.xml.rels" in names:
@@ -199,7 +239,9 @@ def _xlsx(z, budget):
                 elif c.get("t") == "inlineStr":
                     v = "".join(e.text or "" for e in c.iter() if _local(e.tag) == "t")
                 f = next((e.text for e in c if _local(e.tag) == "f" and e.text), None)
-                cells.append(f"{c.get('r', '')}={v}" + (f" (formula ={f})" if f else ""))
+                cell = f"{c.get('r', '')}={v}" + (f" (formula ={f})" if f else "")
+                _spend(budget, cell)
+                cells.append(cell)
             if cells:
                 out.append("\t".join(cells))
     return "\n".join(out)
@@ -284,6 +326,75 @@ def _safe_member(name: str) -> str:
     return n[-200:] or "unnamed"
 
 
+class _Cap:
+    """Wraps a stream and refuses to deliver more than `limit` bytes, whatever the data claims about itself."""
+
+    def __init__(self, f, limit: int):
+        self.f, self.left, self.hit = f, limit, False
+
+    def read(self, n: int = -1) -> bytes:
+        """At the limit the stream simply ends (hit=True); the caller decides what a truncated archive means."""
+        n = 65536 if n is None or n < 0 else n
+        if self.left <= 0:
+            self.hit = True
+            return b""
+        b = self.f.read(min(n, self.left))
+        self.left -= len(b)
+        if self.left <= 0:
+            self.hit = True
+        return b
+
+
+def _decompressed(data: bytes):
+    raw = io.BytesIO(data)
+    if data.startswith(b"\x1f\x8b"):
+        return gzip.GzipFile(fileobj=raw)
+    if data.startswith(b"BZh"):
+        return bz2.BZ2File(raw)
+    if data.startswith(b"\xfd7zXZ"):
+        return lzma.LZMAFile(raw)
+    return raw
+
+
+_TAR_SPECIAL = b"xgLK"                    # pax and GNU long-name headers: tarfile reads their whole body into memory
+MAX_TAR_SPECIAL = 1024 * 1024
+
+
+def _check_tar_headers(data: bytes) -> None:
+    """tarfile reads a pax or long-name header completely before any limit of ours applies (a 400 KB upload made it
+    allocate 839 MB). Walk the 512-byte headers first, over a capped stream, and refuse an oversized special header."""
+    f = _Cap(_decompressed(data), MAX_EXPANDED_BYTES)
+
+    def skip(n: int) -> bool:
+        while n > 0:
+            b = f.read(min(n, 1 << 20))
+            if not b:
+                return False
+            n -= len(b)
+        return True
+    try:
+        while True:
+            h = f.read(512)
+            while len(h) < 512:
+                more = f.read(512 - len(h))
+                if not more:
+                    return
+                h += more
+            if h == b"\0" * 512:                  # end-of-archive marker
+                return
+            flag = h[156:157]
+            raw = h[124:136]
+            size = int.from_bytes(raw[1:], "big") if raw[0] & 0x80 else int(raw.split(b"\0")[0].strip() or b"0", 8)
+            if flag in _TAR_SPECIAL and size > MAX_TAR_SPECIAL:
+                raise AttachmentError("the archive has an oversized header (refused)")
+            if not skip((size + 511) // 512 * 512):
+                return
+    except (ValueError, OSError, EOFError, zlib.error, lzma.LZMAError) as e:
+        if isinstance(e, AttachmentError):
+            raise
+        raise AttachmentError(f"the archive could not be read ({type(e).__name__})") from None
+
+
 def _members(name: str, data: bytes, notes: list[str]):
     """Yields (member name, bytes) within the limits."""
     total = count = skipped = 0
@@ -305,23 +416,33 @@ def _members(name: str, data: bytes, notes: list[str]):
                 if len(body) <= MAX_MEMBER_BYTES:
                     yield _safe_member(info.filename), body
     else:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r|*") as t:     # streaming: no seeking in bombs
-            for info in t:
-                if info.size > 0:
-                    total += info.size
-                if count >= MAX_ENTRIES or total >= MAX_EXPANDED_BYTES:
-                    notes.append("archive limit reached: the remaining entries were not read")
-                    break
-                if not info.isfile():                                     # links and devices are ignored
-                    continue
-                if info.size > MAX_MEMBER_BYTES:
-                    skipped += 1
-                    continue
-                fh = t.extractfile(info)
-                if fh is None:
-                    continue
-                count += 1
-                yield _safe_member(info.name), fh.read(MAX_MEMBER_BYTES)
+        _check_tar_headers(data)
+        cap = _Cap(_decompressed(data), MAX_EXPANDED_BYTES)
+        try:
+            with tarfile.open(fileobj=cap, mode="r|") as t:     # streaming: no seeking in bombs
+                for info in t:
+                    if info.size > 0:
+                        total += info.size
+                    if count >= MAX_ENTRIES or total >= MAX_EXPANDED_BYTES:
+                        notes.append("archive limit reached: the remaining entries were not read")
+                        break
+                    if not info.isfile():                                     # links and devices are ignored
+                        continue
+                    if info.size > MAX_MEMBER_BYTES:
+                        skipped += 1
+                        continue
+                    fh = t.extractfile(info)
+                    if fh is None:
+                        continue
+                    body = fh.read(MAX_MEMBER_BYTES)
+                    if cap.hit and len(body) < info.size:                     # cut off by the limit: do not offer half a file
+                        raise EOFError("truncated at the limit")
+                    count += 1
+                    yield _safe_member(info.name), body
+        except (tarfile.TarError, EOFError):
+            if not cap.hit:
+                raise
+            notes.append("archive limit reached: the remaining entries were not read")
     if skipped:
         notes.append(f"{skipped} large or encrypted entries were skipped")
 
@@ -343,7 +464,10 @@ def extract(name: str, data: bytes, redact_secrets: bool = True) -> Extracted:
     except ImageError:
         pass
     else:
-        out.image = image_part(data)
+        try:
+            out.image = image_part(data)
+        except ImageError as e:
+            raise AttachmentError(str(e)) from None
         return out
     try:
         if suffix in _DOCUMENTS and not data.startswith((_OLE, b"%PDF")) and not _has_signature(low, data):
@@ -356,7 +480,7 @@ def extract(name: str, data: bytes, redact_secrets: bool = True) -> Extracted:
             raise AttachmentError("the document is password protected or is a legacy format under a newer name")
         elif suffix in _OFFICE:
             with zipfile.ZipFile(io.BytesIO(data)) as z:
-                out.documents.append(Document(name, clean(_OFFICE[suffix](z, [MAX_EXPANDED_BYTES]))))
+                out.documents.append(Document(name, clean(_OFFICE[suffix](z, [MAX_EXPANDED_BYTES, MAX_TEXT_CHARS]))))
         elif data.startswith(b"%PDF"):
             out.documents.append(Document(name, clean(_pdf(data, out.notes))))
         elif low.endswith(_ARCHIVE):

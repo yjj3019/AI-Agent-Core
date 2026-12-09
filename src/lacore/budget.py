@@ -21,7 +21,44 @@ def estimate_tokens(text: str) -> int:
 
 
 # a block written by attachments.py around the content of a user's file (closing tags inside a file are escaped)
-ATTACHMENT_BLOCK = re.compile(r'<attachment name="[^"]*">.*?</attachment>', re.S)
+_ATT_OPEN = re.compile(r'<attachment name="[^"]*">')
+_ATT_CLOSE = "</attachment>"
+
+
+class _AttachmentBlocks:
+    """Same results as re.compile(r'<attachment name="[^"]*">.*?</attachment>', re.S), but linear: that regex scans to
+    the end of the text for every opener without a closer, which is quadratic on hostile input."""
+
+    def _spans(self, text: str):
+        pos, n, no_close = 0, len(text or ""), False
+        while not no_close:
+            i = text.find("<attachment name=", pos)
+            if i == -1:
+                return
+            m = _ATT_OPEN.match(text, i)
+            if not m:
+                pos = i + 1
+                continue
+            j = text.find(_ATT_CLOSE, m.end())
+            if j == -1:
+                return                                   # no closer anywhere after this point: no later opener can match
+            yield i, j + len(_ATT_CLOSE)
+            pos = j + len(_ATT_CLOSE)
+
+    def findall(self, text: str) -> list[str]:
+        return [text[a:b] for a, b in self._spans(text)]
+
+    def sub(self, repl: str, text: str) -> str:
+        out, last = [], 0
+        for a, b in self._spans(text):
+            out.append(text[last:a])
+            out.append(repl)
+            last = b
+        out.append(text[last:])
+        return "".join(out)
+
+
+ATTACHMENT_BLOCK = _AttachmentBlocks()
 
 
 def content_text(content) -> str:

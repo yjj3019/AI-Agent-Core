@@ -17,6 +17,7 @@ Safety rules:
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
@@ -51,7 +52,11 @@ def command_gate(argv: Sequence[str], timeout: float = 300, cwd: str | None = No
 
     def gate(answer: str, result: RunResult) -> GateResult:
         try:
-            p = subprocess.run(argv, capture_output=True, timeout=timeout, cwd=cwd)
+            run_argv = list(argv)
+            found = shutil.which(run_argv[0])               # Windows: npm, npx, pytest are .cmd/.exe launchers
+            if found:
+                run_argv[0] = found
+            p = subprocess.run(run_argv, capture_output=True, timeout=timeout, cwd=cwd)
         except (OSError, subprocess.SubprocessError) as e:
             return GateResult(False, f"the check could not run: {type(e).__name__}", label)
         if p.returncode == 0:

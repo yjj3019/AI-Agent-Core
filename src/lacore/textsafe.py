@@ -34,12 +34,49 @@ def _has_special(text: str) -> bool:
     return any(c < " " and c not in "\t\n" or "\x7f" <= c <= "\x9f" for c in text)
 
 
+def _drop_strings(s: str) -> str:
+    """Remove OSC/DCS/SOS/PM/APC strings (opener up to a BEL, ESC-backslash or C1 string terminator) in ONE pass. A regex
+    that scans to the end of the text for every opener is quadratic on input with many unterminated openers (80 KB took 37 s)."""
+    if "" not in s:
+        return s
+    terms = ("", "\\", "")
+    cache: dict[str, int] = {}                   # terminator -> its next known position (-1: none left, ever)
+
+    def nearest(start: int) -> tuple[int, int]:
+        best, width = -1, 0
+        for t in terms:
+            pos = cache.get(t, -2)
+            if pos != -1 and pos < start:
+                pos = s.find(t, start)
+                cache[t] = pos
+            if pos != -1 and (best == -1 or pos < best):
+                best, width = pos, len(t)
+        return best, width
+
+    out: list[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        j = s.find("", i)
+        if j == -1 or j + 1 >= n:
+            break
+        if s[j + 1] in "]PX^_":
+            end, width = nearest(j + 2)
+            if end != -1:
+                out.append(s[i:j])
+                i = end + width
+                continue
+        out.append(s[i:j + 1])                   # not a (terminated) string: keep the ESC, later passes handle it
+        i = j + 1
+    out.append(s[i:])
+    return "".join(out)
+
+
 def strip(text: str) -> str:
     """Remove escape sequences and control bytes, keep tab and newline; CRLF becomes LF and a lone CR is dropped."""
     if not isinstance(text, str) or not _has_special(text):
         return text
     s = text.replace("\r\n", "\n")
-    s = _STRING.sub("", s)
+    s = _drop_strings(s)
     s = _CSI.sub("", s)
     s = _OPENER.sub("", s)
     s = _ESC_OTHER.sub("", s)

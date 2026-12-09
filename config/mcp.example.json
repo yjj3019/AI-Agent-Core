@@ -1,5 +1,5 @@
 {
-  "_comment": "Example only. Endpoints below are placeholders. Never put tokens in this file: use bearer_env / ${ENV}. Expose tools by naming the read-only ones in read_tools (or rely on the server's readOnlyHint). Do not use assume_readonly: it also trusts tools the server forgot to annotate.",
+  "_comment": "Example only. Endpoints below are placeholders. Never put tokens in this file: use bearer_env / ${ENV}. Expose tools by naming the read-only ones in read_tools (or set trust_annotations: true to believe the server's own readOnlyHint, which is a claim and not a proof). Do not use assume_readonly: it also trusts tools the server forgot to annotate.",
   "servers": {
     "redhat": {
       "url": "https://REDHAT-MCP.example.internal/mcp",

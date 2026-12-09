@@ -344,7 +344,7 @@ class App(ConfigMixin):
         name = str(b.get("name") or "").strip()
         if not name:
             raise ValueError("name is required")
-        d: dict = {"timeout": float(b.get("timeout") or 30), "assume_readonly": bool(b.get("assume_readonly")),
+        d: dict = {"timeout": float(b.get("timeout") or 30), "assume_readonly": bool(b.get("assume_readonly")), "trust_annotations": bool(b.get("trust_annotations")),
                    "allow_write": bool(b.get("allow_write")), "verify_tls": not b.get("insecure")}
         if b.get("url"):
             d["url"] = str(b["url"])
@@ -448,7 +448,12 @@ def make_handler(app: App):
             return True
 
         def _authed(self) -> bool:
-            if not secrets.compare_digest(self.headers.get("X-Lacore-Token", ""), app.token):
+            try:
+                good = secrets.compare_digest(self.headers.get("X-Lacore-Token", "").encode("utf-8", "replace"),
+                                              app.token.encode("utf-8", "replace"))
+            except Exception:
+                good = False
+            if not good:
                 self._send(401, {"error": "missing or wrong token (open the URL printed at startup)"})
                 return False
             return True

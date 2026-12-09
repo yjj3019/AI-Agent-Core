@@ -1,8 +1,9 @@
 """MCP (Model Context Protocol) client: streamable-HTTP and stdio transports, stdlib only.
 
 Safety defaults
-  * Only tools the server DECLARES read-only (`annotations.readOnlyHint`, a claim by the server, not proof), or the
-    server config's `read_tools` allow-list, or `assume_readonly: true` set explicitly by the operator, are exposed.
+  * Only tools the OPERATOR vouches for are exposed as read-only: the server config's `read_tools` allow-list, or
+    `assume_readonly: true`, or (opt-in) `trust_annotations: true`, which believes the server's own `readOnlyHint`.
+    A server's claim is not proof, so it is not believed by default.
     After the first connection, refresh() refuses a tool whose description, schema or read-only claim changed until
     a person calls approve_changes() (the baseline lives in memory: a new process or a new add_server starts over).
     Everything else is skipped (and reported) unless `allow_write` is set AND the registry
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import http.client
 import itertools
 import json
@@ -33,6 +35,7 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .redact import redact
@@ -180,8 +183,9 @@ _BASE_ENV = ("PATH", "SYSTEMROOT", "HOME", "USERPROFILE", "TEMP", "TMP", "LANG",
 
 class StdioTransport:
     def __init__(self, command: list[str], env: dict[str, str] | None = None, timeout: float = 30.0,
-                 cwd: str | None = None):
+                 cwd: str | None = None, kill_on_timeout: bool = True):
         self.timeout = timeout
+        self.kill_on_timeout = kill_on_timeout      # a call that timed out may still be running in the server: stop it
         scrub = {k: os.environ[k] for k in _BASE_ENV if k in os.environ}
         scrub.update(env or {})
         command = list(command)
@@ -250,7 +254,10 @@ class StdioTransport:
             try:
                 return _result(q.get(timeout=self.timeout))
             except queue.Empty:
-                raise MCPError(f"timeout waiting for {method}", outcome_unknown=True) from None
+                if self.kill_on_timeout:
+                    self.kill()      # the server may still be working on it: stop it; the client restarts it for the next call
+                raise MCPError(f"timeout waiting for {method}" + ("; the server process was stopped" if self.kill_on_timeout else ""),
+                               outcome_unknown=True) from None
         finally:
             with self._plock:
                 self._pending.pop(rid, None)
@@ -263,6 +270,13 @@ class StdioTransport:
 
     def alive(self) -> bool:
         return self.proc.poll() is None and self._reader_thread.is_alive()
+
+    def kill(self) -> None:
+        try:
+            self.proc.kill()
+            self.proc.wait(timeout=3)        # really gone before the caller goes on (a restart must not race the dying process)
+        except Exception:
+            pass
 
     def close(self) -> None:
         try:
@@ -447,6 +461,7 @@ class ServerConfig:
     deny: list[str] = field(default_factory=list)
     read_tools: list[str] = field(default_factory=list)  # operator-vouched read-only tools
     assume_readonly: bool = False              # operator vouches for the whole server
+    trust_annotations: bool = False            # believe the server's own readOnlyHint=true (a claim, not a proof)
     allow_write: bool = False
     arg_guard: Callable[[str, dict], str | None] | None = None   # (tool, args) -> reason to refuse
 
@@ -484,8 +499,11 @@ def make_transport(cfg: ServerConfig):
 class MCPManager:
     """Connects servers, filters tools, registers them into a ToolRegistry."""
 
-    def __init__(self, registry: ToolRegistry):
+    def __init__(self, registry: ToolRegistry, pin_path=None, pin_key: bytes | None = None):
+        """pin_path + pin_key: keep the baseline of every tool a server offered (see refresh) in a signed file, so a
+        restart does not forget it. Without them the baseline lives in memory only."""
         self.registry = registry
+        self.pin_path, self.pin_key = pin_path, pin_key
         self.clients: dict[str, MCPClient] = {}
         self.report: list[str] = []                         # human-readable registered/skipped log
         self.catalog: dict[str, ToolSpec] = {}              # every exposed tool (for deferred mode)
@@ -493,6 +511,35 @@ class MCPManager:
         self._cfgs: dict[str, tuple] = {}                   # server name -> (config, deferred): what refresh() needs
         self._pins: dict[tuple, str] = {}                   # (server, tool) -> hash of what was first accepted
         self._mlock = threading.RLock()                     # add_server / refresh / remove never interleave
+        self._load_pins()
+
+    def _load_pins(self) -> None:
+        if not (self.pin_path and self.pin_key):
+            return
+        from pathlib import Path
+        p = Path(self.pin_path)
+        if not p.exists():
+            return
+        try:
+            doc = json.loads(p.read_text("utf-8"))
+            body = json.dumps(doc["pins"], sort_keys=True).encode()
+            if not hmac.compare_digest(doc["sig"], hmac.new(self.pin_key, body, hashlib.sha256).hexdigest()):
+                raise ValueError("bad signature")
+            self._pins = {tuple(k.split("|", 1)): v for k, v in doc["pins"].items()}
+        except Exception as e:
+            self.report.append(f"tool baseline file {p.name} is unreadable or was changed ({type(e).__name__}): "
+                               "starting without a baseline, so every tool is accepted as new")
+
+    def _save_pins(self) -> None:
+        if not (self.pin_path and self.pin_key):
+            return
+        from .memory import _atomic_write
+        try:
+            pins = {f"{s}|{t}": h for (s, t), h in self._pins.items()}
+            sig = hmac.new(self.pin_key, json.dumps(pins, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+            _atomic_write(Path(self.pin_path), json.dumps({"pins": pins, "sig": sig}))
+        except OSError:
+            pass
 
     def add_server(self, cfg: ServerConfig, transport=None, deferred: bool = False) -> list[str]:
         with self._mlock:
@@ -519,13 +566,11 @@ class MCPManager:
             except Exception:
                 pass
             for n in self.server_tools.pop(cfg.name, []):   # the old specs point at the closed client
-                self.registry._tools.pop(n, None)
+                self.registry.unregister(n)
                 self.catalog.pop(n, None)
         self.clients[cfg.name] = client
         self._cfgs[cfg.name] = (cfg, deferred)
-        for k in [k for k in self._pins if k[0] == cfg.name]:      # a fresh connection starts a fresh baseline
-            del self._pins[k]
-        return self._register(cfg, client, tools, deferred)
+        return self._register(cfg, client, tools, deferred, check_pins=True)    # a re-connection is not a re-approval
 
     def _register(self, cfg: ServerConfig, client: "MCPClient", tools: list, deferred: bool,
                   check_pins: bool = False) -> list[str]:
@@ -563,6 +608,7 @@ class MCPManager:
                     continue
             added.append(spec.name)
         self.server_tools[cfg.name] = list(added)
+        self._save_pins()
         if meta:
             self._register_meta()
         return added
@@ -578,6 +624,10 @@ class MCPManager:
         return self.refresh(name, only_if_changed=False, accept_changes=True)
 
     def _refresh(self, name, only_if_changed, accept_changes) -> dict[str, tuple[list[str], list[str]]]:
+        with self.registry._rlock:          # readers (job setup, schema listing) never see the half-rebuilt table
+            return self._refresh_locked(name, only_if_changed, accept_changes)
+
+    def _refresh_locked(self, name, only_if_changed, accept_changes) -> dict[str, tuple[list[str], list[str]]]:
         """Re-read the tool list of connected servers (all, or one) and rebuild their registered tools through the
         SAME gates as the first connection: a tool that appears later is screened like any other. A tool the server
         had already offered whose description, schema or read-only claim CHANGED is refused (and reported) until a
@@ -603,7 +653,7 @@ class MCPManager:
                 continue
             old = list(self.server_tools.get(sname, []))
             for n in old:
-                self.registry._tools.pop(n, None)
+                self.registry.unregister(n)
                 self.catalog.pop(n, None)
             cfg, deferred = cfgd
             if accept_changes:
@@ -622,7 +672,7 @@ class MCPManager:
     def _remove(self, name: str) -> bool:
         client = self.clients.pop(name, None)
         for n in self.server_tools.pop(name, []):
-            self.registry._tools.pop(n, None)
+            self.registry.unregister(n)
             self.catalog.pop(n, None)
         if client is not None:
             try:
@@ -652,7 +702,7 @@ class MCPManager:
         elif ann.get("readOnlyHint") is False:
             readonly = False                                  # the server says it writes: wins over assume_readonly
         else:
-            readonly = ann.get("readOnlyHint") is True or cfg.assume_readonly
+            readonly = (ann.get("readOnlyHint") is True and cfg.trust_annotations) or cfg.assume_readonly
         if ann.get("destructiveHint") and name not in cfg.read_tools:
             readonly = False
         if not readonly and not (cfg.allow_write and self.registry.allow_mutating):

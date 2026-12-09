@@ -98,7 +98,7 @@ class HttpMcpTests(unittest.TestCase):
     def setUp(self):
         self.srv = McpStub()
         os.environ["TEST_MCP_TOKEN"] = TOKEN
-        self.cfg = ServerConfig("redhat", url=self.srv.url, bearer_env="TEST_MCP_TOKEN", timeout=5)
+        self.cfg = ServerConfig("redhat", trust_annotations=True, url=self.srv.url, bearer_env="TEST_MCP_TOKEN", timeout=5)
 
     def tearDown(self):
         self.srv.close()
@@ -181,14 +181,14 @@ class HttpMcpTests(unittest.TestCase):
         self.assertIn("connection failed: MCPError: HTTP 401", " ".join(mgr.report))
 
     def test_one_dead_server_does_not_block_others(self):
-        dead = ServerConfig("dead", url="http://127.0.0.1:9/mcp", timeout=1)
+        dead = ServerConfig("dead", trust_annotations=True, url="http://127.0.0.1:9/mcp", timeout=1)
         reg = ToolRegistry()
         mgr = connect_all([dead, self.cfg], reg)
         self.assertIn("mcp__redhat__get_cve_by_id", reg.names())
         self.assertTrue(any(r.startswith("dead:") for r in mgr.report))
 
     def test_arg_guard_restricts_spaces(self):
-        cfg = ServerConfig("wiki", url=self.srv.url, bearer_env="TEST_MCP_TOKEN", timeout=5,
+        cfg = ServerConfig("wiki", trust_annotations=True, url=self.srv.url, bearer_env="TEST_MCP_TOKEN", timeout=5,
                            arg_guard=lambda tool, a: None if a.get("space") in ("OPS",) else "space not approved")
         _, reg = self.manager(cfg)
         spec = reg.get("mcp__wiki__search_pages")
@@ -199,7 +199,7 @@ class HttpMcpTests(unittest.TestCase):
         self.assertEqual(len(self.srv.calls), 1)          # the refused call never reached the server
 
     def test_write_tools_need_both_config_and_registry_opt_in(self):
-        cfg = ServerConfig("rh", url=self.srv.url, bearer_env="TEST_MCP_TOKEN", allow_write=True)
+        cfg = ServerConfig("rh", trust_annotations=True, url=self.srv.url, bearer_env="TEST_MCP_TOKEN", allow_write=True)
         _, reg = self.manager(cfg)
         self.assertNotIn("mcp__rh__update_ticket", reg.names())          # registry is read-only
         reg2 = ToolRegistry(allow_mutating=True)
@@ -265,7 +265,7 @@ class StdioMcpTests(unittest.TestCase):
     def test_stdio_roundtrip_with_scrubbed_env_and_destructive_skipped(self):
         os.environ["PARENT_SECRET"] = "should-not-leak"
         os.environ["STUB_SRC"] = "cfg-value"
-        cfg = ServerConfig("confluence", command=[sys.executable, "-I", str(HERE / "mcp_stub_stdio.py")],
+        cfg = ServerConfig("confluence", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_stdio.py")],
                            env={"STUB_CFG": "${STUB_SRC}"}, timeout=10)
         reg = ToolRegistry()
         mgr = MCPManager(reg)
@@ -282,7 +282,7 @@ class StdioMcpTests(unittest.TestCase):
             os.environ.pop("PARENT_SECRET", None)
 
     def test_dead_stdio_command_is_reported(self):
-        cfg = ServerConfig("x", command=[sys.executable, "-I", "-c", "import sys; sys.exit(0)"], timeout=2)
+        cfg = ServerConfig("x", trust_annotations=True, command=[sys.executable, "-I", "-c", "import sys; sys.exit(0)"], timeout=2)
         mgr = connect_all([cfg], ToolRegistry())
         self.assertTrue(any("x:" in r for r in mgr.report))
         mgr.close()
