@@ -57,7 +57,10 @@ def make_server(auto: Automation, token: str, host: str = "127.0.0.1", port: int
                 self.close_connection = True
                 return self._reply(413)
             payload = self.rfile.read(n).decode("utf-8", "replace") if n else ""
-            threading.Thread(target=auto.trigger, args=(m.group(1), payload), daemon=True).start()
+            idem = (self.headers.get("Idempotency-Key") or "").strip()
+            if not idem.isascii() or not idem.isprintable():
+                idem = ""
+            threading.Thread(target=auto.trigger, args=(m.group(1), payload, idem), daemon=True).start()
             self._reply(202, "accepted")
 
     return ThreadingHTTPServer((host, port), Handler)

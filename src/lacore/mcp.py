@@ -53,6 +53,7 @@ class MCPError(Exception):
 
 # ---------------------------------------------------------------- transports
 MAX_MCP_BODY = 32 * 1024 * 1024
+MAX_STDIO_LINE = 8 * 1024 * 1024
 
 
 class HttpTransport:
@@ -179,6 +180,7 @@ class StdioTransport:
                                      stderr=subprocess.DEVNULL, env=scrub, cwd=cwd, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1)
         self._pending: dict[int, queue.Queue] = {}
+        self.tools_changed = threading.Event()   # set when the server announces its tool list changed
         self._lock = threading.Lock()          # serializes writes to the child's stdin
         self._plock = threading.Lock()         # guards _pending (reader thread vs. callers)
         self._reader_thread = threading.Thread(target=self._reader, daemon=True)
@@ -186,11 +188,22 @@ class StdioTransport:
 
     def _reader(self) -> None:
         try:
-            for line in self.proc.stdout:
+            while True:
+                line = self.proc.stdout.readline(MAX_STDIO_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_STDIO_LINE and not line.endswith("\n"):
+                    while True:                       # an oversized line is dropped whole, never buffered
+                        rest = self.proc.stdout.readline(65536)
+                        if not rest or rest.endswith("\n"):
+                            break
+                    continue
                 try:
                     msg = json.loads(line)
                 except (json.JSONDecodeError, RecursionError):
                     continue
+                if isinstance(msg, dict) and "id" not in msg and msg.get("method") == "notifications/tools/list_changed":
+                    self.tools_changed.set()
                 if not isinstance(msg, dict) or not isinstance(msg.get("id"), (int, str)):
                     continue
                 if "result" in msg or "error" in msg:
@@ -462,6 +475,7 @@ class MCPManager:
         self.report: list[str] = []                         # human-readable registered/skipped log
         self.catalog: dict[str, ToolSpec] = {}              # every exposed tool (for deferred mode)
         self.server_tools: dict[str, list[str]] = {}        # server name -> tool names it contributed
+        self._cfgs: dict[str, tuple] = {}                   # server name -> (config, deferred): what refresh() needs
 
     def add_server(self, cfg: ServerConfig, transport=None, deferred: bool = False) -> list[str]:
         client = None
@@ -487,6 +501,11 @@ class MCPManager:
                 self.registry._tools.pop(n, None)
                 self.catalog.pop(n, None)
         self.clients[cfg.name] = client
+        self._cfgs[cfg.name] = (cfg, deferred)
+        return self._register(cfg, client, tools, deferred)
+
+    def _register(self, cfg: ServerConfig, client: "MCPClient", tools: list, deferred: bool) -> list[str]:
+        """Screen and register one server's tool list (every gate: allow/deny, injection, read-only, collisions)."""
         added, meta = [], False
         for t in tools:
             try:
@@ -512,6 +531,37 @@ class MCPManager:
         if meta:
             self._register_meta()
         return added
+
+    def refresh(self, name: str | None = None, only_if_changed: bool = True) -> dict[str, tuple[list[str], list[str]]]:
+        """Re-read the tool list of connected servers (all, or one) and rebuild their registered tools through the
+        SAME gates as the first connection: a tool that appears later is screened like any other, and a tool whose
+        description or schema changed is simply a new tool. Returns {server: (added, removed)} for servers that
+        changed. If a server cannot be listed, its current tools are kept. only_if_changed: skip servers that did
+        not announce a change (stdio servers announce it; for HTTP servers pass False to poll)."""
+        out: dict[str, tuple[list[str], list[str]]] = {}
+        for sname in ([name] if name else list(self.clients)):
+            client, cfgd = self.clients.get(sname), self._cfgs.get(sname)
+            if client is None or cfgd is None:
+                continue
+            flag = getattr(client.t, "tools_changed", None)
+            if only_if_changed and not (flag is not None and flag.is_set()):
+                continue
+            try:
+                tools = client.list_tools()
+            except Exception as e:                                  # keep what works; say why
+                self.report.append(f"{sname}: refresh failed, keeping the current tools: {type(e).__name__}")
+                continue
+            if flag is not None:
+                flag.clear()
+            old = list(self.server_tools.get(sname, []))
+            for n in old:
+                self.registry._tools.pop(n, None)
+                self.catalog.pop(n, None)
+            cfg, deferred = cfgd
+            new = self._register(cfg, client, tools, deferred)
+            if set(new) != set(old):
+                out[sname] = ([n for n in new if n not in old], [n for n in old if n not in new])
+        return out
 
     def remove(self, name: str) -> bool:
         """Disconnect one server and take its tools out of the registry."""

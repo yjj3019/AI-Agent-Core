@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .budget import ContextBudget, RunBudget, has_images, estimate_tokens
+from .budget import ContextBudget, RunBudget, has_images, estimate_tokens, messages_tokens
 from .cancel import RUN_CONTEXT, CancelToken
 from .client import Router
 from .compress import compress
@@ -134,6 +134,7 @@ class _Run:
     sigs: list = field(default_factory=list)   # recent batch signatures, for cycle detection (max_cycles)
     cycled: bool = False        # the cycle nudge was already given
     run_id: str | None = None   # checkpoint key (None = no checkpointing for this run)
+    nogain: int = 0             # consecutive compactions that left the context over its target (see AgentLoop._compress)
 
 
 class AgentLoop:
@@ -344,10 +345,22 @@ class AgentLoop:
     def _compress(self, st: _Run, target: int, **kw) -> list[dict]:
         """A summarizer may call the model: it runs inside the run context, so it is charged and cancellable."""
         tok = RUN_CONTEXT.set((st.cancel, st.limits, self.gate, st.session, tuple(self.registry.names())))
+        before = messages_tokens(st.msgs)
+        # Anti-thrash: when two compactions in a row failed to bring the context under its target (what is left cannot
+        # be shortened by summarizing), stop paying for a summary model call at every iteration. Pruning and dropping
+        # still happen; the summarizer is used again as soon as a compaction succeeds.
+        summarizer = None if st.nogain >= 2 else self.summarizer
         try:
-            return compress(st.msgs, target, summarizer=self.summarizer, keep_output=self._keeper(st), **kw)
+            out = compress(st.msgs, target, summarizer=summarizer, keep_output=self._keeper(st), **kw)
         finally:
             RUN_CONTEXT.reset(tok)
+        if before > target:
+            after = messages_tokens(out)
+            if after > target and before - after < 0.1 * before:
+                st.nogain += 1
+            elif after <= target:
+                st.nogain = 0
+        return out
 
     @staticmethod
     def _apply_nudge(st: "_Run") -> Callable[[], None]:
@@ -676,7 +689,8 @@ class AgentLoop:
         tok = RUN_CONTEXT.set((st.cancel, st.limits or st.deleg, self.gate, st.session,
                                tuple(self.registry.names())))   # delegate_task inherits these
         try:
-            out = self.registry.call(spec, args, max_tokens=self.budget.tool_result_cap)
+            out = self.registry.call(spec, args, max_tokens=self.budget.tool_result_cap,
+                                spill=None if spec.name == "recall_result" else self._keeper(st))
         finally:
             RUN_CONTEXT.reset(tok)
         return out.content if out.ok else f"ERROR: {out.content}"

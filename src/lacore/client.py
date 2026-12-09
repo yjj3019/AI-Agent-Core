@@ -178,6 +178,8 @@ class ChatClient:
                             hook(e.reason)
                         except Exception:
                             pass
+                if e.retry_after is not None and e.retry_after > self.backoff_max:
+                    raise                     # the server asks for a longer wait than we allow: retrying sooner is just refused again
                 delay = self._delay(attempt, e)
                 if cancel is not None and self._sleep is time.sleep:
                     if cancel.wait(delay):    # real waiting: wake as soon as the token is set

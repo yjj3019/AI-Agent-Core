@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from . import textsafe
+from . import pii, textsafe
 from .memory import _lock_for
 from .redact import redact
 
@@ -106,8 +106,11 @@ class WebhookSink:
 
 
 class Notifier:
-    def __init__(self, sinks: dict | None = None):
+    def __init__(self, sinks: dict | None = None, mask_pii: "bool | tuple[str, ...]" = False, pii_exempt: tuple[str, ...] = ("outbox",)):
+        """mask_pii: True (or a tuple of kinds, see pii.mask) masks personal data in every message before it is
+        handed to a sink, except sinks named in pii_exempt (the local outbox keeps the original for the operator)."""
         self.sinks: dict = dict(sinks or {})
+        self.mask_pii, self.pii_exempt = mask_pii, tuple(pii_exempt)
 
     def add(self, name: str, sink) -> None:
         self.sinks[name] = sink
@@ -122,7 +125,11 @@ class Notifier:
                 out[name] = "no such target"
                 continue
             try:
-                sink.send(subject, text, meta)
+                if self.mask_pii and name not in self.pii_exempt:
+                    kinds = self.mask_pii if isinstance(self.mask_pii, tuple) else ("rrn", "card", "email", "phone")
+                    sink.send(pii.mask(subject, kinds), pii.mask(text, kinds), meta)
+                else:
+                    sink.send(subject, text, meta)
                 out[name] = "ok"
             except Exception as e:
                 out[name] = redact(f"{type(e).__name__}: {e}")[:200]

@@ -1,13 +1,16 @@
 """Tool registry: read-only by default, schema-guided argument repair and validation."""
 from __future__ import annotations
 
+import contextvars
 import json
 import re
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import textsafe as _textsafe
-from .budget import truncate_to_tokens
+from .budget import estimate_tokens, truncate_to_tokens
 
 
 @dataclass
@@ -21,6 +24,9 @@ class ToolSpec:
     # Meta tools (e.g. a deferred MCP "call by name") resolve the real tool from the arguments, so the
     # policy gate and audit see the tool that will actually run: resolve(args) -> (ToolSpec, args) | None.
     resolve: Callable[[dict], "tuple[ToolSpec, dict] | None"] | None = None
+    retries: int = 0                  # extra attempts after an error; ONLY for read-only tools (a write is never repeated blindly)
+    retry_wait: float = 0.5           # seconds between attempts (doubles each time, at most 8)
+    timeout: float | None = None      # wall-clock seconds for one call (None = the registry default; 0 = no limit)
 
 
 @dataclass
@@ -38,11 +44,13 @@ def _norm(name: str) -> str:
 
 
 class ToolRegistry:
-    def __init__(self, allow_mutating: bool = False, sanitize_output: bool = True, ledger=None):
+    def __init__(self, allow_mutating: bool = False, sanitize_output: bool = True, ledger=None,
+                 default_timeout: float | None = None):
         """sanitize_output: strip terminal escape sequences and control bytes from tool results (see textsafe.strip).
         ledger: opt-in sidefx.SideEffectLedger. Every non-read-only call is written down before it runs; a call whose
         outcome is unknown (timeout, lost connection, crash) blocks an identical retry until a person reconciles it."""
         self.ledger = ledger
+        self.default_timeout = default_timeout   # seconds per call for tools that set no timeout of their own (None = unlimited)
         self._tools: dict[str, ToolSpec] = {}
         self.allow_mutating = allow_mutating
         self.sanitize_output = sanitize_output
@@ -73,13 +81,55 @@ class ToolRegistry:
         hits = [k for k in self._tools if _norm(k) == n]
         return hits[0] if len(hits) == 1 else None
 
+    def _invoke_retry(self, spec: ToolSpec, args: dict):
+        """Read-only tools may retry after an ordinary error. A timeout is not retried (the abandoned call may still be
+        running), and neither is a failed argument check or a refusal: those would fail the same way again."""
+        attempts = 1 + (max(0, min(int(spec.retries), 5)) if spec.readonly else 0)
+        wait = max(0.0, float(spec.retry_wait))
+        for n in range(attempts):
+            try:
+                return self._invoke(spec, args)
+            except (TimeoutError, PermissionError, TypeError, ValueError, KeyError):
+                raise
+            except Exception:
+                if n + 1 >= attempts:
+                    raise
+                time.sleep(min(8.0, wait * (2 ** n)))
+
+    def _invoke(self, spec: ToolSpec, args: dict):
+        """Run the tool, bounded by its wall-clock timeout. A Python thread cannot be killed: on timeout the call is
+        abandoned (it may still be running and may still finish its side effect), the caller gets a TimeoutError and
+        a ledger entry becomes UNKNOWN, so an identical write is not repeated blindly."""
+        limit = spec.timeout if spec.timeout is not None else self.default_timeout
+        if not limit or limit <= 0:
+            return spec.fn(**args)
+        box: dict = {}
+
+        ctx = contextvars.copy_context()      # the run context (session, cancel, budget, gate) must follow the call into its thread
+
+        def work():
+            try:
+                box["v"] = ctx.run(lambda: spec.fn(**args))
+            except BaseException as e:
+                box["e"] = e
+        th = threading.Thread(target=work, daemon=True, name=f"tool:{spec.name}")
+        th.start()
+        th.join(limit)
+        if th.is_alive():
+            raise TimeoutError(f"{spec.name} did not finish within {limit:g}s and was abandoned (it may still be running)")
+        if "e" in box:
+            raise box["e"]
+        return box.get("v")
+
     def _ledger_end(self, entry: str, outcome: str) -> None:
         try:
             self.ledger.end(entry, outcome)
         except Exception:        # the entry stays in flight, which a later process reads as UNKNOWN (the safe side);
             pass                 # the result of a write that already happened must not be thrown away
 
-    def call(self, spec: ToolSpec, args: dict, max_tokens: int) -> ToolResult:
+    def call(self, spec: ToolSpec, args: dict, max_tokens: int, spill=None) -> ToolResult:
+        """spill(text) -> id: when the result is cut to fit max_tokens, the full text is handed to it first and the id is
+        named in the cut result, so the model can read the rest again instead of losing it."""
         try:
             errs = validate_args(spec.parameters, args)
         except Exception as e:                       # a hostile/malformed schema (e.g. from an MCP server)
@@ -95,7 +145,7 @@ class ToolRegistry:
             if entry is None:
                 return ToolResult(False, why)
         try:
-            out = spec.fn(**args)
+            out = self._invoke_retry(spec, args)
         except Exception as e:  # tool failure is data for the model, not a crash
             from .redact import redact
             if entry is not None:
@@ -110,6 +160,14 @@ class ToolRegistry:
             return ToolResult(False, f"tool result could not be serialized ({type(e).__name__})")
         if self.sanitize_output:
             text = _textsafe.strip(text)       # colour codes and escape sequences are noise for the model and unsafe in a terminal
+        if spill is not None and max_tokens > 0 and estimate_tokens(text) > max_tokens:
+            try:
+                ref = spill(text)
+            except Exception:
+                ref = None                    # no copy kept: the plain cut below is all there is
+            if ref:
+                return ToolResult(True, truncate_to_tokens(text, max_tokens)
+                                  + f"\n[output cut to fit; the full text is kept: read it with recall_result id={ref}]")
         return ToolResult(True, truncate_to_tokens(text, max_tokens))
 
 
