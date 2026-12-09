@@ -45,9 +45,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class MCPError(Exception):
-    def __init__(self, message: str, code: int | None = None):
+    def __init__(self, message: str, code: int | None = None, outcome_unknown: bool = False):
         super().__init__(message)
         self.code = code
+        self.outcome_unknown = outcome_unknown      # the request may have reached the server (see sidefx)
 
 
 # ---------------------------------------------------------------- transports
@@ -85,7 +86,8 @@ class HttpTransport:
                 raise MCPError(f"redirect refused (status {e.code})", e.code) from None
             raise MCPError(f"HTTP {e.code}: {body}", e.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise MCPError(f"connection failed: {getattr(e, 'reason', e)}") from None
+            sent = isinstance(e, TimeoutError) or "timed out" in str(getattr(e, "reason", e)).lower()
+            raise MCPError(f"connection failed: {getattr(e, 'reason', e)}", outcome_unknown=sent) from None
 
     def request(self, rid: int, method: str, params: dict | None) -> Any:
         with self._open({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}) as r:
@@ -102,9 +104,9 @@ class HttpTransport:
                         raise MCPError(f"response larger than {MAX_MCP_BODY} bytes")
                     msg = json.loads(body.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
-                raise MCPError("invalid JSON response") from None
+                raise MCPError("invalid JSON response", outcome_unknown=True) from None
             except (OSError, http.client.HTTPException) as e:      # timeouts / resets / short reads mid-body
-                raise MCPError(f"connection lost while reading response: {type(e).__name__}") from None
+                raise MCPError(f"connection lost while reading response: {type(e).__name__}", outcome_unknown=True) from None
         if not isinstance(msg, dict):
             raise MCPError("response is not a JSON-RPC object")
         if "id" in msg and msg.get("id") != rid:             # another request's answer must not be taken as ours
@@ -223,7 +225,7 @@ class StdioTransport:
             try:
                 return _result(q.get(timeout=self.timeout))
             except queue.Empty:
-                raise MCPError(f"timeout waiting for {method}") from None
+                raise MCPError(f"timeout waiting for {method}", outcome_unknown=True) from None
         finally:
             with self._plock:
                 self._pending.pop(rid, None)
@@ -233,6 +235,9 @@ class StdioTransport:
 
     def reset_session(self) -> None:
         pass
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None and self._reader_thread.is_alive()
 
     def close(self) -> None:
         try:
@@ -253,14 +258,21 @@ class StdioTransport:
 def _result(msg: dict) -> Any:
     if "error" in msg:
         e = msg["error"] or {}
-        raise MCPError(str(e.get("message", "error")), e.get("code"))
+        raise MCPError(str(e.get("message", "error")), e.get("code"),
+                       outcome_unknown=(e.get("code") == -1 and e.get("message") == "server process exited"))
     return msg.get("result")
 
 
 # -------------------------------------------------------------------- client
 class MCPClient:
-    def __init__(self, name: str, transport, client_name: str = "lacore", client_version: str = "0.1.0"):
+    def __init__(self, name: str, transport, client_name: str = "lacore", client_version: str = "0.1.0",
+                 restart=None, max_restarts: int = 3):
+        """restart: optional factory returning a fresh transport. A stdio server that died is started again
+        (at most max_restarts times) before the NEXT request; a request that was in flight when it died is never
+        replayed - it fails with outcome_unknown set, because the server may have acted on it."""
         self.name, self.t = name, transport
+        self._restart, self.max_restarts, self.restarts = restart, max_restarts, 0
+        self.total_restarts = 0                # lifetime count (restarts is the budget since the last good call)
         self._ids = itertools.count(1)
         self._info = {"name": client_name, "version": client_version}
         self.server_info: dict = {}
@@ -282,7 +294,26 @@ class MCPClient:
             if not self._connected:
                 self.connect()
 
+    def _revive(self) -> None:
+        alive = getattr(self.t, "alive", None)
+        if self._restart is None or alive is None or alive():
+            return
+        with self._lock:
+            if alive():
+                return
+            if self.restarts >= self.max_restarts:
+                raise MCPError(f"server '{self.name}' keeps dying (restarted {self.restarts} times); not restarting again")
+            self.restarts += 1
+            self.total_restarts += 1
+            try:
+                self.t.close()
+            except Exception:
+                pass
+            self.t = self._restart()
+            self._connected = False
+
     def _rpc(self, method: str, params: dict | None = None) -> Any:
+        self._revive()
         self._ensure()
         sid = getattr(self.t, "session_id", None)
         try:
@@ -330,6 +361,7 @@ class MCPClient:
                 parts.append(f"[{c.get('type', 'content')} omitted]")
         if not parts and res.get("structuredContent") is not None:
             parts.append(json.dumps(res["structuredContent"], ensure_ascii=False))
+        self.restarts = 0                      # a call went through: the restart budget is for a server that keeps dying
         return "\n".join(parts), bool(res.get("isError"))
 
     def close(self) -> None:
@@ -434,7 +466,8 @@ class MCPManager:
     def add_server(self, cfg: ServerConfig, transport=None, deferred: bool = False) -> list[str]:
         client = None
         try:
-            client = MCPClient(cfg.name, transport or make_transport(cfg))
+            client = MCPClient(cfg.name, transport or make_transport(cfg),
+                               restart=None if transport is not None or not cfg.command else (lambda: make_transport(cfg)))
             tools = client.list_tools()
         except Exception as e:      # bad command/CA file/env var/TLS/protocol: never abort the other servers
             if client is not None:

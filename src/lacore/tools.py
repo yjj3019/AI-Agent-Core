@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from . import textsafe as _textsafe
 from .budget import truncate_to_tokens
 
 
@@ -37,9 +38,14 @@ def _norm(name: str) -> str:
 
 
 class ToolRegistry:
-    def __init__(self, allow_mutating: bool = False):
+    def __init__(self, allow_mutating: bool = False, sanitize_output: bool = True, ledger=None):
+        """sanitize_output: strip terminal escape sequences and control bytes from tool results (see textsafe.strip).
+        ledger: opt-in sidefx.SideEffectLedger. Every non-read-only call is written down before it runs; a call whose
+        outcome is unknown (timeout, lost connection, crash) blocks an identical retry until a person reconciles it."""
+        self.ledger = ledger
         self._tools: dict[str, ToolSpec] = {}
         self.allow_mutating = allow_mutating
+        self.sanitize_output = sanitize_output
 
     def register(self, spec: ToolSpec) -> None:
         if not spec.readonly and not self.allow_mutating:
@@ -67,6 +73,12 @@ class ToolRegistry:
         hits = [k for k in self._tools if _norm(k) == n]
         return hits[0] if len(hits) == 1 else None
 
+    def _ledger_end(self, entry: str, outcome: str) -> None:
+        try:
+            self.ledger.end(entry, outcome)
+        except Exception:        # the entry stays in flight, which a later process reads as UNKNOWN (the safe side);
+            pass                 # the result of a write that already happened must not be thrown away
+
     def call(self, spec: ToolSpec, args: dict, max_tokens: int) -> ToolResult:
         try:
             errs = validate_args(spec.parameters, args)
@@ -74,32 +86,89 @@ class ToolRegistry:
             return ToolResult(False, f"tool schema unusable ({type(e).__name__})")
         if errs:
             return ToolResult(False, "invalid arguments: " + "; ".join(errs[:8]))
+        entry = None
+        if self.ledger is not None and not spec.readonly:
+            try:
+                entry, why = self.ledger.begin("", spec.name, args)
+            except Exception as e:                   # no record, no write: a call that cannot be tracked is not run
+                return ToolResult(False, f"refused: the side-effect ledger is unavailable ({type(e).__name__})")
+            if entry is None:
+                return ToolResult(False, why)
         try:
             out = spec.fn(**args)
         except Exception as e:  # tool failure is data for the model, not a crash
             from .redact import redact
+            if entry is not None:
+                unsure = isinstance(e, TimeoutError) or bool(getattr(e, "outcome_unknown", False))
+                self._ledger_end(entry, "unknown" if unsure else "failed")
             return ToolResult(False, redact(f"{type(e).__name__}: {e}")[:1000])
+        if entry is not None:
+            self._ledger_end(entry, "done")
         try:
             text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
         except (ValueError, TypeError, RecursionError) as e:    # circular / unserializable result
             return ToolResult(False, f"tool result could not be serialized ({type(e).__name__})")
+        if self.sanitize_output:
+            text = _textsafe.strip(text)       # colour codes and escape sequences are noise for the model and unsafe in a terminal
         return ToolResult(True, truncate_to_tokens(text, max_tokens))
 
 
+_FENCE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\r?\n?(.*?)\r?\n?```$", re.S)
+_MAX_LITERAL = 65536          # a Python-literal fallback is never run on a bigger input
+_MAX_DEPTH = 32
+
+
+def _depth_ok(v: Any, limit: int = _MAX_DEPTH) -> bool:
+    stack = [(v, 1)]
+    while stack:
+        x, d = stack.pop()
+        if d > limit:
+            return False
+        if isinstance(x, dict):
+            stack.extend((y, d + 1) for y in x.values())
+        elif isinstance(x, list):
+            stack.extend((y, d + 1) for y in x)
+    return True
+
+
+def _loads_lenient(s: str) -> Any:
+    """json.loads, then the same without trailing commas, then (small inputs only) a Python literal, which
+    models send as {'a': True}. ast.literal_eval evaluates nothing: it accepts literals only. Raises ValueError."""
+    for cand in (s, re.sub(r",\s*([}\]])", r"\1", s)):
+        try:
+            return json.loads(cand)
+        except (json.JSONDecodeError, RecursionError):
+            pass
+    if len(s) <= _MAX_LITERAL and s.startswith("{"):
+        import ast
+        try:
+            return ast.literal_eval(s)
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            pass
+    raise ValueError("not valid JSON")
+
+
 def parse_args(raw: Any) -> tuple[dict | None, str]:
-    """Parse tool-call arguments. Returns (args, error). Repairs only trivial damage."""
+    """Parse tool-call arguments. Returns (args, error). Repairs only trivial damage: a ```json fence around the
+    object, trailing commas, one layer of double encoding (a JSON string that holds the object), a Python-literal
+    dict. Anything deeper than 32 levels is refused."""
     if isinstance(raw, dict):
-        return raw, ""
+        return (raw, "") if _depth_ok(raw) else (None, "arguments are nested too deeply")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}, ""
     s = raw.strip() if isinstance(raw, str) else ""
-    for cand in (s, re.sub(r",\s*([}\]])", r"\1", s)):          # trailing commas
-        try:
-            v = json.loads(cand)
-            return (v, "") if isinstance(v, dict) else (None, "arguments are not a JSON object")
-        except json.JSONDecodeError:
-            pass
-    return None, "arguments are not valid JSON"
+    m = _FENCE.match(s)
+    if m:
+        s = m.group(1).strip()
+    try:
+        v = _loads_lenient(s)
+        if isinstance(v, str):                                   # double-encoded: unwrap exactly one layer
+            v = _loads_lenient(v.strip())
+    except ValueError:
+        return None, "arguments are not valid JSON"
+    if not isinstance(v, dict):
+        return None, "arguments are not a JSON object"
+    return (v, "") if _depth_ok(v) else (None, "arguments are nested too deeply")
 
 
 def _try_json(s: str) -> Any:

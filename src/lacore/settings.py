@@ -142,6 +142,11 @@ def mcp_entry(entry: dict) -> dict:
     for flag in ("allow_write", "assume_readonly", "verify_tls", "deferred"):
         if flag in e:
             e[flag] = _bool(e[flag], f"mcp.{flag}")
+    if "timeout" in e:
+        try:
+            e["timeout"] = min(3600.0, max(1.0, float(e["timeout"])))     # a call without a bound can hang a run forever
+        except (TypeError, ValueError):
+            raise ValueError("mcp.timeout must be a number of seconds") from None
     if "url" in e:
         e["url"] = _url(e["url"], "mcp.url")
     if "bearer_env" in e:

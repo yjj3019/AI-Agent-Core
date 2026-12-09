@@ -1,0 +1,129 @@
+"""Outbound connectors: where an unattended agent puts what it has to say.
+
+A `Notifier` holds named sinks (a file, a callable, a webhook). `send()` tries every requested target on its own:
+one dead target never blocks the others, and nothing it raises reaches the agent. Text is redacted, stripped of
+terminal escape sequences and capped before it leaves. The webhook sink refuses non-http(s) URLs, refuses hosts
+that resolve to private / loopback / link-local addresses unless the operator opts in, does not follow redirects,
+and reads its token from an environment variable (never from a config file).
+
+Honest limits: the address check resolves the name once and the HTTP library resolves it again (a DNS-rebinding
+host could differ between the two); a webhook that times out is reported as "unknown", not retried, because a
+retry could deliver the message twice.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+from . import textsafe
+from .memory import _lock_for
+from .redact import redact
+
+MAX_TEXT = 4000
+
+
+def clean(text: str) -> str:
+    return redact(textsafe.strip(str(text)))[:MAX_TEXT]
+
+
+class FileSink:
+    """Appends one JSON line per message. Good default: a human or another program reads it later."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._lock = _lock_for(self.path)
+
+    def send(self, subject: str, text: str, meta: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        rec = json.dumps({"subject": subject, "text": text, "meta": meta}, ensure_ascii=False)
+        with self._lock, open(self.path, "a", encoding="utf-8") as f:
+            f.write(rec + "\n")
+
+
+class CallableSink:
+    def __init__(self, fn: Callable[[str, str, dict], None]):
+        self.fn = fn
+
+    def send(self, subject: str, text: str, meta: dict) -> None:
+        self.fn(subject, text, meta)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def _public(host: str, port: int) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False
+    return bool(infos)
+
+
+class WebhookSink:
+    def __init__(self, url: str, token_env: str | None = None, allow_private: bool = False, timeout: float = 10.0):
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError("webhook url must be http or https")
+        if u.username or u.password:
+            raise ValueError("put the token in token_env, not in the url")
+        self.url, self.token_env, self.allow_private, self.timeout = url, token_env, allow_private, timeout
+        self._u = u
+
+    def send(self, subject: str, text: str, meta: dict) -> None:
+        port = self._u.port or (443 if self._u.scheme == "https" else 80)
+        if not self.allow_private and not _public(self._u.hostname, port):
+            raise RuntimeError("webhook host is not a public address (set allow_private to use it)")
+        headers = {"Content-Type": "application/json"}
+        if self.token_env:
+            tok = os.environ.get(self.token_env)
+            if not tok:
+                raise RuntimeError(f"environment variable {self.token_env} is not set")
+            headers["Authorization"] = f"Bearer {tok}"
+        body = json.dumps({"subject": subject, "text": text, "meta": meta}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            with opener.open(req, timeout=self.timeout) as r:
+                r.read(1024)
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise RuntimeError(f"webhook answered HTTP {e.code}") from None
+        except (TimeoutError, OSError) as e:
+            raise RuntimeError(f"webhook outcome unknown ({type(e).__name__}); not retried") from None
+
+
+class Notifier:
+    def __init__(self, sinks: dict | None = None):
+        self.sinks: dict = dict(sinks or {})
+
+    def add(self, name: str, sink) -> None:
+        self.sinks[name] = sink
+
+    def send(self, targets: list[str], subject: str, text: str, meta: dict | None = None) -> dict[str, str]:
+        """Returns {target: "ok" | "<why it failed>"}. Never raises."""
+        subject, text, meta = clean(subject)[:200], clean(text), dict(meta or {})
+        out: dict[str, str] = {}
+        for name in targets:
+            sink = self.sinks.get(name)
+            if sink is None:
+                out[name] = "no such target"
+                continue
+            try:
+                sink.send(subject, text, meta)
+                out[name] = "ok"
+            except Exception as e:
+                out[name] = redact(f"{type(e).__name__}: {e}")[:200]
+        return out

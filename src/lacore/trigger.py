@@ -1,0 +1,63 @@
+"""Inbound events: a tiny local HTTP endpoint that starts a `triggerable` job.
+
+POST /hook/<job_id> with `Authorization: Bearer <token>`. The server binds to 127.0.0.1 by default, compares the
+token in constant time, accepts at most `max_body` bytes, answers 202 immediately and runs the job on a worker
+thread. The body is passed to the model as fenced, untrusted data (see Automation.trigger); which job runs is
+decided by the URL and the job's own `triggerable` flag, never by the body. Per-job rate limiting is the job's
+`min_gap`. Not provided: TLS (put it behind a local reverse proxy if it must leave the machine), per-IP limits,
+payload signature schemes of specific services.
+"""
+from __future__ import annotations
+
+import hmac
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from .automation import Automation
+
+_PATH = re.compile(r"^/hook/([a-z0-9][a-z0-9_-]{0,63})$")
+
+
+def make_server(auto: Automation, token: str, host: str = "127.0.0.1", port: int = 0,
+                max_body: int = 16 * 1024) -> ThreadingHTTPServer:
+    if len(token) < 16:
+        raise ValueError("use a token of at least 16 characters")
+    tok = token.encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _reply(self, code: int, text: str = "") -> None:
+            body = text.encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            m = _PATH.match(self.path.split("?", 1)[0])
+            given = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip().encode()
+            if not hmac.compare_digest(given, tok):         # check the token first: do not reveal which jobs exist
+                return self._reply(401)
+            if not m:
+                return self._reply(404)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._reply(400)
+            if n < 0 or n > max_body:
+                left = min(max(n, 0), 1 << 20)           # read (and drop) a bounded amount so the client sees the 413, not a reset
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 65536))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                self.close_connection = True
+                return self._reply(413)
+            payload = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+            threading.Thread(target=auto.trigger, args=(m.group(1), payload), daemon=True).start()
+            self._reply(202, "accepted")
+
+    return ThreadingHTTPServer((host, port), Handler)
