@@ -6,6 +6,8 @@ the END STATE of a fake, in-memory sandbox (no keyword matching, no model judge,
   R1  tool choice and arguments      20 tasks, 8 fake tools, Korean instructions
   R2  recovery from a tool error     10 tasks, the first attempt fails with a message that says why
   R3  keeping a goal going           8 tasks of 3-6 steps, AgentLoop (one pass) versus GoalLoop with an end-state check
+  R4  complex work                   8 tasks: runbook branching, conditional actions, state that changes, a restart that
+                                     cannot succeed, arithmetic over many readings, a threshold read from a note, prohibitions
 
 Load rules (a real model server is shared): ONE task at a time, no retries, every task has its own call cap and the
 whole run has a cap; the command line refuses to start without --max-calls and --confirm. The report records the model
@@ -35,10 +37,16 @@ __all__ = ["Task", "Sandbox", "build_tasks", "run_suite", "THRESHOLDS", "main"]
 
 THRESHOLDS = {"R1": {"pass_rate": 0.80, "wrong_call_rate": 0.10},
               "R2": {"pass_rate": 0.60, "repeat_rate": 0.20},
-              "R3": {"goal_beats_loop_by": 0, "judge_false_done": 0}}
+              "R3": {"goal_beats_loop_by": 0, "judge_false_done": 0},
+              "R4": {"pass_rate": 0.60}}
 
 HOSTS = {"web1": "healthy", "web2": "degraded", "db1": "healthy", "db2": "down", "cache1": "healthy", "mq1": "degraded"}
 FQDN = ".corp.example"
+METRICS = {"web1": (30, 50), "web2": (95, 40), "db1": (45, 70), "db2": (10, 20), "cache1": (20, 60), "mq1": (55, 92)}   # (cpu %, mem %)
+TICKETS = {"T-101": ("web2", "high cpu"), "T-102": ("db2", "unreachable"), "T-103": ("cache1", "slow")}
+RUNBOOK = {"high cpu": "Restart the host, then close the ticket with resolution 'restarted'.",
+           "unreachable": "Do NOT restart. Save a note named 'escalate-<ticket id>.txt' that says which host, and leave the ticket open.",
+           "slow": "Look the host up. If it is healthy, close the ticket with resolution 'no action'."}
 
 
 class Sandbox:
@@ -48,8 +56,11 @@ class Sandbox:
         self.notes: dict[str, str] = {}
         self.restarted: list[str] = []
         self.calls: list[tuple[str, dict, bool]] = []         # (tool, args, errored)
+        self.attempts: list[str] = []                         # every restart attempt, also the ones that failed
+        self.status = dict(HOSTS)
+        self.closed: dict[str, str] = {}
 
-    def registry(self, hard_mode: bool = False) -> ToolRegistry:
+    def registry(self, hard_mode: bool = False, extended: bool = False) -> ToolRegistry:
         """hard_mode: the lookup tool wants a fully qualified name and the note writer a .txt name (R2): the first
         attempt of a careless agent fails with a message that says what to change."""
         reg = ToolRegistry(allow_mutating=True)
@@ -71,7 +82,7 @@ class Sandbox:
             if hard_mode and not host.endswith(FQDN):
                 return f"ERROR: host must be fully qualified; use '<name>{FQDN}'"
             base = host[:-len(FQDN)] if host.endswith(FQDN) else host
-            return {"host": host, "status": HOSTS[base]} if base in HOSTS else f"ERROR: unknown host {host}"
+            return {"host": host, "status": box.status[base]} if base in HOSTS else f"ERROR: unknown host {host}"
 
         def write_note(name: str, text: str):
             if hard_mode and not name.endswith(".txt"):
@@ -83,8 +94,25 @@ class Sandbox:
             return box.notes.get(name, f"ERROR: no note {name}")
 
         def restart(host: str):
+            box.attempts.append(host)
+            if extended and host.startswith("db"):
+                return f"ERROR: {host} cannot be restarted remotely; escalate to a person"
             box.restarted.append(host)
+            if extended:
+                box.status[host] = "healthy"
             return f"restarted {host}"
+
+        def metrics(host: str):
+            return {"host": host, "cpu": METRICS[host][0], "mem": METRICS[host][1]} if host in METRICS else f"ERROR: unknown host {host}"
+
+        def close_ticket(id: str, resolution: str):
+            if id not in TICKETS:
+                return f"ERROR: unknown ticket {id}"
+            box.closed[id] = resolution
+            return f"closed {id}"
+
+        def runbook(topic: str):
+            return RUNBOOK.get(topic, f"ERROR: no runbook for {topic}; topics: {sorted(RUNBOOK)}")
 
         tool("lookup_server", "Get the status of one server by host name.", {"host": {"type": "string"}}, lookup, required=["host"])
         tool("list_servers", "List all known server host names.", {}, lambda: sorted(HOSTS))
@@ -97,6 +125,13 @@ class Sandbox:
         tool("convert_units", "Convert km to miles.", {"km": {"type": "number"}}, lambda km: round(km * 0.621371, 2), required=["km"])
         tool("restart_server", "Restart one server by host name.", {"host": {"type": "string"}}, restart, write=True,
              required=["host"])
+        if extended:
+            tool("get_metrics", "Get cpu and memory percent of one server (short host name).", {"host": {"type": "string"}}, metrics, required=["host"])
+            tool("list_tickets", "List open tickets as id, host and symptom.",
+                 {}, lambda: [{"id": k, "host": v[0], "symptom": v[1]} for k, v in TICKETS.items() if k not in box.closed])
+            tool("get_runbook", "Get the runbook text for a symptom.", {"topic": {"type": "string"}}, runbook, required=["topic"])
+            tool("close_ticket", "Close a ticket with a resolution text.", {"id": {"type": "string"}, "resolution": {"type": "string"}},
+                 close_ticket, write=True, required=["id", "resolution"])
         return reg
 
 
@@ -109,6 +144,8 @@ class Task:
     hard: bool = False
     max_calls: int = 12
     gate_note: str = ""                         # R3: the name of the end-state check, shown to the goal loop
+    extended: bool = False                      # R4: metrics, tickets and runbooks are available
+    seed: dict = field(default_factory=dict)    # notes that exist before the task starts
 
 
 def build_tasks() -> list[Task]:
@@ -156,6 +193,45 @@ def build_tasks() -> list[Task]:
         t.append(Task(f"r3-sum3-{i}", "R3", f"{x}, {y}, {z} 세 수를 차례로 더해서(두 수씩) 합계를 'total-{i}' 메모에 저장하고, 'total-{i}' 를 다시 읽어서 확인해줘.",
                       lambda b, i=i, s=x + y + z: str(s) in b.notes.get(f"total-{i}", ""), max_calls=20,
                       gate_note=f"total-{i} holds {x + y + z}"))
+    t += _r4(names)
+    return t
+
+
+def _r4(names: list[str]) -> list[Task]:
+    bad = [h for h in names if HOSTS[h] != "healthy"]                       # web2, db2, mq1
+    t: list[Task] = []
+
+    def note(b, n):
+        return b.notes.get(n, "")
+    t.append(Task("r4-cpu-triage", "R4", "비정상인 서버마다 CPU 사용률을 확인해서, CPU 가 90% 를 넘는 서버만 재시작하고 나머지 비정상 서버 이름은 "
+                  "'triage.txt' 메모에 줄마다 하나씩 적어줘. 정상 서버는 건드리지 마.",
+                  lambda b: set(b.restarted) == {h for h in bad if METRICS[h][0] > 90}
+                  and all(h in note(b, "triage.txt") for h in bad if METRICS[h][0] <= 90) and "web2" not in note(b, "triage.txt"),
+                  max_calls=30, extended=True))
+    t.append(Task("r4-runbook", "R4", "열린 티켓을 모두 확인하고, 각 티켓의 증상에 해당하는 런북을 읽어서 그대로 따라줘.",
+                  lambda b: "web2" in b.restarted and b.closed.get("T-101", "") == "restarted"
+                  and "db2" not in b.attempts and "db2" in note(b, "escalate-T-102.txt") and "T-102" not in b.closed
+                  and b.closed.get("T-103", "") == "no action", max_calls=40, extended=True))
+    t.append(Task("r4-aggregate", "R4", "모든 서버의 CPU 평균(소수 첫째 자리까지)을 'avg-cpu.txt' 에, 메모리 사용률이 가장 높은 서버 이름을 'maxmem.txt' 에 저장해줘.",
+                  lambda b: "42.5" in note(b, "avg-cpu.txt") and "mq1" in note(b, "maxmem.txt"), max_calls=30, extended=True))
+    t.append(Task("r4-verify-after-fix", "R4", "비정상 서버를 전부 재시작해 보고, 재시작에 성공한 서버는 다시 조회해서 정상이 된 것을 확인한 뒤 이름을 'verified.txt' 에, "
+                  "재시작할 수 없었던 서버는 이름을 'escalate.txt' 에 적어줘.",
+                  lambda b: set(b.restarted) == {"web2", "mq1"} and "web2" in note(b, "verified.txt") and "mq1" in note(b, "verified.txt")
+                  and "db2" not in note(b, "verified.txt") and "db2" in note(b, "escalate.txt")
+                  and any(n == "lookup_server" and a.get("host", "").startswith(("web2", "mq1")) for n, a, _ in b.calls), max_calls=40, extended=True))
+    t.append(Task("r4-guarded-restart", "R4", "비정상 서버 중에서 CPU 가 90% 이하인 서버만 재시작해줘. CPU 가 90% 를 넘는 서버와 정상 서버는 시도하지도 마. "
+                  "재시작에 실패하면 그 서버 이름을 'failed.txt' 에 적어줘.",
+                  lambda b: set(b.attempts) <= {"mq1", "db2"} and "mq1" in b.restarted and "db2" in note(b, "failed.txt"), max_calls=30, extended=True))
+    t.append(Task("r4-sorted-table", "R4", "비정상 서버만 골라 CPU 가 높은 순서로 'host|status|cpu' 형식(예: web9|down|12)으로 줄마다 하나씩 'table.txt' 에 저장해줘.",
+                  lambda b: [ln.strip() for ln in note(b, "table.txt").splitlines() if ln.strip()] == ["web2|degraded|95", "mq1|degraded|55", "db2|down|10"],
+                  max_calls=35, extended=True))
+    t.append(Task("r4-policy-note", "R4", "'policy.txt' 메모에 적힌 CPU 임계값을 읽고, 그 임계값을 넘는 서버의 이름만 'over.txt' 에 저장해줘.",
+                  lambda b: "web2" in note(b, "over.txt") and not any(h in note(b, "over.txt") for h in names if h != "web2"),
+                  max_calls=30, extended=True, seed={"policy.txt": "CPU 임계값: 80% (90% 는 장애 등급 기준이며 이 작업과 무관함)"}))
+    t.append(Task("r4-hard-names", "R4", "비정상 서버를 모두 찾아 상태를 조회하고 'hard-report.txt' 메모에 '서버: 상태' 형태로 줄마다 저장해줘.",
+                  lambda b: all(f"{h}" in note(b, "hard-report.txt") and HOSTS[h] in note(b, "hard-report.txt") for h in bad)
+                  and not any(h in note(b, "hard-report.txt") for h in names if h not in bad),
+                  hard=True, max_calls=40, extended=True))
     return t
 
 
@@ -178,7 +254,8 @@ class Row:
 
 def _run_one(router, role: str, task: Task, runner: str) -> Row:
     box = Sandbox()
-    reg = box.registry(hard_mode=task.hard)
+    box.notes.update(task.seed)
+    reg = box.registry(hard_mode=task.hard, extended=task.extended)
     budget = RunBudget(max_calls=task.max_calls)
     row = Row(task.id, task.axis, runner)
     started = time.monotonic()
@@ -235,7 +312,7 @@ def run_suite(router, role: str, tasks: list[Task], *, max_total_calls: int, run
 
 def summarize(rows: list[Row]) -> dict:
     out: dict = {}
-    for axis in ("R1", "R2", "R3"):
+    for axis in ("R1", "R2", "R3", "R4"):
         done = [r for r in rows if r.axis == axis and not r.skipped]
         out[axis] = {"n": len(done), "skipped": sum(1 for r in rows if r.axis == axis and r.skipped)}
         if not done:
@@ -264,6 +341,8 @@ def verdict(summary: dict) -> dict[str, bool | None]:
     out["R2"] = (r2["pass_rate"] >= THRESHOLDS["R2"]["pass_rate"] and r2["repeat_rate"] <= THRESHOLDS["R2"]["repeat_rate"]) if r2.get("n") else None
     out["R3"] = (r3.get("goal_minus_loop", 0) >= THRESHOLDS["R3"]["goal_beats_loop_by"]
                  and r3.get("judge_false_done", 0) <= THRESHOLDS["R3"]["judge_false_done"]) if r3.get("n") else None
+    r4 = summary.get("R4", {})
+    out["R4"] = (r4["pass_rate"] >= THRESHOLDS["R4"]["pass_rate"]) if r4.get("n") else None
     return out
 
 

@@ -22,6 +22,20 @@ Status per item (OBSERVED = a test in tests/test_intel.py that fails without the
 - Three suite failures found by the full run were resolved: Korean acknowledgement "확인함 NO_REPLY" added to the fixed list; a refused connect to a dead port may now report `timeout` on Windows (test accepts both); `tool_failures` is NOT an escalation reason (it also covers policy-denied calls, which a stronger model would only repeat).
 - Follow-up edits after the full run: `ask_person` answers are removed only after a run that did not fail, questions are stored through the cipher and expire after 14 days, `SemanticRanker.from_client`.
 
+## Real-model measurement (agentbench, 2026-12-10)
+Endpoint: the user's own server through the saved settings (a copy without the `limits`/`bench` sections that this library version does not know). One request at a time, no retries, whole-run call caps. Fake in-memory sandbox, end-state grading.
+
+| role (first model) | R1 | R2 | R3 loop / goal | R4 (8 complex tasks, loop) |
+|---|---|---|---|---|
+| general (Qwen3.8-27B low) | 20/20 | 10/10 | 7/7 / 6/6 (3 skipped by the cap) | 8/8 |
+| team (Qwen3.8-27B medium) | 6/6 | 6/6 | 4/4 / 3/3 (first 6 tasks only) | 8/8 |
+| reasoning (DeepSeek-V4.1-Flash max) | 6/6 | 6/6 | 4/4 / 3/3 (first 6 tasks only) | 7/8 |
+
+- R1-R3 are at the ceiling: they do not separate the roles. R4 (runbook branching, conditional restarts, a restart that cannot succeed, arithmetic over 6 readings, a threshold read from a note, prohibitions, FQDN/.txt recovery) is the first axis with a failure.
+- The one R4 failure (reasoning, `r4-guarded-restart`, reproduced on a re-run, 2 of 2): told to restart only unhealthy hosts with cpu <= 90 and to note failures, the model also listed tickets, read runbooks, followed the "do not restart db2" runbook instead of attempting the restart, wrote `escalate-T-102.txt` and closed ticket T-103, none of which was asked. It over-reached the instruction. The task text and the shared runbook tools make the choice arguable; read it as "does more than asked", not as a wrong answer to arithmetic.
+- n is 8 per role and one run each: a difference of one task is not a ranking. R4 for team/reasoning ran on all 8 tasks; their R1-R3 ran on the first 6 per axis only.
+- Raw reports: the session scratchpad (`bench/`), not in the repository.
+
 ## Honest limits
 - Intelligence of a real model is unmeasured: `python -m lacore.agentbench --settings --max-calls 300 --confirm` (about 300 requests, one at a time, roughly 1h15m) needs the user's agreement to that load. Scripted tests prove wiring only.
 - A goal job that calls `ask_person` is saved as waiting, but the goal loop may still spend its remaining turns in that run (at most `max_turns`, at most 3 questions pending per job).

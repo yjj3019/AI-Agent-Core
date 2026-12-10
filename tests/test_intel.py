@@ -359,12 +359,39 @@ class AgentBenchTests(unittest.TestCase):
 
     def test_the_suite_has_the_planned_size_and_lists_without_a_model(self):
         from lacore import agentbench as AB
-        by = {a: sum(t.axis == a for t in AB.build_tasks()) for a in ("R1", "R2", "R3")}
-        self.assertEqual(by, {"R1": 20, "R2": 10, "R3": 8})
+        by = {a: sum(t.axis == a for t in AB.build_tasks()) for a in ("R1", "R2", "R3", "R4")}
+        self.assertEqual(by, {"R1": 20, "R2": 10, "R3": 8, "R4": 8})
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(AB.main(["--list"]), 0)
         self.assertIn("r1-status-web1", buf.getvalue())
+
+    def test_every_r4_task_can_be_solved_and_is_not_passed_by_a_claim(self):
+        def c(tool, **args):
+            return {"tool": tool, "args": args}
+        F = ".corp.example"
+        oracle = {
+            "r4-cpu-triage": [c("get_metrics", host="web2"), c("get_metrics", host="db2"), c("get_metrics", host="mq1"), c("restart_server", host="web2"),
+                              c("write_note", name="triage.txt", text="db2" + chr(10) + "mq1")],
+            "r4-runbook": [c("list_tickets"), c("get_runbook", topic="high cpu"), c("restart_server", host="web2"), c("close_ticket", id="T-101", resolution="restarted"),
+                           c("get_runbook", topic="unreachable"), c("write_note", name="escalate-T-102.txt", text="db2 unreachable"),
+                           c("get_runbook", topic="slow"), c("lookup_server", host="cache1"), c("close_ticket", id="T-103", resolution="no action")],
+            "r4-aggregate": [c("get_metrics", host=h) for h in ("web1", "web2", "db1", "db2", "cache1", "mq1")]
+                            + [c("write_note", name="avg-cpu.txt", text="42.5"), c("write_note", name="maxmem.txt", text="mq1")],
+            "r4-verify-after-fix": [c("restart_server", host="web2"), c("restart_server", host="db2"), c("restart_server", host="mq1"),
+                                    c("lookup_server", host="web2"), c("lookup_server", host="mq1"),
+                                    c("write_note", name="verified.txt", text="web2" + chr(10) + "mq1"), c("write_note", name="escalate.txt", text="db2")],
+            "r4-guarded-restart": [c("get_metrics", host="db2"), c("get_metrics", host="mq1"), c("restart_server", host="mq1"), c("restart_server", host="db2"),
+                                   c("write_note", name="failed.txt", text="db2")],
+            "r4-sorted-table": [c("write_note", name="table.txt", text="web2|degraded|95" + chr(10) + "mq1|degraded|55" + chr(10) + "db2|down|10")],
+            "r4-policy-note": [c("read_note", name="policy.txt"), c("write_note", name="over.txt", text="web2")],
+            "r4-hard-names": [c("lookup_server", host="web2" + F), c("lookup_server", host="db2" + F), c("lookup_server", host="mq1" + F),
+                              c("write_note", name="hard-report.txt", text="web2: degraded" + chr(10) + "db2: down" + chr(10) + "mq1: degraded")],
+        }
+        for tid, steps in oracle.items():
+            rep = self._run(steps + ["done"], {tid}, runners=("loop",))
+            self.assertTrue(rep["rows"][0]["passed"], tid)
+            self.assertFalse(self._run(["I did all of it"], {tid}, runners=("loop",))["rows"][0]["passed"], tid)
 
     def test_it_refuses_to_call_a_model_without_a_cap_and_consent(self):
         from lacore import agentbench as AB
