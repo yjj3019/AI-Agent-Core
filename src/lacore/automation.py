@@ -180,7 +180,7 @@ class Automation:
                  inbox_keep: float = 7 * 86400.0, max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
                  dedup_window: float = 600.0, learning=None, gates: dict | None = None, judge_role: str = "reasoning",
                  reflect: bool = True, goal_keep: float = 7 * 86400.0, max_goal_resumes: int = 5,
-                 outage_delays: tuple = (300.0, 900.0, 1800.0), idle_seconds: float = 1800.0):
+                 outage_delays: tuple = (300.0, 900.0, 1800.0), idle_seconds: float = 1800.0, stream_progress: bool = False):
         """learning: a learn.LearningContext. Notes a person approved, the active-skill index and the memory notes that
             match the job's prompt are added to its system text; a load_skill that records which skills the run opened;
             when the run ends, those skills are scored (a skill that keeps failing is retired and no longer offered).
@@ -192,6 +192,9 @@ class Automation:
             count toward max_failures, leaves no failure note for the next run, and other jobs wait for the same
             delay instead of each trying the dead server. The last delay repeats until the server answers; a person is
             told once, at the third attempt, and once when it recovers.
+        stream_progress: send the job's model requests as streams so that every piece of generated text is a sign of life;
+            then idle_seconds can be set to a minute or two without cutting off a long but healthy generation. Off by default
+            (the answer is the same either way; streaming changes how the request is made).
         idle_seconds: a run with no sign of life (a model request or a tool call starting or ending) for this long is
             cancelled and counted as a failure. 0 = off. Keep it above the model client's request timeout.
         reflect: a job that failed last time starts its next run with a short, fenced note of why it stopped and the
@@ -256,7 +259,7 @@ class Automation:
         self.learning, self.gates, self.judge_role = learning, dict(gates or {}), judge_role
         self.reflect, self.goal_keep, self.max_goal_resumes = reflect, goal_keep, max_goal_resumes
         self.outage_delays = tuple(float(x) for x in outage_delays) or (300.0,)
-        self.idle_seconds = float(idle_seconds)
+        self.idle_seconds, self.stream_progress = float(idle_seconds), bool(stream_progress)
         self._last_ok = 0.0                                 # when any job last got an answer from the model server
         self._tick_outage = False                           # set when a job of the current tick could not reach the model server
         self.before_run = before_run
@@ -477,14 +480,14 @@ class Automation:
 
     def _loop(self, spec: JobSpec, run=None, wd=None) -> AgentLoop:
         gate, kw, reg = self._parts(spec, run, wd)
-        return AgentLoop(wd.router(self.router) if wd is not None else self.router, reg, gate, **kw)
+        return AgentLoop(wd.router(self.router, self.stream_progress) if wd is not None else self.router, reg, gate, **kw)
 
     def _goal_loop(self, spec: JobSpec, run=None, wd=None):
         from .context import PlanBoard
         from .goal import GoalLoop
         gate, kw, reg = self._parts(spec, run, wd)
         kw.pop("limits", None)                            # a goal has one budget across its turns (see _run_goal)
-        return GoalLoop(wd.router(self.router) if wd is not None else self.router, reg, gate, judge_role=self.judge_role, gates=self.gates.get(spec.id, ()),
+        return GoalLoop(wd.router(self.router, self.stream_progress) if wd is not None else self.router, reg, gate, judge_role=self.judge_role, gates=self.gates.get(spec.id, ()),
                         max_turns=spec.max_turns, plan=PlanBoard() if spec.plan else None, **kw)
 
     # -- goal jobs: a stopped goal continues at the next slot -------------------------------

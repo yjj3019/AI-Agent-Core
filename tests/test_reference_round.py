@@ -311,6 +311,45 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(join_continuations(["start " + s, s + " end"]), "start " + s + " end")
 
 
+class LimitFixTests(unittest.TestCase):
+    SEAM = "the shared sentence that the model repeats at the seam of two pieces. "
+
+    def test_the_streamed_text_has_no_repeated_seam_either(self):
+        class Streaming(ContinuationTests.Cut):
+            def chat(self, role, messages, tools=None, on_delta=None, **kw):
+                res = super().chat(role, messages, tools, **kw)
+                for i in range(0, len(res.content), 7):
+                    on_delta(res.content[i:i + 7])
+                return res
+        r = Streaming(("Part one. " + self.SEAM, "length"), (self.SEAM + "Part two.", "stop"))
+        got = []
+        out = AgentLoop(r).run("go", on_delta=got.append)
+        self.assertEqual("".join(got), out.final)                              # what was shown is what was kept
+        self.assertEqual("".join(got).count(self.SEAM), 1)
+
+    def test_a_new_inline_notice_is_seen_by_the_golden_collector(self):
+        from test_prompt_surface import inline_texts
+        src = "def f(m):" + chr(10) + "    _append_user(m, 'A brand new notice that nobody turned into a constant, long enough.')" + chr(10)
+        self.assertEqual(len(inline_texts(src)), 1)
+
+    def test_streamed_pieces_count_as_signs_of_life(self):
+        from lacore.watchdog import IdleWatchdog
+
+        class Slow:
+            def chat(self, role, messages, tools=None, on_delta=None, **kw):
+                for _ in range(8):
+                    time.sleep(0.1)
+                    if on_delta:
+                        on_delta("x")
+                return "done"
+        with IdleWatchdog(0.3) as wd:                                           # 0.8 s long, limit 0.3 s
+            self.assertEqual(wd.router(Slow(), stream_progress=True).chat("r", []), "done")
+        self.assertFalse(wd.tripped)
+        with IdleWatchdog(0.3) as wd:                                           # the same call without streaming is silent
+            wd.router(Slow()).chat("r", [])
+        self.assertTrue(wd.tripped)
+
+
 class AgentBenchFuseTests(unittest.TestCase):
     def test_a_bad_request_is_the_models_or_the_tasks_and_stays_in_the_denominator(self):
         from lacore import agentbench as AB

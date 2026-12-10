@@ -108,24 +108,55 @@ def _fold_content(old, new):
     return [*_parts(old), {"type": "text", "text": FOLD_SEP.strip("\n")}, *_parts(new)]
 
 
+def _overlap(tail: str, head: str, min_overlap: int = 32) -> int:
+    """Length of the longest suffix of `tail` that is also a prefix of `head` (0 when shorter than min_overlap). Linear."""
+    probe = head[:2000] + chr(0) + tail[-2000:]
+    pi = [0] * len(probe)
+    k = 0
+    for i in range(1, len(probe)):
+        while k and probe[i] != probe[k]:
+            k = pi[k - 1]
+        if probe[i] == probe[k]:
+            k += 1
+        pi[i] = k
+    ov = pi[-1] if probe else 0
+    return ov if ov >= min_overlap else 0
+
+
+class _SeamFilter:
+    """Passes the pieces of a continuation to the caller's on_delta without the words the model repeated at the seam.
+    The start of the piece (up to HOLD characters) is held back until the overlap with the text already shown is known;
+    flush() releases whatever is still held."""
+    HOLD = 2000
+
+    def __init__(self, shown: str, sink):
+        self.shown, self.sink, self.buf, self.done = shown, sink, "", False
+
+    def __call__(self, piece: str) -> None:
+        if self.done:
+            self.sink(piece)
+            return
+        self.buf += piece
+        if len(self.buf) >= self.HOLD:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.done:
+            return
+        self.done = True
+        text = self.buf[_overlap(self.shown, self.buf):]
+        self.buf = ""
+        if text:
+            self.sink(text)
+
+
 def join_continuations(parts: list[str], min_overlap: int = 32) -> str:
     """Join pieces of one answer. A model asked to continue often repeats the last words it wrote; when the end of the text
     so far equals the start of the next piece for at least `min_overlap` characters, that overlap is dropped once
     (longest-overlap match by the prefix function, so it is linear in the length)."""
     out = parts[0] if parts else ""
     for nxt in parts[1:]:
-        head, tail = nxt[:2000], out[-2000:]
-        probe = head + chr(0) + tail
-        pi = [0] * len(probe)
-        k = 0
-        for i in range(1, len(probe)):
-            while k and probe[i] != probe[k]:
-                k = pi[k - 1]
-            if probe[i] == probe[k]:
-                k += 1
-            pi[i] = k
-        overlap = pi[-1] if probe else 0
-        out += nxt[overlap:] if overlap >= min_overlap else nxt
+        out += nxt[_overlap(out, nxt, min_overlap):]
     return out
 
 
@@ -635,8 +666,13 @@ class AgentLoop:
             kw["on_attempt"] = hook
         if st.limits and st.limits.remaining_seconds() is not None:
             kw["timeout"] = max(1.0, st.limits.remaining_seconds())
+        seam = None
         if st.on_delta is not None:
-            kw["on_delta"] = st.on_delta
+            if st.parts:                                  # a continuation: do not show the words repeated at the seam
+                seam = _SeamFilter(join_continuations(list(st.parts)), st.on_delta)
+                kw["on_delta"] = seam
+            else:
+                kw["on_delta"] = st.on_delta
         if (self.vision_fallback_role and has_images(st.msgs)
                 and not chain_supports_vision(self.router, self.role)):
             def charge(u: dict) -> None:            # caption calls cost tokens and calls like any other
@@ -654,6 +690,8 @@ class AgentLoop:
                 raise
             st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
             res = self.router.chat(self.role, st.msgs, schemas, **kw)
+        if seam is not None:
+            seam.flush()
         st.usage["calls"] += 1
         st.usage["prompt_tokens"] += int(res.usage.get("prompt_tokens") or 0)
         st.usage["completion_tokens"] += int(res.usage.get("completion_tokens") or 0)
