@@ -478,7 +478,7 @@ class Round5cTests(Base):
         seq = iter([ok("partial answer", finish="length"), ok("full answer")])
         self.stub.responder = lambda req: next(seq)
         got = []
-        res = AdaptiveAgent(router_for(self.stub)).run("이 문장을 번역해줘", on_delta=got.append)
+        res = AdaptiveAgent(router_for(self.stub), max_continuations=0).run("이 문장을 번역해줘", on_delta=got.append)
         self.assertEqual(res.result.final, "full answer")
         self.assertNotIn("partial answer", "".join(got))
 
@@ -619,7 +619,7 @@ class Round6Tests(Base):
     def test_final_adaptive_output_is_streamed_even_when_it_cannot_escalate(self):
         self.stub.responder = lambda req: ok("partial", finish="length")
         got = []
-        AdaptiveAgent(router_for(self.stub), max_escalations=0).run("이 문장을 번역해줘", on_delta=got.append)
+        AdaptiveAgent(router_for(self.stub), max_escalations=0, max_continuations=0).run("이 문장을 번역해줘", on_delta=got.append)
         self.assertEqual("".join(got), "partial")
 
     def test_mcp_http_response_id_must_match(self):

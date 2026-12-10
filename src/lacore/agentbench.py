@@ -352,6 +352,16 @@ class Row:
     false_done: bool = False
     seconds: float = 0.0
     skipped: str = ""
+    infra: bool = False                         # the model server failed (network, timeout, overload ...): not a model result
+
+
+_INFRA = ("network", "timeout", "overloaded", "rate_limit", "server")
+
+
+def _infra(res) -> bool:
+    """The run ended because the server failed, which says nothing about the model. (A tool error or a wrong answer does.)"""
+    reason = getattr(getattr(res, "error_reason", None), "value", None)
+    return res.stop_reason == "error" and reason in _INFRA
 
 
 def _run_one(router, role: str, task: Task, runner: str) -> Row:
@@ -373,14 +383,17 @@ def _run_one(router, role: str, task: Task, runner: str) -> Row:
                            gate_retries=3).run(Contract(task.prompt), system=system, limits=budget)
             res, row.stop = out.result, out.status
             row.false_done = out.status == "done" and not task.check(box)
+            row.infra = _infra(out.result)
         else:
             res = AgentLoop(router, reg, gate, role=role, max_iterations=task.max_iterations, max_cycles=3).run(
                 task.prompt, system=system, limits=budget)
             row.stop = res.stop_reason
+            row.infra = _infra(res)
         row.calls = int(res.usage.get("calls", 0))
         row.tokens = int(res.usage.get("prompt_tokens", 0)) + int(res.usage.get("completion_tokens", 0))
     except Exception as e:                                  # one broken task must not lose the run
         row.stop = f"error:{type(e).__name__}"
+        row.infra = type(e).__name__ == "LLMError"
     row.seconds = round(time.monotonic() - started, 2)
     row.passed = bool(task.check(box))
     row.tool_calls = len(box.calls)
@@ -397,26 +410,35 @@ def run_suite(router, role: str, tasks: list[Task], *, max_total_calls: int, run
               on_row: Callable[[Row], None] | None = None, meta: dict | None = None) -> dict:
     """Runs the tasks one after another and stops starting new ones when the whole-run call cap is reached."""
     rows: list[Row] = []
-    spent = 0
+    spent, infra_run, aborted = 0, 0, ""
     for task in tasks:
         for runner in (runners_r3 if task.axis == "R3" else ("loop",)):
+            if aborted:
+                rows.append(Row(task.id, task.axis, runner, skipped="aborted: " + aborted))
+                continue
             if spent + task.max_calls > max_total_calls:
                 rows.append(Row(task.id, task.axis, runner, skipped="whole-run call cap"))
                 continue
             row = _run_one(router, role, task, runner)
             spent += row.calls
             rows.append(row)
+            infra_run = infra_run + 1 if row.infra else 0
+            if infra_run >= 2:                               # fuse: a dead server must not be scored as a model that failed
+                aborted = "the model server failed twice in a row (infrastructure, not the model)"
             if on_row:
                 on_row(row)
-    return {"schema": 1, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "meta": meta or {}, "role": role,
-            "calls_used": spent, "summary": summarize(rows), "rows": [r.__dict__ for r in rows]}
+    return {"schema": 2, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "meta": meta or {}, "role": role,
+            "calls_used": spent, "aborted": aborted, "summary": summarize(rows), "rows": [r.__dict__ for r in rows]}
 
 
 def summarize(rows: list[Row]) -> dict:
     out: dict = {}
     for axis in ("R1", "R2", "R3", "R4", "R5"):
-        done = [r for r in rows if r.axis == axis and not r.skipped]
-        out[axis] = {"n": len(done), "skipped": sum(1 for r in rows if r.axis == axis and r.skipped)}
+        # Same-denominator rule: a task the MODEL got wrong or errored on counts as a failure; a task the SERVER failed on
+        # is not a model result, so it is left out and reported as `infra`.
+        done = [r for r in rows if r.axis == axis and not r.skipped and not r.infra]
+        out[axis] = {"n": len(done), "skipped": sum(1 for r in rows if r.axis == axis and r.skipped),
+                     "infra": sum(1 for r in rows if r.axis == axis and r.infra and not r.skipped)}
         if not done:
             continue
         if axis == "R3":
@@ -439,6 +461,9 @@ def verdict(summary: dict) -> dict[str, bool | None]:
     """Compares a summary with THRESHOLDS. None = not measured."""
     out: dict[str, bool | None] = {}
     r1, r2, r3 = summary.get("R1", {}), summary.get("R2", {}), summary.get("R3", {})
+    incomplete = {a: bool(summary.get(a, {}).get("skipped") or summary.get(a, {}).get("infra")) for a in ("R1", "R2", "R3", "R4", "R5")}
+    gl, lp = r3.get("goal", {}), r3.get("loop", {})
+    incomplete["R3"] = incomplete["R3"] or gl.get("n", 0) != lp.get("n", 0)       # loop and goal must cover the same tasks
     out["R1"] = (r1["pass_rate"] >= THRESHOLDS["R1"]["pass_rate"] and r1["wrong_call_rate"] <= THRESHOLDS["R1"]["wrong_call_rate"]) if r1.get("n") else None
     out["R2"] = (r2["pass_rate"] >= THRESHOLDS["R2"]["pass_rate"] and r2["repeat_rate"] <= THRESHOLDS["R2"]["repeat_rate"]) if r2.get("n") else None
     out["R3"] = (r3.get("goal_minus_loop", 0) >= THRESHOLDS["R3"]["goal_beats_loop_by"]
@@ -447,6 +472,9 @@ def verdict(summary: dict) -> dict[str, bool | None]:
     out["R4"] = (r4["pass_rate"] >= THRESHOLDS["R4"]["pass_rate"]) if r4.get("n") else None
     r5 = summary.get("R5", {})
     out["R5"] = (r5["pass_rate"] >= THRESHOLDS["R5"]["pass_rate"]) if r5.get("n") else None
+    for a, bad in incomplete.items():
+        if bad:
+            out[a] = None                                    # not every task ran: no verdict rather than a misleading one
     return out
 
 
@@ -504,7 +532,8 @@ def main(argv: list[str] | None = None) -> int:
     rep = run_suite(router, args.role, tasks, max_total_calls=args.max_calls, meta=meta,
                     on_row=lambda r: print(f"{r.task} [{r.runner}] pass={r.passed} stop={r.stop} calls={r.calls}", file=sys.stderr, flush=True))
     rep["verdict"] = verdict(rep["summary"])
-    print(json.dumps({"summary": rep["summary"], "verdict": rep["verdict"], "calls_used": rep["calls_used"]}, ensure_ascii=False, indent=1))
+    print(json.dumps({"summary": rep["summary"], "verdict": rep["verdict"], "calls_used": rep["calls_used"],
+                      "aborted": rep["aborted"]}, ensure_ascii=False, indent=1))
     if args.out:
         from pathlib import Path
         Path(args.out).mkdir(parents=True, exist_ok=True)

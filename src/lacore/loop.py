@@ -32,6 +32,7 @@ from typing import Callable
 
 from .budget import ContextBudget, RunBudget, has_images, estimate_tokens, messages_tokens
 from .cancel import RUN_CONTEXT, CancelToken
+from .repetition import is_runaway_repetition, trim_repetition
 from .client import Router
 from .compress import compress
 from .errors import BudgetExceeded, LLMError, Reason
@@ -60,7 +61,7 @@ class RunResult:
     messages: list[dict]
     iterations: int
     # done | truncated | empty | max_iterations | cancelled | strikes | error | budget |
-    # needs_approval | tools_disabled_ignored | tool_failures | tool_repeat | tool_cycle
+    # needs_approval | tools_disabled_ignored | tool_failures | tool_repeat | tool_cycle | repetition
     stop_reason: str
     usage: dict = field(default_factory=dict)
     error_reason: Reason | None = None        # set when stop_reason == "error"
@@ -107,6 +108,27 @@ def _fold_content(old, new):
     return [*_parts(old), {"type": "text", "text": FOLD_SEP.strip("\n")}, *_parts(new)]
 
 
+def join_continuations(parts: list[str], min_overlap: int = 32) -> str:
+    """Join pieces of one answer. A model asked to continue often repeats the last words it wrote; when the end of the text
+    so far equals the start of the next piece for at least `min_overlap` characters, that overlap is dropped once
+    (longest-overlap match by the prefix function, so it is linear in the length)."""
+    out = parts[0] if parts else ""
+    for nxt in parts[1:]:
+        head, tail = nxt[:2000], out[-2000:]
+        probe = head + chr(0) + tail
+        pi = [0] * len(probe)
+        k = 0
+        for i in range(1, len(probe)):
+            while k and probe[i] != probe[k]:
+                k = pi[k - 1]
+            if probe[i] == probe[k]:
+                k += 1
+            pi[i] = k
+        overlap = pi[-1] if probe else 0
+        out += nxt[overlap:] if overlap >= min_overlap else nxt
+    return out
+
+
 def _append_user(msgs: list, text: str) -> None:
     """Add a loop-written user line without creating two user turns in a row (strict chat templates)."""
     last = msgs[-1] if msgs else None
@@ -129,6 +151,7 @@ class _Run:
     it: int = 0
     strikes: int = 0
     retried_empty: bool = False
+    conts: int = 0              # continuations of a cut-off answer so far
     cut: int = 0                # consecutive generations cut off while writing a tool call
     nudge: str | None = None                  # one-shot, request-only text (see AgentLoop.empty_nudge)
     mutated: bool = False
@@ -139,6 +162,8 @@ class _Run:
     sigs: list = field(default_factory=list)   # recent batch signatures, for cycle detection (max_cycles)
     cycled: bool = False        # the cycle nudge was already given
     run_id: str | None = None   # checkpoint key (None = no checkpointing for this run)
+    parts: list = field(default_factory=list)   # pieces of one answer cut by the output limit and continued (max_continuations)
+    cont_from: int | None = None                # index in msgs where the continuation exchange began
     nogain: int = 0             # consecutive compactions that left the context over its target (see AgentLoop._compress)
 
 
@@ -152,7 +177,8 @@ class AgentLoop:
                  state_key: bytes | None = None, allow_remote_images: bool = False, max_failures: int = 6,
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
-                 repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0):
+                 repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0,
+                 max_continuations: int = 3, repetition_chars: int = 16000):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -171,7 +197,12 @@ class AgentLoop:
         row (the model is told at the third). Polling that returns changing results is not affected. 0 = off.
         max_cycles: opt-in. A model that alternates between two or three calls (A B A B ...) is not caught by
         max_repeats. After this many full repeats of such a cycle it is told once to change approach; if the
-        cycle goes on for twice as many repeats the run stops with "tool_cycle". 0 = off (the default)."""
+        cycle goes on for twice as many repeats the run stops with "tool_cycle". 0 = off (the default).
+        max_continuations: a plain answer cut by the output limit is continued this many times ("continue exactly where
+        you stopped"); the pieces are joined with the repeated seam removed, and the history keeps ONE answer. If it is
+        still cut after that the run ends "truncated" with everything written so far. 0 = the old behaviour (stop at once).
+        repetition_chars: a plain answer longer than this that ends in one unit repeated again and again is a loop: the
+        run stops with "repetition" and the answer is cut back to the first copy. 0 = off."""
         self.parallel_tools = max(1, parallel_tools)   # >1: run a batch of read-only calls concurrently
         self.router, self.registry = router, registry or ToolRegistry()
         self.gate = gate or PolicyGate()
@@ -185,6 +216,7 @@ class AgentLoop:
         self.allow_remote_images, self.max_failures = allow_remote_images, max_failures
         self.approval_ttl, self._consume = approval_ttl, consume
         self.max_repeats = max_repeats
+        self.max_continuations, self.repetition_chars = max(0, int(max_continuations)), max(0, int(repetition_chars))
         self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
         self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
@@ -436,8 +468,12 @@ class AgentLoop:
                 finally:
                     undo()
             except _BudgetStop as e:
+                if st.parts:                              # keep the pieces already written
+                    return self._finish_parts(st, "", "budget")
                 return self._done(st, str(e), "budget")
             except LLMError as e:
+                if st.parts:                              # a continuation failed: the earlier pieces are not lost
+                    return self._finish_parts(st, "", "truncated")
                 if st.cancel.is_set():
                     return self._done(st, "", "cancelled")
                 return self._done(st, str(e), "error", e.reason)
@@ -450,6 +486,26 @@ class AgentLoop:
             if not calls:
                 ignored = bool(res.tool_calls and not schemas and not self._text_mode)
                 cut = res.finish_reason == "length"
+                if self.repetition_chars and (res.finish_reason == "repetition" or
+                                              is_runaway_repetition(res.content, self.repetition_chars)):
+                    text = trim_repetition(res.content)
+                    st.msgs.append({"role": "assistant", "content": text})
+                    out = self._done(st, text, "repetition")
+                    out.diagnosis = "the model fell into a loop and repeated the same text until its output limit"
+                    return out
+                if st.parts and not res.content.strip():        # the continuation came back empty: keep what was written
+                    return self._finish_parts(st, "", "truncated")
+                if cut and not ignored and res.content.strip() and st.conts < self.max_continuations:
+                    if st.cont_from is None:
+                        st.cont_from = len(st.msgs)
+                    st.parts.append(res.content)
+                    st.conts += 1
+                    st.msgs.append({"role": "assistant", "content": res.content})
+                    _append_user(st.msgs, "Your answer was cut off by the output limit. Continue exactly where you stopped. "
+                                 "Do not repeat what you already wrote and do not start over.")
+                    continue
+                if st.parts:
+                    return self._finish_parts(st, res.content, "truncated" if cut else "done")
                 if not res.content.strip() and not ignored:
                     # Thinking models can spend the whole output budget on reasoning and return nothing.
                     if not st.retried_empty:
@@ -480,6 +536,7 @@ class AgentLoop:
                              "limit and was not run. Retry with shorter arguments.")
                 continue
             st.cut = 0
+            st.parts, st.cont_from = [], None            # tool calls follow: the cut-off text stays in the history as it is
             calls = self._unique_ids(calls)
             before = len(st.msgs)
             # saved BEFORE the tools run: a crash mid-batch then resumes with "this call may have applied"
@@ -783,6 +840,14 @@ class AgentLoop:
         clean = all(prepared[i][0] == "run" and not (texts[i] or "").startswith("ERROR:") for i in range(len(calls)))
         st.fails = 0 if clean else st.fails + 1      # only a fully clean batch resets: one good call cannot mask denials
         return None
+
+    @staticmethod
+    def _finish_parts(st: _Run, last: str, reason: str) -> RunResult:
+        """An answer written in several pieces: join them, keep ONE assistant message in the history."""
+        text = join_continuations([*st.parts, last] if last else list(st.parts))
+        del st.msgs[st.cont_from:]
+        st.msgs.append({"role": "assistant", "content": text})
+        return AgentLoop._done(st, text, reason)
 
     @staticmethod
     def _done(st: _Run, final: str, reason: str, error_reason: Reason | None = None) -> RunResult:

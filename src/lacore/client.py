@@ -100,9 +100,15 @@ class ChatClient:
     def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 600.0,
                  max_retries: int = 3, backoff_base: float = 2.0, backoff_max: float = 60.0,
                  sleep: Callable[[float], None] = time.sleep, rng: random.Random | None = None,
-                 ca_file: str | None = None, verify_tls: bool = True):
+                 ca_file: str | None = None, verify_tls: bool = True, repetition_guard_chars: int = 16000,
+                 stream_max_seconds: float | None = None):
         """ca_file: PEM bundle of an internal CA (closed networks). verify_tls=False disables certificate
-        checks entirely: only for a throw-away test against a self-signed server, never in production."""
+        checks entirely: only for a throw-away test against a self-signed server, never in production.
+        repetition_guard_chars: a streamed reply that has grown past this many characters and ends in one unit repeated
+        again and again (a model stuck in a loop) is cut off there; the result has finish_reason "repetition". 0 = off.
+        stream_max_seconds: opt-in wall limit for ONE streamed attempt (the per-read timeout never fires on a stream that
+        keeps producing). Each retry gets the full time. None = no limit."""
+        self.repetition_guard_chars, self.stream_max_seconds = int(repetition_guard_chars or 0), stream_max_seconds
         if not base_url.lower().startswith(("http://", "https://")):
             raise ValueError("base_url must be an http:// or https:// address")      # the default opener would also open file: and ftp:
         self.base_url = base_url.rstrip("/")
@@ -248,7 +254,8 @@ class ChatClient:
                             state["emitted"] = True
                             on_delta(res.content)
                         return res
-                    return self._read_stream(resp, model, on_delta, state, cancel)
+                    return self._read_stream(resp, model, on_delta, state, cancel, self.repetition_guard_chars,
+                                             (time.monotonic() + self.stream_max_seconds) if self.stream_max_seconds else None)
             except TimeoutError:
                 raise LLMError(Reason.TIMEOUT, "stream stalled") from None
             except (OSError, http.client.HTTPException) as e:
@@ -259,7 +266,10 @@ class ChatClient:
         return self._with_retries(once, started=lambda: state["emitted"], cancel=cancel)
 
     @staticmethod
-    def _read_stream(resp, model: str, on_delta, state, cancel=None) -> ChatResult:
+    def _read_stream(resp, model: str, on_delta, state, cancel=None, guard_chars: int = 0, deadline: float | None = None) -> ChatResult:
+        from .repetition import RunawayStreamWatch
+        watch = RunawayStreamWatch(guard_chars) if guard_chars else None
+        looped = False
         content, reasoning, finish, usage, done = [], [], "", {}, False
         calls: dict[int, dict] = {}
         total = 0
@@ -270,6 +280,8 @@ class ChatClient:
             raw = readline(MAX_RESPONSE_BYTES - total + 1) if readline else next(lines, b"")
             if not raw:
                 break
+            if deadline is not None and time.monotonic() > deadline:
+                raise LLMError(Reason.TIMEOUT, "the stream ran longer than stream_max_seconds")
             if cancel is not None and cancel.is_set():        # Stop must end the generation, not wait for it to finish
                 e = LLMError(Reason.UNKNOWN, "cancelled while streaming")
                 e.cancelled = True
@@ -310,6 +322,8 @@ class ChatClient:
                     content.append(piece)
                     state["emitted"] = True
                     on_delta(piece)
+                    if watch is not None and watch.feed(piece):
+                        looped = True
                 r = d.get("reasoning_content") or d.get("reasoning")
                 if isinstance(r, str) and r:
                     reasoning.append(r)
@@ -334,6 +348,10 @@ class ChatClient:
                     # Not "emitted": nothing was shown or executed, so a retry cannot duplicate output.
                 if isinstance(ch.get("finish_reason"), str) and ch["finish_reason"]:
                     finish = ch["finish_reason"]
+            if looped:
+                break                                 # stop reading: the rest would be more of the same
+        if looped:
+            finish = "repetition"
         if not done and not finish:      # connection closed mid-answer: never report a cut-off stream as success
             raise LLMError(Reason.NETWORK, "stream ended before the model finished")
         return ChatResult("".join(content), _clean_calls([calls[i] for i in sorted(calls)]),
@@ -462,10 +480,19 @@ def strip_schema_keywords(tools: list[dict], keys=("pattern", "format")) -> list
 class Router:
     """role -> fallback chain of models; one place for failover and usage accounting."""
 
+    COOLDOWN_REASONS = (Reason.RATE_LIMIT, Reason.OVERLOADED, Reason.NETWORK, Reason.TIMEOUT, Reason.SERVER)
+
     def __init__(self, client: ChatClient, catalog: Catalog | None = None,
-                 role_map: dict[str, tuple[str, ...]] | None = None):
+                 role_map: dict[str, tuple[str, ...]] | None = None, *, cooldown_base: float = 60.0,
+                 cooldown_max: float = 3600.0, clock: Callable[[], float] = time.monotonic):
+        """cooldown_base / cooldown_max: a model that failed (after the client's own retries) with a rate limit, overload,
+        network, timeout or server error is skipped for min(base * 2**(strikes-1), max) seconds, or for the server's
+        Retry-After when it gave one, as long as another model of the chain is ready. A success clears it. 0 = off.
+        Without this every call walks the chain from the top and pays the dead model's full retries first."""
         self.client, self.catalog = client, catalog or Catalog()
         self.role_map = role_map or DEFAULT_ROLE_MAP
+        self.cooldown_base, self.cooldown_max, self._clock = float(cooldown_base), float(cooldown_max), clock
+        self._cool: dict[str, list] = {}                     # model -> [ready at, strikes]
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}  # process-wide totals
         self._lock = threading.Lock()
 
@@ -483,7 +510,7 @@ class Router:
         if not chain:
             raise LLMError(Reason.BAD_REQUEST, f"role {role!r} has no model configured")
         last: LLMError | None = None
-        for model in chain:
+        for model in self._order(chain):
             try:
                 res = self._one(model, messages, tools, **kw)
             except LLMError as e:
@@ -492,18 +519,44 @@ class Router:
                     raise                    # output was already streamed: failing over would duplicate it
                 if getattr(e, "cancelled", False):
                     raise                    # the caller gave up: do not start a request on another model
+                self._arm(model, e)
                 # Overflow is a per-conversation problem: the loop must compress, not switch model.
                 if e.reason in FALLBACK or e.retryable:
                     continue
                 raise
             u = res.usage
             with self._lock:
+                self._cool.pop(model, None)
                 self.usage["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
                 self.usage["completion_tokens"] += int(u.get("completion_tokens") or 0)
                 self.usage["calls"] += 1
             return res
         assert last is not None
         raise last
+
+    def _order(self, chain: tuple[str, ...]) -> tuple[str, ...]:
+        """Models that are ready first, in chain order; models still cooling down only after them (a last resort, so a
+        chain whose every model is cooling is still tried)."""
+        if not self.cooldown_base:
+            return chain
+        now = self._clock()
+        with self._lock:
+            ready = [m for m in chain if self._cool.get(m, (0.0,))[0] <= now]
+        return tuple(ready) + tuple(m for m in chain if m not in ready)
+
+    def _arm(self, model: str, e: LLMError) -> None:
+        if not self.cooldown_base or e.reason not in self.COOLDOWN_REASONS:
+            return
+        with self._lock:
+            strikes = self._cool.get(model, (0.0, 0))[1] + 1
+            wait = e.retry_after if e.retry_after and e.retry_after > 0 else self.cooldown_base * 2 ** (strikes - 1)
+            self._cool[model] = [self._clock() + min(float(wait), self.cooldown_max), strikes]
+
+    def cooling(self) -> dict[str, float]:
+        """{model: seconds until it is tried first again} for the models that are cooling down now."""
+        now = self._clock()
+        with self._lock:
+            return {m: round(v[0] - now, 1) for m, v in self._cool.items() if v[0] > now}
 
     def _one(self, model, messages, tools, **kw) -> ChatResult:
         try:

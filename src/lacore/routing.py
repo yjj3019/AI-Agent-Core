@@ -202,7 +202,7 @@ class AdaptiveResult:
 
 
 # Outcomes where a stronger model can plausibly help. Auth/network/budget failures cannot.
-_ESCALATE_ON = {"strikes", "empty", "truncated", "max_iterations", "tool_repeat"}   # not tool_failures: it also covers calls a policy denied, which a stronger model would only repeat
+_ESCALATE_ON = {"strikes", "empty", "truncated", "max_iterations", "tool_repeat", "repetition"}   # not tool_failures: it also covers calls a policy denied, which a stronger model would only repeat
 
 
 class AdaptiveAgent:

@@ -18,6 +18,7 @@ own thread, so jobs can overlap (different jobs; the same job is never run twice
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -40,6 +41,8 @@ from .proactive import SILENT, Suggestions, silent
 from .redact import redact
 from .sidefx import SideEffectLedger
 from .context import ResultVault
+from .errors import Reason
+from .watchdog import IdleWatchdog
 from .tools import ToolRegistry, ToolSpec
 
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -84,6 +87,7 @@ class JobSpec:
     max_turns: int = 6                                 # goal turns per run (a waiting or unfinished goal resumes next slot)
     plan: bool = False                                 # give the goal an update_plan checklist
     last_failure: str = ""                             # state: why the previous run failed (told to the next run)
+    outage: int = 0                                    # state: consecutive runs that could not reach the model server
 
 
 _PROC = uuid.uuid4().hex[:8]
@@ -174,13 +178,21 @@ class Automation:
                  learner=None, before_run=None, tz: str | None = None, cipher=None, protect_inbox: bool = True,
                  inbox_keep: float = 7 * 86400.0, max_crashes: int = 3, tool_timeout: float | None = 120.0, history_bytes: int = 512 * 1024,
                  dedup_window: float = 600.0, learning=None, gates: dict | None = None, judge_role: str = "reasoning",
-                 reflect: bool = True, goal_keep: float = 7 * 86400.0, max_goal_resumes: int = 5):
+                 reflect: bool = True, goal_keep: float = 7 * 86400.0, max_goal_resumes: int = 5,
+                 outage_delays: tuple = (300.0, 900.0, 1800.0), idle_seconds: float = 1800.0):
         """learning: a learn.LearningContext. Notes a person approved, the active-skill index and the memory notes that
             match the job's prompt are added to its system text; a load_skill that records which skills the run opened;
             when the run ends, those skills are scored (a skill that keeps failing is retired and no longer offered).
         gates: {job id: [gate, ...]}. For a job with goal=True, the checks the HOST wrote (goal.command_gate and the
             like). Never built from a job's text: a job proposed by a model cannot name a command to run.
         judge_role: the model role that judges whether a goal job is finished.
+        outage_delays: seconds before the retry of a run that could not reach the model server (network, timeout,
+            overload, rate limit, server error) before any tool ran. Such a run is not the job's failure: it does not
+            count toward max_failures, leaves no failure note for the next run, and other jobs wait for the same
+            delay instead of each trying the dead server. The last delay repeats until the server answers; a person is
+            told once, at the third attempt, and once when it recovers.
+        idle_seconds: a run with no sign of life (a model request or a tool call starting or ending) for this long is
+            cancelled and counted as a failure. 0 = off. Keep it above the model client's request timeout.
         reflect: a job that failed last time starts its next run with a short, fenced note of why it stopped and the
             last error it saw, so it does not repeat the same attempt unchanged.
         goal_keep / max_goal_resumes: a goal job that is waiting or ran out of turns continues at its next slot, for at
@@ -242,6 +254,9 @@ class Automation:
         self.learner = learner
         self.learning, self.gates, self.judge_role = learning, dict(gates or {}), judge_role
         self.reflect, self.goal_keep, self.max_goal_resumes = reflect, goal_keep, max_goal_resumes
+        self.outage_delays = tuple(float(x) for x in outage_delays) or (300.0,)
+        self.idle_seconds = float(idle_seconds)
+        self._hold_until = 0.0                              # the model server was unreachable: nothing is started before this
         self.before_run = before_run
         self.vault = (loop_kwargs or {}).get("vault") or ResultVault()
         self._recall = self.vault.tool()                  # a job may list it in `tools`; the host's registry is not touched
@@ -440,7 +455,7 @@ class Automation:
             reg.register(t)
         return reg
 
-    def _parts(self, spec: JobSpec, run=None):
+    def _parts(self, spec: JobSpec, run=None, wd=None):
         gate = PolicyGate(approver=(lambda s, a: "pending") if spec.approval == "queue" else None, **self._policy)
         kw = dict(self.loop_kwargs)
         if "recall_result" in spec.tools:                 # the allow-list rules: a job only gets the read-back tool if it lists it
@@ -452,18 +467,22 @@ class Automation:
             kw.setdefault("limits", RunBudget(max_seconds=spec.max_seconds))
         if self.key is not None:
             kw["state_key"] = self.key
-        return gate, kw, self._subset(spec, run)
+        reg = self._subset(spec, run)
+        if wd is not None:
+            kw["cancel"] = wd.cancel                        # the watchdog stops the run through its own token
+            reg = wd.registry(reg)
+        return gate, kw, reg
 
-    def _loop(self, spec: JobSpec, run=None) -> AgentLoop:
-        gate, kw, reg = self._parts(spec, run)
-        return AgentLoop(self.router, reg, gate, **kw)
+    def _loop(self, spec: JobSpec, run=None, wd=None) -> AgentLoop:
+        gate, kw, reg = self._parts(spec, run, wd)
+        return AgentLoop(wd.router(self.router) if wd is not None else self.router, reg, gate, **kw)
 
-    def _goal_loop(self, spec: JobSpec, run=None):
+    def _goal_loop(self, spec: JobSpec, run=None, wd=None):
         from .context import PlanBoard
         from .goal import GoalLoop
-        gate, kw, reg = self._parts(spec, run)
+        gate, kw, reg = self._parts(spec, run, wd)
         kw.pop("limits", None)                            # a goal has one budget across its turns (see _run_goal)
-        return GoalLoop(self.router, reg, gate, judge_role=self.judge_role, gates=self.gates.get(spec.id, ()),
+        return GoalLoop(wd.router(self.router) if wd is not None else self.router, reg, gate, judge_role=self.judge_role, gates=self.gates.get(spec.id, ()),
                         max_turns=spec.max_turns, plan=PlanBoard() if spec.plan else None, **kw)
 
     # -- goal jobs: a stopped goal continues at the next slot -------------------------------
@@ -503,10 +522,10 @@ class Automation:
         except OSError:
             pass
 
-    def _run_goal(self, spec: JobSpec, prompt: str, system: str, run) -> tuple[RunResult, str, str]:
+    def _run_goal(self, spec: JobSpec, prompt: str, system: str, run, wd=None) -> tuple[RunResult, str, str]:
         """Returns (RunResult, goal status, the judge's or gate's reason)."""
         from .goal import Contract
-        loop = self._goal_loop(spec, run)
+        loop = self._goal_loop(spec, run, wd)
         limits = RunBudget(max_calls=min(300, spec.max_turns * (spec.max_iterations + 2)),
                            max_seconds=spec.max_seconds or None)
         saved, resumes = self._goal_load(spec.id)
@@ -560,6 +579,14 @@ class Automation:
             return "reported" if self._say(spec, spec.id, res.final) else "reported:outbox"
         return "silent"
 
+    _OUTAGE = (Reason.NETWORK, Reason.TIMEOUT, Reason.OVERLOADED, Reason.RATE_LIMIT, Reason.SERVER)
+
+    def _is_outage(self, res: RunResult) -> bool:
+        """The run ended because the model server could not be reached, and no tool had run yet, so nothing happened that a
+        retry could repeat. (Hermes keys the same decision on zero completed model calls.)"""
+        return (res.stop_reason == "error" and res.error_reason in self._OUTAGE and not res.mutated
+                and not any(m.get("role") == "tool" for m in res.messages))
+
     def _failure_note(self, res: RunResult) -> str:
         """Why a run failed, in a form safe to show the next run: the stop reason and the last tool error, cleaned,
         shortened and with markup defused. It is information, never an instruction."""
@@ -602,18 +629,27 @@ class Automation:
                     system += "\nSkills you may load with load_skill:\n" + idx
             note, answered = self._answers_note(spec)
             prompt = note + self._reflection(spec) + prompt
+            wd = IdleWatchdog(self.idle_seconds) if self.idle_seconds > 0 else None
             with self._gate:                          # a refresh must not run while another job is picking its tools
                 if self.before_run is not None:
                     try:
                         self.before_run()             # e.g. MCPManager.refresh: pick up tools a server added since the last run
                     except Exception:
                         pass                          # a failing refresh must not stop the job; the old tools stay
-                loop = self._goal_loop(spec, run) if spec.goal else self._loop(spec, run)
+                loop = self._goal_loop(spec, run, wd) if spec.goal else self._loop(spec, run, wd)
             goal_status, goal_reason = "", ""
-            if spec.goal:
-                res, goal_status, goal_reason = self._run_goal(spec, prompt, system, run)
-            else:
-                res = loop.run(prompt, system=system, session_id=f"job:{spec.id}")
+            with (wd if wd is not None else contextlib.nullcontext()):
+                if spec.goal:
+                    res, goal_status, goal_reason = self._run_goal(spec, prompt, system, run, wd)
+                else:
+                    res = loop.run(prompt, system=system, session_id=f"job:{spec.id}")
+            if wd is not None and wd.tripped:
+                note = f"no sign of life for {self.idle_seconds:g} seconds (a model request or a tool call hung); the run was cancelled"
+                self._remember_failure(spec, note)
+                self._say(spec, f"{spec.id}: stalled", note + ".")
+                return "failed:idle"
+            if self._is_outage(res):                     # the model server was down before anything ran: not this job's fault
+                return "unreachable"
             if run is not None:
                 run.finish(res.ok, int(res.usage.get("calls", 0)))
             if goal_status == "waiting":                  # not a failure: the goal continues at the next slot
@@ -720,6 +756,12 @@ class Automation:
         """Things nobody would otherwise look at: expired parked approvals, and writes whose outcome is unknown."""
         now = self.clock()
         gone: list[str] = []
+        store = getattr(getattr(self.learning, "skills", None), "lifecycle", None)
+        if store is not None:
+            try:
+                store()                                       # skills nobody loaded for weeks age to stale, then archived
+            except Exception:
+                pass
         try:
             with self._ilock:
                 box = self._inbox()
@@ -805,14 +847,30 @@ class Automation:
 
     def _book(self, spec_id: str, status: str) -> None:
         """Record the outcome: consecutive failures pause the job and say so."""
-        paused = False
+        paused, outage_told, recovered = False, False, False
         with self._lock:
             data = self._load()
             row = data.get(spec_id)
             if row is None:
                 return
             bad = status.startswith("failed")
-            row["failures"] = row.get("failures", 0) + 1 if bad else 0
+            now = self.clock()
+            if status == "unreachable":                    # neither a success nor the job's failure: retry soon, count apart
+                row["outage"] = row.get("outage", 0) + 1
+                delay = self.outage_delays[min(row["outage"] - 1, len(self.outage_delays) - 1)]
+                row["runs"] = max(0, row.get("runs", 1) - 1)                 # the slot was not used
+                if row.get("cron") or row.get("every_seconds"):
+                    row["next_at"] = min(float(row.get("next_at", now + delay)), now + delay)
+                else:                                                         # a one-shot was switched off when it was claimed
+                    row["enabled"], row["next_at"] = True, now + delay
+                self._hold_until = max(self._hold_until, now + delay)
+                outage_told = row["outage"] == 3
+            else:
+                if status != "unavailable" and not bad and row.get("outage", 0):
+                    recovered = row["outage"] >= 3
+                    row["outage"] = 0
+                    self._hold_until = 0.0
+                row["failures"] = row.get("failures", 0) + 1 if bad else 0
             row["last_status"] = status
             row["inflight"], row["inflight_proc"], row["crashes"] = 0.0, "", 0     # it finished (even if it failed)
             if bad and row["failures"] >= self.max_failures:
@@ -824,6 +882,12 @@ class Automation:
         self._history(spec_id, status)
         if paused:
             self._say(spec, f"{spec_id}: paused", f"Paused after {spec.failures} failures in a row (last: {status}).")
+        if outage_told:
+            self._say(spec, f"{spec_id}: model server unreachable", f"The model server could not be reached {spec.outage} times in a "
+                      f"row. Jobs wait and retry (next in {self.outage_delays[min(spec.outage - 1, len(self.outage_delays) - 1)]:g} s); "
+                      "this is not counted as a failure of the job.")
+        if recovered:
+            self._say(spec, f"{spec_id}: model server back", "The model server answers again; the job runs normally.")
 
     def _claim(self, spec_id: str, event: bool = False) -> JobSpec | None:
         """Advance the slot and save BEFORE running, so a crash cannot replay it. None = not runnable now."""
@@ -870,11 +934,15 @@ class Automation:
         out: list[tuple[str, str]] = []
         self._recover()
         self._housekeeping()
+        if self.clock() < self._hold_until:                  # the model server was just found unreachable: do not ask it again yet
+            return out
         with self._lock:
             due = [r["id"] for r in self._load().values() if r.get("enabled", True)
                    and (r.get("cron") or r.get("every_seconds") or r.get("at") is not None)
                    and float(r.get("next_at", 0)) <= self.clock()]
         for jid in due:
+            if self.clock() < self._hold_until:              # an earlier job in this tick found the model server unreachable
+                break
             spec = self._claim(jid)
             if spec is None:
                 continue
@@ -919,7 +987,7 @@ class Automation:
             status = self._execute(spec, spec.prompt + fenced)
         finally:
             self._running.discard(job_id)
-        if ident and status.startswith("failed"):
+        if ident and (status.startswith("failed") or status == "unreachable"):
             with self._seen_lock:                            # a failed delivery must be retryable by the sender
                 self._seen.pop((job_id, ident), None)
                 self._seen_save()

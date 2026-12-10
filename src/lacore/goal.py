@@ -453,7 +453,7 @@ class GoalLoop:
             state["mutated"] = state["mutated"] or r.mutated
             if r.stop_reason == "needs_approval":
                 return out("needs_approval", r.final, "a tool call needs approval", pending=r)
-            if r.stop_reason in ("cancelled", "budget", "error", "strikes", "tool_failures", "tool_repeat", "tool_cycle"):
+            if r.stop_reason in ("cancelled", "budget", "error", "strikes", "tool_failures", "tool_repeat", "tool_cycle", "repetition"):
                 return out(r.stop_reason, state["last"] or r.final, r.final)
             answer = r.final
             state["same"] = state["same"] + 1 if answer.strip() == state["last"].strip() else 0

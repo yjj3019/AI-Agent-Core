@@ -156,7 +156,12 @@ def grounded(quote: str, messages: list[dict], min_chars: int = 8, user_only: bo
 class SkillStore:
     """SKILL.md files (readable by SkillLibrary) plus a usage ledger based on outcomes."""
 
-    def __init__(self, root, min_uses: int = 5, min_success: float = 0.5):
+    def __init__(self, root, min_uses: int = 5, min_success: float = 0.5, stale_days: float = 14.0, archive_days: float = 30.0,
+                 clock=time.time):
+        """stale_days / archive_days: a skill nobody loaded for this long is marked "stale" (still offered, flagged) and
+        then "archived" (no longer offered, files kept; restore() brings it back). Pinned skills never age. Outcome-based
+        retirement (min_uses / min_success) is separate and stays as it was. 0 = no ageing."""
+        self.stale_days, self.archive_days, self.clock = stale_days, archive_days, clock
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.min_uses, self.min_success = min_uses, min_success
@@ -188,6 +193,7 @@ class SkillStore:
             old = ledger.get(name, {})
             ledger[name] = {"version": old.get("version", 0) + 1, "uses": 0, "successes": 0, "calls": 0,
                             "state": "active", "pinned": old.get("pinned", False), "why": redact(why)[:300],
+                            "created": self.clock(), "last_used": 0.0,
                             "previous": {k: old.get(k) for k in ("uses", "successes", "calls")} if old else None}
             _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
         return path
@@ -200,12 +206,52 @@ class SkillStore:
             if e is None:
                 return None
             e["uses"] += 1
+            e["last_used"] = self.clock()
+            if e.get("state") == "stale":                  # used again: it is not stale
+                e["state"] = "active"
             e["successes"] += bool(success)
             e["calls"] += max(0, int(calls))
             if not e["pinned"] and e["uses"] >= self.min_uses and e["successes"] / e["uses"] < self.min_success:
                 e["state"] = "retired"
             _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
             return e["state"]
+
+    def lifecycle(self) -> dict[str, str]:
+        """Age the skills by when they were last loaded (or written): active -> stale after stale_days, stale -> archived
+        after archive_days. Returns {name: new state} for the ones that changed. Never deletes: an archived skill keeps its
+        files and `restore` makes it active again. Call it from a housekeeping step; it is cheap."""
+        if not (self.stale_days or self.archive_days):
+            return {}
+        now, changed = self.clock(), {}
+        with self._lock:
+            ledger = self._read()
+            for name, e in ledger.items():
+                if not isinstance(e, dict) or e.get("pinned") or e.get("state") not in ("active", "stale"):
+                    continue
+                ref = float(e.get("last_used") or e.get("created") or 0.0)
+                if not ref:                                 # written before ageing existed: start the clock now
+                    e["created"] = now
+                    continue
+                idle_days = (now - ref) / 86400.0
+                new = e["state"]
+                if self.archive_days and idle_days >= self.archive_days:
+                    new = "archived"
+                elif self.stale_days and idle_days >= self.stale_days and e["state"] == "active":
+                    new = "stale"
+                if new != e["state"]:
+                    e["state"] = changed[name] = new
+            if changed or any(isinstance(e, dict) and e.get("created") == now for e in ledger.values()):
+                _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
+        return changed
+
+    def restore(self, name: str) -> None:
+        """An archived (or stale) skill is offered again; its clock starts now."""
+        with self._lock:
+            ledger = self._read()
+            e = ledger[name]
+            if e.get("state") in ("archived", "stale"):
+                e["state"], e["last_used"] = "active", self.clock()
+            _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
 
     def pin(self, name: str, pinned: bool = True) -> None:
         with self._lock:
@@ -223,7 +269,7 @@ class SkillStore:
         out = []
         for name, e in sorted(self.stats().items()):
             path = self.root / name / "SKILL.md"
-            if e.get("state") == "active" and path.exists():
+            if e.get("state") in ("active", "stale") and path.exists():
                 m = re.search(r"(?m)^description: (.*)$", path.read_text("utf-8"))
                 out.append((name, m.group(1) if m else ""))
         return out

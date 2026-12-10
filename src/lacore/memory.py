@@ -350,7 +350,7 @@ class SkillLibrary:
             data = json.loads((self.dir / "ledger.json").read_text("utf-8"))
         except (OSError, ValueError):
             return set()
-        return {k for k, v in data.items() if isinstance(v, dict) and v.get("state") == "retired"} if isinstance(data, dict) else set()
+        return {k for k, v in data.items() if isinstance(v, dict) and v.get("state") in ("retired", "archived")} if isinstance(data, dict) else set()
 
     def index_text(self, max_chars_per_desc: int = 80) -> str:
         rows = []
