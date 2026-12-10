@@ -845,7 +845,9 @@ class AgentLoop:
     def _finish_parts(st: _Run, last: str, reason: str) -> RunResult:
         """An answer written in several pieces: join them, keep ONE assistant message in the history."""
         text = join_continuations([*st.parts, last] if last else list(st.parts))
-        del st.msgs[st.cont_from:]
+        n = 2 * len(st.parts)                                  # the exchange is the last n messages (an index would go stale if the context was compressed)
+        if len(st.msgs) >= n and st.msgs[-n].get("role") == "assistant" and st.msgs[-n].get("content") == st.parts[0]:
+            del st.msgs[-n:]
         st.msgs.append({"role": "assistant", "content": text})
         return AgentLoop._done(st, text, reason)
 

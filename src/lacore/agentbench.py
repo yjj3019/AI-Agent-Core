@@ -355,12 +355,13 @@ class Row:
     infra: bool = False                         # the model server failed (network, timeout, overload ...): not a model result
 
 
-_INFRA = ("network", "timeout", "overloaded", "rate_limit", "server")
+from .errors import Reason as _Reason
+_INFRA = (_Reason.NETWORK, _Reason.TIMEOUT, _Reason.OVERLOADED, _Reason.RATE_LIMIT, _Reason.SERVER)
 
 
 def _infra(res) -> bool:
     """The run ended because the server failed, which says nothing about the model. (A tool error or a wrong answer does.)"""
-    reason = getattr(getattr(res, "error_reason", None), "value", None)
+    reason = getattr(res, "error_reason", None)
     return res.stop_reason == "error" and reason in _INFRA
 
 
@@ -393,7 +394,7 @@ def _run_one(router, role: str, task: Task, runner: str) -> Row:
         row.tokens = int(res.usage.get("prompt_tokens", 0)) + int(res.usage.get("completion_tokens", 0))
     except Exception as e:                                  # one broken task must not lose the run
         row.stop = f"error:{type(e).__name__}"
-        row.infra = type(e).__name__ == "LLMError"
+        row.infra = getattr(e, "reason", None) in _INFRA
     row.seconds = round(time.monotonic() - started, 2)
     row.passed = bool(task.check(box))
     row.tool_calls = len(box.calls)

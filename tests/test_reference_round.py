@@ -85,6 +85,43 @@ class OutageTests(unittest.TestCase):
             self.assertEqual(auto.tick()[0][1], "failed:error")                  # something ran: do not call it an outage
 
 
+class OutageStarvationTests(unittest.TestCase):
+    def test_a_job_that_times_out_by_itself_does_not_starve_the_healthy_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["fine"] * 200, clock)
+            real = router.chat
+
+            def chat(role, messages, tools=None, **kw):
+                if "poison" in json.dumps(messages):
+                    raise LLMError(Reason.TIMEOUT, "this prompt always times out")
+                return real(role, messages, tools, **kw)
+            router.chat = chat
+            auto.add_job(JobSpec("a", "poison", every_seconds=60))
+            auto.add_job(JobSpec("b", "healthy", every_seconds=60))
+            ran_b = 0
+            for _ in range(40):
+                clock.t += 61
+                ran_b += sum(1 for j, _s in auto.tick() if j == "b")
+            self.assertGreaterEqual(ran_b, 30)                                  # b keeps running
+            self.assertFalse(auto._load()["a"]["enabled"])                      # a ends up counted as failing and paused
+
+    def test_three_jobs_and_a_dead_server_escalate_once_and_tell_a_person_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock, calls = Clock(), []
+            auto, router, _ = build(d, ["unused"], clock)
+            router.chat = down(calls)
+            for n in "abc":
+                auto.add_job(JobSpec(n, "go", every_seconds=60, notify=["file"]))
+            for _ in range(60):
+                clock.t += 61
+                auto.tick()
+            self.assertLessEqual(len(calls), 14)                              # 3 jobs x about 4 tries in an hour (300/900/1800/1800 s)
+            told = [m["subject"] for m in sent(d) if "unreachable" in m["subject"]]
+            self.assertLessEqual(len(told), 3)                                  # at most once per job, never a flood
+            self.assertTrue(all(r["enabled"] for r in auto._load().values()))
+
+
 class IdleWatchdogTests(unittest.TestCase):
     def _auto(self, d, idle, sleeps):
         clock = Clock()
@@ -254,6 +291,15 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(out.stop_reason, "truncated")
         self.assertIn("first part", out.final)
 
+    def test_compression_between_pieces_still_leaves_one_answer_in_the_history(self):
+        r = self.Cut(("Part one. " + self.SEAM, "length"), (self.SEAM + "Part two.", "stop"))
+        loop = AgentLoop(r)
+        orig = loop._compress
+        loop._compress = lambda st, target, keep_last=4: (orig(st, target, keep_last) if False else list(st.msgs))
+        out = loop.run("write the report")
+        self.assertEqual(sum(m["role"] == "assistant" for m in out.messages), 1)
+        self.assertEqual(out.final, "Part one. " + self.SEAM + "Part two.")
+
     def test_zero_continuations_is_the_old_behaviour(self):
         r = self.Cut(("cut here", "length"))
         out = AgentLoop(r, max_continuations=0).run("go")
@@ -266,6 +312,22 @@ class ContinuationTests(unittest.TestCase):
 
 
 class AgentBenchFuseTests(unittest.TestCase):
+    def test_a_bad_request_is_the_models_or_the_tasks_and_stays_in_the_denominator(self):
+        from lacore import agentbench as AB
+
+        class Bad:
+            catalog = Script().catalog
+            usage = {}
+
+            def chain(self, role):
+                return ("m",)
+
+            def chat(self, *a, **k):
+                raise LLMError(Reason.BAD_REQUEST, "no", 400)
+        tasks = [t for t in AB.build_tasks() if t.axis == "R1"][:3]
+        rep = AB.run_suite(Bad(), "general", tasks, max_total_calls=100)
+        self.assertEqual((rep["summary"]["R1"]["n"], rep["summary"]["R1"]["infra"], rep["aborted"]), (3, 0, ""))
+
     def test_a_dead_server_aborts_the_run_and_is_not_scored_as_a_model_failure(self):
         from lacore import agentbench as AB
 
@@ -294,6 +356,18 @@ class AgentBenchFuseTests(unittest.TestCase):
 
 
 class SkillLifecycleTests(unittest.TestCase):
+    def test_housekeeping_ages_the_skills_of_the_learning_context(self):
+        from lacore import LearningContext
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["unused"], clock)
+            store = SkillStore(Path(d, "sk"), clock=clock)
+            store.write("old-skill", "d", "Step one.")
+            auto.learning = type("L", (), {"skills": store})()
+            clock.t += 20 * 86400
+            auto._housekeeping()
+            self.assertEqual(store.stats()["old-skill"]["state"], "stale")
+
     def test_unused_skills_age_to_stale_then_archived_and_can_be_restored(self):
         with tempfile.TemporaryDirectory() as d:
             clock = Clock()

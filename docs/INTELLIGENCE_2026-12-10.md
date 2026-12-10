@@ -82,18 +82,20 @@ P = pass, F = fail, in run order (the grader fix for region-stats was in place).
 
 ## 참고 저장소(Hermes/Orca) 연구에서 가져온 개선 8건 — 구현 상태
 
-테스트: `tests/test_reference_round.py` (21개), `tests/test_000_netfence.py`, `tests/test_prompt_surface.py`. 전체 833개 통과.
-각 항목의 핵심 수정을 하나씩 꺼 보고 해당 테스트가 실패함을 확인했다(1·2·4번). 나머지는 단위 동작만 확인했다.
+테스트: `tests/test_reference_round.py` (26개), `tests/test_000_netfence.py`, `tests/test_prompt_surface.py`. 전체 838개 통과.
+핵심 수정을 하나씩 꺼 보고 해당 테스트가 실패함을 확인했다(1·2·3의 스트림 차단·4·5·7·8번). 6번의 골든/울타리와 3번의 루프 정지 경로는 변이 확인을 하지 않았다.
+
+**부하 변화(먼저 읽을 것)**: 이어쓰기가 기본 켜짐이라, 출력 한계로 잘린 답마다 모델 호출이 최대 3번 늘어난다. 끄려면 `max_continuations=0`.
 
 | # | 항목 | 구현 | 확인된 것 / 한계 |
 |---|---|---|---|
-| 1 | 모델 서버 장애 ≠ 작업 실패 | `Automation`: 도구 실행 전 NETWORK/TIMEOUT/OVERLOADED/RATE_LIMIT/SERVER 종료 → `unreachable`. 실패 횟수·실패 메모에 안 넣고 300/900/1800 s로 재시도, 같은 tick의 다른 작업은 대기, 사람에게 3회째 1번·복구 시 1번 알림 | 관측했던 "3슬롯 후 작업 정지"가 사라짐(8슬롯에 서버 2회 호출). 도구가 한 번이라도 돌았으면 여전히 실패로 센다 |
+| 1 | 모델 서버 장애 ≠ 작업 실패 | `Automation`: 도구 실행 전 NETWORK/TIMEOUT/OVERLOADED/RATE_LIMIT/SERVER 종료 → `unreachable`. 실패 횟수·실패 메모에 안 넣고 300/900/1800 s로 재시도, 같은 tick에서는 서버를 한 번만 두드리고(이후 작업은 다음 tick), 사람에게 3회째 1번·복구 시 1번 알림 | 관측했던 "3슬롯 후 작업 정지"가 사라짐(8슬롯에 서버 2회 호출). 도구가 한 번이라도 돌았으면 여전히 실패로 센다. 그 사이 다른 작업이 서버 응답을 받았다면 그 작업의 다음 "접속 불가"는 실제 실패로 센다(자기 프롬프트 때문에 계속 타임아웃 나는 작업이 정지 없이 남는 것을 막음) |
 | 2 | 역할 체인 모델 쿨다운 | `Router(cooldown_base=60, cooldown_max=3600)`, Retry-After 우선, 성공 시 해제, 전부 쿨다운이면 그래도 시도 | 단위 테스트(스크립트된 클라이언트)만. 실제 서버로는 안 돌림 |
 | 3 | 반복 폭주 가드 + 스트림 시간 상한 | `repetition.py`(꼬리 반복, 16,000자 미만·줄이 서로 다르면 제외, 선형), 스트림 중간 차단(`finish_reason="repetition"`), 루프 정지 사유 `repetition`(상위 모델 에스컬레이션 대상), `stream_max_seconds`(기본 꺼짐) | 임계값 16,000자는 Hermes 값을 빌려옴, 이 프로젝트의 실제 모델로 조정 안 함 |
 | 4 | 출력 한계로 잘린 답 이어쓰기 | `max_continuations=3`, 겹침 제거 join(32자 이상 겹칠 때만), 기록엔 답 하나만 남김, 이어쓰기 요청이 실패해도 앞부분 보존 | **동작 변경**: 잘린 답이 즉시 `truncated`로 끝나지 않고 최대 3번 더 호출한다. `max_continuations=0`이 이전 동작 |
-| 5 | 유휴 시간 워치독 | `watchdog.py`, `Automation(idle_seconds=1800)`: 모델 요청·도구 호출의 시작/끝이 생존 신호, 없으면 취소 토큰 설정 → `failed:idle` | **한계**: 운영체제 안에서 막힌 호출은 끊지 못한다(자체 타임아웃까지). 격리(isolate) 도구는 생존 신호를 못 줌 |
+| 5 | 유휴 시간 워치독 | `watchdog.py`, `Automation(idle_seconds=1800)`: 모델 요청·도구 호출의 시작/끝이 생존 신호, 없으면 취소 토큰 설정 → `failed:idle` | **한계**: 기본값(idle 1800 s)은 작업 한도 `max_seconds` 600 s보다 길어 일반 작업에서는 사실상 작동하지 않는다(목표 작업·한도를 늘린 작업용). 운영체제 안에서 막힌 호출은 끊지 못한다(자체 타임아웃까지). 격리(isolate) 도구는 생존 신호를 못 줌 |
 | 6 | 테스트 위생 | 네트워크 울타리(loopback 외 이름 해석 실패, `LACORE_TESTS_ALLOW_NETWORK=1`로 해제), 프롬프트·도구 스키마 골든 스냅샷(`tests/golden/prompt_surface.json`, 갱신은 `LACORE_UPDATE_GOLDEN=1`) | 울타리는 이름 해석만 막는다(IP 직접 연결은 못 막음) |
 | 7 | agentbench 방법론 | 서버 장애 행은 분모에서 빼고 `infra`로 따로 보고, 연속 2회면 중단, 건너뛴 과제가 있는 축은 판정 없음(None) | 모델이 틀리거나 오류 낸 과제는 계속 분모에 남음 |
 | 8 | 스킬 수명주기 | `SkillStore(stale_days=14, archive_days=30)`: 안 쓰면 stale → archived(파일 유지, `restore()` 복구), 고정(pin)은 제외, 작업 housekeeping에서 호출 | 시계 기반이라 실사용 기간 동안의 효과는 아직 관측 없음 |
 
-미해결/주의: 연속 이어쓰기는 `AdaptiveAgent`에서 상위 모델 에스컬레이션보다 먼저 일어난다(품질이 더 나은지는 미측정).
+미해결/주의: `on_delta`(스트리밍)에는 이어쓰기 조각이 겹침 제거 전 그대로 전달된다(최종 답·기록에서만 중복이 제거됨); 골든 스냅샷은 모듈 상수형 프롬프트와 도구 2개만 잡고 루프 안의 인라인 문구(이어쓰기 요청문 등)는 잡지 못한다;  연속 이어쓰기는 `AdaptiveAgent`에서 상위 모델 에스컬레이션보다 먼저 일어난다(품질이 더 나은지는 미측정).

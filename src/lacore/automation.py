@@ -88,6 +88,7 @@ class JobSpec:
     plan: bool = False                                 # give the goal an update_plan checklist
     last_failure: str = ""                             # state: why the previous run failed (told to the next run)
     outage: int = 0                                    # state: consecutive runs that could not reach the model server
+    outage_at: float = 0.0                             # state: when the last of them happened
 
 
 _PROC = uuid.uuid4().hex[:8]
@@ -256,7 +257,8 @@ class Automation:
         self.reflect, self.goal_keep, self.max_goal_resumes = reflect, goal_keep, max_goal_resumes
         self.outage_delays = tuple(float(x) for x in outage_delays) or (300.0,)
         self.idle_seconds = float(idle_seconds)
-        self._hold_until = 0.0                              # the model server was unreachable: nothing is started before this
+        self._last_ok = 0.0                                 # when any job last got an answer from the model server
+        self._tick_outage = False                           # set when a job of the current tick could not reach the model server
         self.before_run = before_run
         self.vault = (loop_kwargs or {}).get("vault") or ResultVault()
         self._recall = self.vault.tool()                  # a job may list it in `tools`; the host's registry is not touched
@@ -643,7 +645,7 @@ class Automation:
                     res, goal_status, goal_reason = self._run_goal(spec, prompt, system, run, wd)
                 else:
                     res = loop.run(prompt, system=system, session_id=f"job:{spec.id}")
-            if wd is not None and wd.tripped:
+            if wd is not None and wd.tripped and res.stop_reason == "cancelled":
                 note = f"no sign of life for {self.idle_seconds:g} seconds (a model request or a tool call hung); the run was cancelled"
                 self._remember_failure(spec, note)
                 self._say(spec, f"{spec.id}: stalled", note + ".")
@@ -853,23 +855,27 @@ class Automation:
             row = data.get(spec_id)
             if row is None:
                 return
-            bad = status.startswith("failed")
             now = self.clock()
+            if status == "unreachable" and self._last_ok > float(row.get("outage_at", 0.0)) and row.get("outage", 0):
+                status = "failed:unreachable"              # the server answered other jobs since: this job's own request is what fails
+            bad = status.startswith("failed")
             if status == "unreachable":                    # neither a success nor the job's failure: retry soon, count apart
                 row["outage"] = row.get("outage", 0) + 1
+                row["outage_at"] = now
                 delay = self.outage_delays[min(row["outage"] - 1, len(self.outage_delays) - 1)]
                 row["runs"] = max(0, row.get("runs", 1) - 1)                 # the slot was not used
                 if row.get("cron") or row.get("every_seconds"):
-                    row["next_at"] = min(float(row.get("next_at", now + delay)), now + delay)
+                    row["next_at"] = max(float(row.get("next_at", now + delay)), now + delay)
                 else:                                                         # a one-shot was switched off when it was claimed
                     row["enabled"], row["next_at"] = True, now + delay
-                self._hold_until = max(self._hold_until, now + delay)
+                self._tick_outage = True
                 outage_told = row["outage"] == 3
             else:
+                if status not in ("unavailable", "waiting") and not status.startswith("failed:idle"):
+                    self._last_ok = now
                 if status != "unavailable" and not bad and row.get("outage", 0):
                     recovered = row["outage"] >= 3
                     row["outage"] = 0
-                    self._hold_until = 0.0
                 row["failures"] = row.get("failures", 0) + 1 if bad else 0
             row["last_status"] = status
             row["inflight"], row["inflight_proc"], row["crashes"] = 0.0, "", 0     # it finished (even if it failed)
@@ -934,14 +940,13 @@ class Automation:
         out: list[tuple[str, str]] = []
         self._recover()
         self._housekeeping()
-        if self.clock() < self._hold_until:                  # the model server was just found unreachable: do not ask it again yet
-            return out
         with self._lock:
             due = [r["id"] for r in self._load().values() if r.get("enabled", True)
                    and (r.get("cron") or r.get("every_seconds") or r.get("at") is not None)
                    and float(r.get("next_at", 0)) <= self.clock()]
+        self._tick_outage = False
         for jid in due:
-            if self.clock() < self._hold_until:              # an earlier job in this tick found the model server unreachable
+            if self._tick_outage:                            # an earlier job in this tick found the model server unreachable: ask once per tick
                 break
             spec = self._claim(jid)
             if spec is None:
