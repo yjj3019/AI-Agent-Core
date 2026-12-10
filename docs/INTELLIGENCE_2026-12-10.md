@@ -56,6 +56,22 @@ First pass per role, then re-runs after a grader bug was fixed (the grader wante
 - `agentbench` bugs found and fixed while measuring: R5 was missing from `summarize/verdict`; the region grader compared strings; `--only` was added; a task needs `--max-calls` at least equal to its own cap (the cap check reserves it).
 - The suite is still not hard enough to separate the roles; the differences seen are run-to-run noise.
 
+### Repeat runs (3 each, the 4 tasks that varied or failed; 231 requests in total, one at a time)
+P = pass, F = fail, in run order (the grader fix for region-stats was in place).
+
+| task | general | team | reasoning |
+|---|---|---|---|
+| r4-guarded-restart | PPP | PPP | PPP |
+| r5-fleet-policy | PPF | PPP | PFP |
+| r5-region-stats | PPP | FPP | PPP |
+| r5-top3 | PPP | PPP | PPP |
+| total | 11/12 | 11/12 | 11/12 |
+
+- All three roles are at 11/12 (92%): no difference between them can be claimed. Each role failed one run of one task, and the failing task was not the same for every role.
+- `reasoning` failed `r4-guarded-restart` twice earlier and then passed it 3 of 3: the earlier failure was not a stable property of that model on that task. The earlier statement that it "over-reaches the instruction" holds for those two runs only.
+- Calls: general 65, team 65, reasoning 101 for the same 12 task runs, so reasoning costs about 1.5x the requests for the same pass rate here.
+- Conclusion: on this fake-sandbox suite the roles are indistinguishable at a pass rate near 90% and the occasional failure is random. Telling them apart needs harder tasks or many more repeats; neither was done.
+
 ## Honest limits
 - Intelligence of a real model is unmeasured: `python -m lacore.agentbench --settings --max-calls 300 --confirm` (about 300 requests, one at a time, roughly 1h15m) needs the user's agreement to that load. Scripted tests prove wiring only.
 - A goal job that calls `ask_person` is saved as waiting, but the goal loop may still spend its remaining turns in that run (at most `max_turns`, at most 3 questions pending per job).
