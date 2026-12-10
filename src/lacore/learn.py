@@ -233,7 +233,9 @@ class SkillStore:
     def lifecycle(self) -> dict[str, str]:
         """Age the skills by when they were last loaded (or written): active -> stale after stale_days, stale -> archived
         after archive_days. Returns {name: new state} for the ones that changed. Never deletes: an archived skill keeps its
-        files and `restore` makes it active again. Call it from a housekeeping step; it is cheap."""
+        files and `restore` makes it active again. Call it from a housekeeping step (at most hourly is plenty); it is cheap.
+        Assumption: the host calls it at least once a day while it runs. A gap of more than a day between calls is treated as
+        the host having been off, and that time is not counted as disuse."""
         if not (self.stale_days or self.archive_days):
             return {}
         now, changed = self.clock(), {}

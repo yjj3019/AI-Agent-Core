@@ -229,15 +229,16 @@ class Scheduler:
             return delivered
         if self.deliver and now < self._deliver_after:
             return delivered
-        with self._lock:
-            messages = [tuple(m) for m in self._load()["held"]]
         if not self.deliver:
-            with self._lock:                              # no hook: the caller takes them (the old behaviour)
+            with self._lock:                              # no hook: the caller takes them (read and clear in one step)
                 data = self._load()
-                if data["held"]:
+                messages = [tuple(m) for m in data["held"]]
+                if messages:
                     data["held"] = []
                     self._save(data)
             return messages
+        with self._lock:
+            messages = [tuple(m) for m in self._load()["held"]]
         for jid, text in messages:
             try:
                 self.deliver(jid, text)

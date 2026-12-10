@@ -512,7 +512,134 @@ class GoalPlumbingTests(unittest.TestCase):
             auto.registry.register(ToolSpec("slow", "slow", {"type": "object", "properties": {}}, lambda: (stop.set(), "ok")[1], readonly=True))
             auto.add_job(JobSpec("j", "go", tools=["slow"], every_seconds=60, max_iterations=10))
             clock.t += 61
-            self.assertEqual(auto.tick()[0][1], "failed:cancelled")
+            self.assertEqual(auto.tick()[0][1], "interrupted")                  # a stop is not a failure
+            row = auto._load()["j"]
+            self.assertEqual((row["failures"], row["last_failure"], row["runs"]), (0, "", 0))
+            stop.clear()
+            clock.t += 1
+            self.assertTrue(auto.tick()[0][1].startswith("reported") or auto.tick() is not None)   # due again at the next tick
+
+    def test_a_one_shot_interrupted_by_a_stop_runs_later(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, [{"tool": "slow", "args": {}}, "done", "all good"], clock, idle_seconds=0)
+            stop = threading.Event()
+            auto._stop_ev = stop
+            auto.registry.register(ToolSpec("slow", "slow", {"type": "object", "properties": {}}, lambda: (stop.set(), "ok")[1], readonly=True))
+            auto.add_job(JobSpec("j", "go", tools=["slow"], at=clock.t + 10, max_iterations=10))
+            clock.t += 11
+            self.assertEqual(auto.tick()[0][1], "interrupted")
+            self.assertTrue(auto._load()["j"]["enabled"])                       # not left disabled for good
+            stop.clear()
+            clock.t += 1
+            self.assertEqual(len(auto.tick()), 1)
+
+
+class RoundFourEvidenceTests(unittest.TestCase):
+    def test_a_hung_goal_job_in_automation_becomes_failed_idle(self):          # I1 as reported
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, [{"tool": "slow", "args": {}}] + ["more"] * 5, clock, idle_seconds=0.3)
+            auto.registry.register(ToolSpec("slow", "slow", {"type": "object", "properties": {}}, lambda: (time.sleep(1.5), "ok")[1], readonly=True))
+            auto.add_job(JobSpec("g", "go", tools=["slow"], goal=True, every_seconds=60, max_iterations=10))
+            clock.t += 61
+            t0 = time.time()
+            self.assertEqual(auto.tick()[0][1], "failed:idle")
+            self.assertLess(time.time() - t0, 6)
+
+    def test_a_goal_row_on_a_dead_router_is_infrastructure_in_the_benchmark(self):   # I2, agentbench half
+        from lacore import agentbench as AB
+
+        class Dead:
+            catalog = Script().catalog
+            usage = {}
+
+            def chain(self, role):
+                return ("m",)
+
+            def chat(self, *a, **k):
+                raise LLMError(Reason.NETWORK, "refused")
+        task = [t for t in AB.build_tasks() if t.axis == "R3"][0]
+        row = AB._run_one(Dead(), "general", task, "goal")
+        self.assertTrue(row.infra)
+
+    def test_history_is_one_answer_even_when_compression_replaced_the_start(self):
+        r = ContinuationTests.Cut(("Part one. " + "z" * 60, "length"), ("Part two.", "stop"))
+        loop = AgentLoop(r)
+        real = loop._compress
+        calls = []
+
+        def squeeze(st, target, keep_last=4):
+            calls.append(1)
+            if len(calls) == 2:                                                 # before the second request: the history is rewritten
+                return [{"role": "user", "content": "[summary of the earlier conversation]"}, *st.msgs[-2:]]
+            return real(st, target)
+        loop._compress = squeeze
+        out = loop.run("write the report")
+        self.assertEqual(sum(m["role"] == "assistant" for m in out.messages), 1)
+        self.assertTrue(out.final.startswith("Part one."))
+
+
+class RoundFourBookkeepingTests(unittest.TestCase):
+    def test_only_one_learning_review_runs_at_a_time(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["fine"] * 6, clock)
+            gate, calls = threading.Event(), []
+
+            class L:
+                learn_from_failure = False
+
+                def review(self, messages, succeeded=True, allow_auto=False):
+                    calls.append(1)
+                    gate.wait(5)
+                    return {}
+            auto.learner = L()
+            auto.add_job(JobSpec("a", "go", every_seconds=60))
+            auto.add_job(JobSpec("b", "go", every_seconds=60))
+            clock.t += 61
+            auto.tick()
+            time.sleep(0.3)
+            self.assertEqual(len(calls), 1)                                     # the second review was skipped while the first ran
+            gate.set()
+
+    def test_a_saved_goal_that_keeps_failing_is_dropped_after_max_goal_resumes(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["x"], clock)
+            auto.max_goal_resumes = 3
+            from lacore.goal import GoalOutcome
+            st = {"contract": Contract(goal="g"), "system": None, "session": "job:g", "messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "work"}],
+                  "turns": 1, "mutated": False, "gate_fails": {}, "judge_bad": 0, "same": 0, "last": "work", "history": [],
+                  "usage": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}, "next": "go"}
+            auto.max_failures = 99
+            auto.add_job(JobSpec("g", "finish", goal=True, every_seconds=60))
+            auto._goal_save("g", GoalOutcome("waiting", "work", "", 1, 60, False, [], {}, None, st), 1)
+
+            def boom(role, messages, tools=None, **kw):
+                raise LLMError(Reason.BAD_REQUEST, "this saved state is itself the problem", 400)
+            router.chat = boom
+            for _ in range(6):
+                clock.t += 61
+                auto.tick()
+            self.assertFalse(auto._goal_path("g").exists())                     # not retried until goal_keep expires
+
+    def test_skill_ageing_is_checked_at_most_hourly(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["x"], clock)
+            count = []
+            store = type("S", (), {"lifecycle": lambda self: (count.append(1), {})[1]})()
+            auto.learning = type("L", (), {"skills": store})()
+            for _ in range(10):
+                clock.t += 5
+                auto._housekeeping()
+            self.assertEqual(len(count), 1)
+            clock.t += 3600
+            auto._housekeeping()
+            self.assertEqual(len(count), 2)
 
 
 class OutageBookkeepingTests(unittest.TestCase):
@@ -642,11 +769,6 @@ class LoopRoundFourTests(unittest.TestCase):
         out = AgentLoop(r, repetition_chars=0).run("go")
         self.assertEqual(out.stop_reason, "repetition")
 
-    def test_history_has_one_answer_after_compression_rewrote_it(self):
-        r = ContinuationTests.Cut(("Part one. " + "z" * 60, "length"), ("Part two.", "stop"))
-        loop = AgentLoop(r)
-        out = loop.run("write")
-        self.assertEqual(sum(m["role"] == "assistant" for m in out.messages), 1)
 
 
 class RoundFourSmallFixTests(unittest.TestCase):

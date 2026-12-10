@@ -25,9 +25,16 @@ GOLDEN = Path(__file__).parent / "golden" / "prompt_surface.json"
 SKIP_MODULES = {"lacore.devserver", "lacore.agentbench"}              # test fixtures and task text, not model-facing prompts
 
 
+_CONSTS: dict[str, str] = {}
+
+
 def _text_of(node) -> str:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):      # "A" + "B", or CONSTANT + "B"
+        return _text_of(node.left) + _text_of(node.right)
+    if isinstance(node, ast.Name):
+        return _CONSTS.get(node.id, "")
     if isinstance(node, ast.JoinedStr):                       # an f-string: its fixed parts
         return "".join(v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
     return ""
@@ -38,7 +45,14 @@ def inline_texts(source: str) -> list[str]:
     and the value of a `"content"` key in a dict. Found from the source, so a new notice is caught without anyone remembering
     to turn it into a constant."""
     out = []
-    for node in ast.walk(ast.parse(source)):
+    tree = ast.parse(source)
+    _CONSTS.clear()
+    for node in tree.body:                                   # module-level NAME = "text" constants, so CONSTANT + "..." resolves
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            t = _text_of(node.value)
+            if t:
+                _CONSTS[node.targets[0].id] = t
+    for node in ast.walk(tree):
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_append_user":
             out += [_text_of(a) for a in node.args[1:]]
         elif isinstance(node, ast.Dict):

@@ -191,9 +191,12 @@ class Automation:
         judge_role: the model role that judges whether a goal job is finished.
         outage_delays: seconds before the retry of a run that could not reach the model server (network, timeout,
             overload, rate limit, server error) before any tool ran. Such a run is not the job's failure: it does not
-            count toward max_failures, leaves no failure note for the next run, and other jobs wait for the same
-            delay instead of each trying the dead server. The last delay repeats until the server answers; a person is
-            told once, at the third attempt, and once when it recovers.
+            count toward max_failures and leaves no failure note for the next run. After one job finds the server
+            dead nothing is started for the first delay (one probe, not one per job). The last delay repeats until the
+            server answers. If other jobs got answers in the meantime, a job whose own request keeps failing this way is
+            counted as failing after all. A person is told once per outage (when a job reaches its third attempt) and once
+            when it recovers. A run stopped by the host (run_forever's stop, a cancel token) is "interrupted": not a failure,
+            given back, due at the next tick.
         stream_progress: send the job's model requests as streams so that every piece of generated text is a sign of life;
             then idle_seconds can be set to a minute or two without cutting off a long but healthy generation. Off by default
             (the answer is the same either way; streaming changes how the request is made).
@@ -243,6 +246,7 @@ class Automation:
         self._ledger = SideEffectLedger(self.dir / "ledger.jsonl")
         self._told_unknown: set[str] = set()
         self._learn_busy = threading.Semaphore(1)
+        self._lifecycle_at = -1e12                          # skill ageing is checked at most hourly
         self._outage_told = False                           # one "unreachable" notice per outage, not one per job
         self.seen_path = self.dir / "seen.json"
         self.questions_path, self._qlock = self.dir / "questions.json", threading.Lock()
@@ -560,7 +564,10 @@ class Automation:
                 self._goal_save(spec.id, out, resumes + 1)          # new progress: keep the new state (bounded by max_goal_resumes)
             elif saved is None:
                 self._goal_drop(spec.id)                            # nothing happened and nothing was saved
-            # else: the saved state is untouched and the next slot resumes from it
+            elif not (out.status == "error" and out.error_reason in self._OUTAGE):
+                self._goal_save(spec.id, saved, resumes + 1)        # resume from the same state, but count the attempt (a state that itself
+                #                                                     causes the error must not be retried until goal_keep)
+            # else: an outage: the saved state is untouched and costs no attempt
         else:
             self._goal_drop(spec.id)
         return out.result, out.status, out.reason, fresh
@@ -672,6 +679,8 @@ class Automation:
                 self._remember_failure(spec, note)
                 self._say(spec, f"{spec.id}: stalled", note + ".")
                 return "failed:idle"
+            if res.stop_reason == "cancelled":            # the host stopped (shutdown, user stop): neither a success nor a failure
+                return "interrupted"
             if self._is_outage(res, fresh):              # the model server was down before anything ran: not this job's fault
                 return "unreachable"
             if run is not None:
@@ -786,7 +795,8 @@ class Automation:
         now = self.clock()
         gone: list[str] = []
         store = getattr(getattr(self.learning, "skills", None), "lifecycle", None)
-        if store is not None:
+        if store is not None and now - self._lifecycle_at >= 3600.0:
+            self._lifecycle_at = now
             try:
                 aged = store()                                # skills nobody loaded for weeks age to stale, then archived
                 if aged:
@@ -895,8 +905,16 @@ class Automation:
             if row is None:
                 return
             now = self.clock()
-            if status == "unreachable" and event:               # an event run is retried by its sender, not by the schedule
+            if status == "interrupted" or (status == "unreachable" and event):
+                # An event run is retried by its sender, not by the schedule. An interrupted run is given back: it did not
+                # fail (no failure count, no note for the next run, no skill score) and is due again at the next tick.
                 row["runs"] = max(0, row.get("runs", 1) - 1)
+                if status == "interrupted" and not event:
+                    if row.pop("capped", False):
+                        row["enabled"] = True
+                    if not (row.get("cron") or row.get("every_seconds")):
+                        row["enabled"] = True
+                    row["next_at"] = min(float(row.get("next_at", now)), now)
                 row["inflight"], row["inflight_proc"], row["crashes"] = 0.0, "", 0
                 row["last_status"] = status
                 self._save(data)
