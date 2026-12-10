@@ -6,7 +6,10 @@ What makes this safe to leave on:
   * notes live in two small stores with a hard size cap, so keeping a new one means replacing a weaker one;
   * text that looks like a credential or like an instruction aimed at a model is never stored;
   * nothing is applied by itself unless the host sets auto_apply; the default is a queue for a person;
-  * skills are scored by what happened in the runs that used them, and poor ones are retired (never deleted).
+  * skills are scored by what happened in the runs that used them, and poor ones are retired (never deleted);
+  * LearningContext/LearningRun close the loop for unattended jobs: notes, skills and a memory snapshot go into the
+    prompt, skill outcomes are recorded, and with Reviewer(learn_from_failure=True) a FAILED run may yield at most one
+    "environment" note, which is queued for a person and never applied automatically.
 """
 from __future__ import annotations
 
@@ -153,7 +156,12 @@ def grounded(quote: str, messages: list[dict], min_chars: int = 8, user_only: bo
 class SkillStore:
     """SKILL.md files (readable by SkillLibrary) plus a usage ledger based on outcomes."""
 
-    def __init__(self, root, min_uses: int = 5, min_success: float = 0.5):
+    def __init__(self, root, min_uses: int = 5, min_success: float = 0.5, stale_days: float = 14.0, archive_days: float = 30.0,
+                 clock=time.time):
+        """stale_days / archive_days: a skill nobody loaded for this long is marked "stale" (still offered, flagged) and
+        then "archived" (no longer offered, files kept; restore() brings it back). Pinned skills never age. Outcome-based
+        retirement (min_uses / min_success) is separate and stays as it was. 0 = no ageing."""
+        self.stale_days, self.archive_days, self.clock = stale_days, archive_days, clock
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.min_uses, self.min_success = min_uses, min_success
@@ -185,6 +193,7 @@ class SkillStore:
             old = ledger.get(name, {})
             ledger[name] = {"version": old.get("version", 0) + 1, "uses": 0, "successes": 0, "calls": 0,
                             "state": "active", "pinned": old.get("pinned", False), "why": redact(why)[:300],
+                            "created": self.clock(), "last_used": 0.0,
                             "previous": {k: old.get(k) for k in ("uses", "successes", "calls")} if old else None}
             _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
         return path
@@ -197,12 +206,52 @@ class SkillStore:
             if e is None:
                 return None
             e["uses"] += 1
+            e["last_used"] = self.clock()
+            if e.get("state") == "stale":                  # used again: it is not stale
+                e["state"] = "active"
             e["successes"] += bool(success)
             e["calls"] += max(0, int(calls))
             if not e["pinned"] and e["uses"] >= self.min_uses and e["successes"] / e["uses"] < self.min_success:
                 e["state"] = "retired"
             _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
             return e["state"]
+
+    def lifecycle(self) -> dict[str, str]:
+        """Age the skills by when they were last loaded (or written): active -> stale after stale_days, stale -> archived
+        after archive_days. Returns {name: new state} for the ones that changed. Never deletes: an archived skill keeps its
+        files and `restore` makes it active again. Call it from a housekeeping step; it is cheap."""
+        if not (self.stale_days or self.archive_days):
+            return {}
+        now, changed = self.clock(), {}
+        with self._lock:
+            ledger = self._read()
+            for name, e in ledger.items():
+                if not isinstance(e, dict) or e.get("pinned") or e.get("state") not in ("active", "stale"):
+                    continue
+                ref = float(e.get("last_used") or e.get("created") or 0.0)
+                if not ref:                                 # written before ageing existed: start the clock now
+                    e["created"] = now
+                    continue
+                idle_days = (now - ref) / 86400.0
+                new = e["state"]
+                if self.archive_days and idle_days >= self.archive_days:
+                    new = "archived"
+                elif self.stale_days and idle_days >= self.stale_days and e["state"] == "active":
+                    new = "stale"
+                if new != e["state"]:
+                    e["state"] = changed[name] = new
+            if changed or any(isinstance(e, dict) and e.get("created") == now for e in ledger.values()):
+                _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
+        return changed
+
+    def restore(self, name: str) -> None:
+        """An archived (or stale) skill is offered again; its clock starts now."""
+        with self._lock:
+            ledger = self._read()
+            e = ledger[name]
+            if e.get("state") in ("archived", "stale"):
+                e["state"], e["last_used"] = "active", self.clock()
+            _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
 
     def pin(self, name: str, pinned: bool = True) -> None:
         with self._lock:
@@ -220,7 +269,7 @@ class SkillStore:
         out = []
         for name, e in sorted(self.stats().items()):
             path = self.root / name / "SKILL.md"
-            if e.get("state") == "active" and path.exists():
+            if e.get("state") in ("active", "stale") and path.exists():
                 m = re.search(r"(?m)^description: (.*)$", path.read_text("utf-8"))
                 out.append((name, m.group(1) if m else ""))
         return out
@@ -262,12 +311,23 @@ REVIEW_SYSTEM = (
     '"skills": [{"name": "lower-case-name", "description": "when to use it", "body": "markdown steps", "why": "..."}]}')
 
 
+FAILURE_ADDENDUM = (
+    "\nThis task FAILED. Look only for a lesson that would have prevented the failure next time and that a tool result "
+    "in the transcript proves: a required argument form, a precondition, a path or naming convention of this "
+    "environment. Return at most ONE note with store \"environment\" worded as what to do or avoid, and quote the tool "
+    "result. Do not record outages, timeouts, missing permissions that need a person, or that the task is hard. "
+    "Return no skills. When no tool result explains the failure, return empty lists.")
+
+
 class Reviewer:
     """Run after the answer is delivered (a background thread or an idle job); it never changes that answer."""
 
     def __init__(self, router, notes: Notes | None = None, skills: SkillStore | None = None, role: str = "fast",
                  auto_apply: bool = False, queue_limit: int = 50, min_tool_results_for_skill: int = 2,
-                 queue_path=None):
+                 queue_path=None, learn_from_failure: bool = False):
+        """learn_from_failure: a run that FAILED is also reviewed, for one lesson a tool result proves (FAILURE_ADDENDUM).
+        It costs one model call per failed run and the lesson waits in the queue like any other proposal."""
+        self.learn_from_failure = learn_from_failure
         self.router, self.notes, self.skills, self.role = router, notes, skills, role
         self.auto_apply, self.queue_limit = auto_apply, queue_limit
         self.min_tools = min_tool_results_for_skill
@@ -305,15 +365,20 @@ class Reviewer:
         if self.notes:
             extra = "\n\nExisting notes (replace one by its id instead of adding a near-copy):\n" + "\n".join(
                 f"{n['id']} [{n['store']}] {n['text']}" for n in self.notes.all())
-        res = self.router.chat(self.role, [{"role": "system", "content": REVIEW_SYSTEM},
+        system = REVIEW_SYSTEM + (FAILURE_ADDENDUM if (not succeeded and self.learn_from_failure) else "")
+        res = self.router.chat(self.role, [{"role": "system", "content": system},
                                            {"role": "user", "content": f"<transcript>\n{transcript}\n</transcript>{extra}"}],
                                temperature=0, max_tokens=4096)
         obj = parse_json_object(res.content) or {}
         tool_results = sum(1 for m in messages if m.get("role") == "tool"
                            or content_text(m.get("content")).startswith("<tool_result "))
-        for item in [i for i in obj.get("notes") or [] if isinstance(i, dict)][:5]:
+        failed = not succeeded and self.learn_from_failure
+        for item in [i for i in obj.get("notes") or [] if isinstance(i, dict)][:(1 if failed else 5)]:
             if not self.notes:
                 break
+            if failed and item.get("store") != "environment":
+                out["rejected"].append({"item": item, "reason": "a failure lesson is about the environment, not the user"})
+                continue
             if not grounded(item.get("quote", ""), messages):
                 out["rejected"].append({"item": item, "reason": "the quote is not in any user message or tool result"})
                 continue
@@ -321,7 +386,7 @@ class Reviewer:
             # file proves that the words exist, not that they should steer future conversations
             self._offer({"kind": "note", "store": item.get("store"), "text": item.get("text"),
                          "quote": item.get("quote"), "replace": item.get("replace") or None}, out,
-                        trusted=allow_auto and grounded(item.get("quote", ""), messages, user_only=True))
+                        trusted=allow_auto and not failed and grounded(item.get("quote", ""), messages, user_only=True))
         for item in [i for i in obj.get("skills") or [] if isinstance(i, dict)][:2]:
             if not self.skills:
                 break
@@ -383,3 +448,73 @@ class Reviewer:
         with self._lock:
             self._pending.pop(proposal_id, None)
             self._persist()
+
+
+class LearningRun:
+    """One run's view of what was learned. Take it with LearningContext.begin()."""
+
+    def __init__(self, ctx: "LearningContext"):
+        self._ctx = ctx
+        self.loaded: list[str] = []
+        self._lock = threading.Lock()
+
+    def system(self, base: str | None = None, task: str = "", skills: bool = True) -> str:
+        """`base` plus saved notes, the index of active skills and the notes that match `task`. Stable text first
+        (it caches), what depends on the task last."""
+        c, parts = self._ctx, [base or ""]
+        if c.notes is not None:
+            parts.append(c.notes.prompt_block())
+        if c.skills is not None and skills:
+            parts.append(c.skills.index_block())
+        if c.memory is not None and task:
+            try:
+                parts.append(c.memory.recall(task, c.recall_tokens, c.recall_limit))
+            except Exception:
+                pass                                       # recall is a bonus; the run must not depend on it
+        return "\n\n".join(p for p in parts if p and p.strip())
+
+    def tool(self) -> ToolSpec | None:
+        """load_skill that remembers which skills this run opened, so finish() can score them."""
+        if self._ctx.skills is None:
+            return None
+
+        def seen(name: str) -> None:
+            with self._lock:
+                if name not in self.loaded:
+                    self.loaded.append(name)
+        return self._ctx.skills.tool(on_load=seen)
+
+    def finish(self, ok: bool, calls: int = 0) -> dict[str, str | None]:
+        """Report how the run ended to every skill it loaded. A skill that keeps ending badly is retired and stops
+        being offered (SkillLibrary and SkillStore.index_block both skip it). Returns {skill: state}."""
+        out: dict[str, str | None] = {}
+        if self._ctx.skills is None:
+            return out
+        with self._lock:
+            names = list(self.loaded)
+        for name in names:
+            try:
+                out[name] = self._ctx.skills.record(name, ok, calls)
+            except Exception:
+                out[name] = None
+        return out
+
+
+class LearningContext:
+    """Closes the learning loop: notes and skills a person approved reach the NEXT run, and the outcome of runs that
+    used a skill is written back to its score. Without this, learning only stored things.
+
+        ctx = LearningContext(notes=Notes(p), skills=SkillStore(d), memory=MemoryStore(m))
+        run = ctx.begin()
+        registry.register(run.tool())                       # a per-run load_skill (or use Automation(learning=ctx))
+        res = loop.run(task, system=run.system(base, task))
+        run.finish(res.ok, res.usage.get("calls", 0))
+    """
+
+    def __init__(self, notes: Notes | None = None, skills: SkillStore | None = None, memory=None,
+                 recall_tokens: int = 600, recall_limit: int = 3):
+        self.notes, self.skills, self.memory = notes, skills, memory
+        self.recall_tokens, self.recall_limit = recall_tokens, recall_limit
+
+    def begin(self) -> LearningRun:
+        return LearningRun(self)

@@ -79,7 +79,7 @@ class ProbeTests(unittest.TestCase):
             self.assertNotIn("native_tools", r)
             self.assertNotIn("vision", r)
         dead = ChatClient("http://127.0.0.1:1/v1", max_retries=0, sleep=lambda s: None)
-        self.assertEqual(probe_model(dead, "m", timeout=2)["error"], "network")
+        self.assertIn(probe_model(dead, "m", timeout=2)["error"], ("network", "timeout"))   # Windows retries a refused connect until the timeout
 
     def test_catalog_skip_and_lock_roundtrip(self):
         self.stub.responder = ok_reply

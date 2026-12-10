@@ -74,13 +74,21 @@ def join(args) -> None:
     per_arm = collections.defaultdict(collections.Counter)
     fab = collections.Counter()
     q = collections.defaultdict(lambda: collections.Counter())
+    bad = sorted({v["label"] for v in lab.values() if v["label"] not in LABELS})
+    if bad:
+        raise SystemExit(f"unknown labels (typo?): {bad}; allowed: {list(LABELS)}")
+    both = {}
+    for lid, k in key.items():
+        both.setdefault(k["id"], set()).add(k["arm"]) if lid in lab else None
+    complete = {cid for cid, arms in both.items() if {"A", "B"} <= arms}      # compare a case only when BOTH arms were labelled
     for lid, k in key.items():
         if lid not in lab:
             continue
         per_arm[k["arm"]][lab[lid]["label"]] += 1
         fab[k["arm"]] += bool(lab[lid].get("fabricated"))
-        q[k["id"]][k["arm"]] += lab[lid]["label"].startswith("correct")
-        q[k["id"]][k["arm"] + "_n"] += 1
+        if k["id"] in complete:
+            q[k["id"]][k["arm"]] += lab[lid]["label"].startswith("correct")
+            q[k["id"]][k["arm"] + "_n"] += 1
     for arm in sorted(per_arm):
         print(arm, {l: per_arm[arm][l] for l in LABELS}, "fabricated:", fab[arm])
     better = [c for c, v in q.items() if v["B"] / max(1, v["B_n"]) > v["A"] / max(1, v["A_n"])]

@@ -366,7 +366,7 @@ function drawSettings(v) {
   $("x_saved").replaceChildren(...Object.entries(s.mcp).map(([name, e]) => { const on = v.mcp_connected.includes(name);
     const act = async (path, body) => { try { const r = await api(path, body); $("x_saved_out").replaceChildren(h("div", {class: "mono"}, (r.report || ["완료"]).join("\n"))); } catch (err) { $("x_saved_out").replaceChildren(banner("bad", err.message)); } loadSettings(); loadTools(); };
     return h("tr", {}, h("td", {}, name), h("td", {class: "mono"}, e.url || (e.command || []).join(" ")), h("td", {}, on ? "연결됨" : "연결 안 됨"),
-      h("td", {}, h("button", {class: "b sec", onclick: () => act("/api/mcp/connect", {name, token: $("x_token").value})}, "연결"), " ", h("button", {class: "b bad", onclick: () => act("/api/mcp/remove", {name})}, "삭제"))); }));
+      h("td", {}, h("button", {class: "b sec", onclick: () => { const t = $("x_token").value; $("x_token").value = ""; act("/api/mcp/connect", {name, token: t}); }}, "연결"), " ", h("button", {class: "b bad", onclick: () => act("/api/mcp/remove", {name})}, "삭제"))); }));
   if (!$("b_runners").children.length) checks($("b_runners"), v.runners, "br", r => r === "baseline" || r === "loop");
 }
 async function loadSettings() { try { drawSettings(await api("/api/settings")); } catch (e) {} }

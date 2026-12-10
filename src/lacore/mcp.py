@@ -499,10 +499,13 @@ def make_transport(cfg: ServerConfig):
 class MCPManager:
     """Connects servers, filters tools, registers them into a ToolRegistry."""
 
-    def __init__(self, registry: ToolRegistry, pin_path=None, pin_key: bytes | None = None):
-        """pin_path + pin_key: keep the baseline of every tool a server offered (see refresh) in a signed file, so a
+    def __init__(self, registry: ToolRegistry, pin_path=None, pin_key: bytes | None = None, ranker=None):
+        """ranker: an optional semantic.SemanticRanker. mcp_search_tools then also finds tools by meaning (a Korean
+        intent for an English description); without it, or when embedding fails, search is word matching as before.
+        pin_path + pin_key: keep the baseline of every tool a server offered (see refresh) in a signed file, so a
         restart does not forget it. Without them the baseline lives in memory only."""
         self.registry = registry
+        self.ranker = ranker
         self.pin_path, self.pin_key = pin_path, pin_key
         self.clients: dict[str, MCPClient] = {}
         self.report: list[str] = []                         # human-readable registered/skipped log
@@ -742,8 +745,18 @@ class MCPManager:
                 if score:
                     scored.append((score, s))
             scored.sort(key=lambda x: -x[0])
+            ranked = [s for _, s in scored]
+            if self.ranker is not None and cat:
+                lex = {s.name: float(sc) for sc, s in scored}
+                try:
+                    sem = self.ranker.rank(query, [(s.name, f"{s.name}: {s.description}") for s in list(cat.values())],
+                                           lex, limit=max(1, min(limit, 10)))
+                except Exception:
+                    sem = None                                   # semantic search is a bonus; word matching still answers
+                if sem is not None:
+                    ranked = [cat[k] for k, _ in sem if k in cat]
             out = [f"{s.name}: {s.description}\nschema: {json.dumps(s.parameters, ensure_ascii=False)}"
-                   for _, s in scored[:max(1, min(limit, 10))]]
+                   for s in ranked[:max(1, min(limit, 10))]]
             return "\n\n".join(out) or "no matching tools"
 
         def call(name: str, arguments: dict | None = None) -> str:

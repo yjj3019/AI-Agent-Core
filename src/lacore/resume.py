@@ -106,15 +106,18 @@ def _scrub(state: dict) -> dict:
             if isinstance(a, str):
                 try:
                     fn["arguments"] = json.dumps(_walk(json.loads(a)), ensure_ascii=False)
-                except ValueError:
+                except (ValueError, RecursionError):                 # not JSON, or nested deeper than can be walked
                     fn["arguments"] = redact(a)
             calls.append({**tc, "function": fn} if isinstance(tc, dict) else tc)
         if calls:
             out["tool_calls"] = calls
         return out
     rest = {k: v for k, v in state.items() if k != "messages"}
-    return {**json.loads(redact(json.dumps(rest, ensure_ascii=False, default=str))),
-            "messages": [msg(m) for m in state.get("messages", [])]}
+    try:
+        clean_rest = _walk(json.loads(json.dumps(rest, ensure_ascii=False, default=str)))   # by value: strings stay valid JSON
+    except RecursionError:
+        clean_rest = {"redacted": "state nested too deeply to scrub"}
+    return {**clean_rest, "messages": [msg(m) for m in state.get("messages", [])]}
 
 
 class CheckpointStore:
@@ -145,7 +148,7 @@ class CheckpointStore:
         """`step` is informational (the loop iteration); rows are numbered by a per-run sequence.
         True when written. A failure follows on_error: raise, or record in last_error and return False."""
         try:
-            text = json.dumps(_scrub(state), ensure_ascii=False, default=str)
+            text = json.dumps(_scrub(state), ensure_ascii=False, default=str).encode("utf-8", "replace").decode("utf-8")   # a lone surrogate must not lose the checkpoint
             with self._lock, self._conn() as c:
                 # the row number is a per-run sequence, NOT the loop iteration: a resumed run starts its own
                 # iteration count at 1 and must never overwrite or be pruned below the rows it continues from

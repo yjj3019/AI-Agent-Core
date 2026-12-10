@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sys
 import threading
 import time
@@ -25,23 +24,37 @@ from .memory import _atomic_write, _lock_for
 from .redact import redact
 
 SILENT = "NO_REPLY"
-_SILENT_EDGE = re.compile(r"^[\s*_`>#<\[\]/-]*(?:NO_REPLY|HEARTBEAT_OK)[\s*_`.!<\[\]/-]*|[\s*_`>(\[-]*(?:NO_REPLY|HEARTBEAT_OK)[\s*_`.!)\]-]*$")
 HEARTBEAT_PROMPT = (
     "Scheduled check. Look at what you were asked to watch, using your tools. Report only something the user would "
     "want to be interrupted for: new, important and supported by what you just saw. Do not repeat an earlier report. "
     f"If there is nothing, reply exactly {SILENT}.")
 
 
+_SEPARATORS = " " + chr(9) + chr(10) + chr(13) + "*_`>#<[]()/-.!"
+_TOKENS = (SILENT, "HEARTBEAT_OK")
+_ACKS = {"ok", "okay", "ack", "done", "none", "nothing", "nothing new", "all good", "all clear", "no change", "fine", "확인", "확인함", "확인했습니다", "알겠음", "이상 없음", "변경 없음", "특이사항 없음"}
+
+
 def silent(reply: str, ack_chars: int = 12) -> bool:
-    """True when the reply means "nothing to say": the token, optionally with a very short acknowledgement."""
+    """True when the reply means "nothing to say": the token, optionally with a plain acknowledgement from a short fixed
+    list ("ok", "nothing new"). Any other word next to the token may be a warning ("NO_REPLY 서버 다운"), and a wrongly
+    delivered message costs less than a lost alarm. Linear time: no regex runs over the (possibly huge) reply."""
     text = (reply or "").strip()
     if not text:
         return True
-    rest, n = _SILENT_EDGE.subn("", text)
-    rest = rest.strip()
-    # Only a very short acknowledgement may sit next to the token. Anything longer, or with "!" or digits in it,
-    # might be a warning ("NO_REPLY - db01 is down"), and a wrongly delivered message costs less than a lost alarm.
-    return n > 0 and len(rest) <= ack_chars and len(rest.split()) <= 2 and not re.search(r"[0-9!]", rest)
+    core = text.strip(_SEPARATORS)
+    for tok in _TOKENS:
+        if core == tok:
+            return True
+        if core.startswith(tok):
+            rest = core[len(tok):]
+        elif core.endswith(tok):
+            rest = core[:-len(tok)]
+        else:
+            continue
+        rest = " ".join(rest.strip(_SEPARATORS).split()).casefold()
+        return len(rest) <= ack_chars and rest in _ACKS
+    return False
 
 
 def in_quiet_hours(now: float, start: str, end: str, utc_offset_minutes: int = 540) -> bool:
@@ -76,7 +89,15 @@ class Scheduler:
                  deliver: Callable[[str, str], None] | None = None):
         self.path, self.clock = Path(state_path), clock
         self.max_failures, self.min_interval = max_failures, min_interval
+        if quiet is not None:
+            if not (isinstance(quiet, (tuple, list)) and len(quiet) == 2 and all(isinstance(q, str) for q in quiet)):
+                raise ValueError('quiet is ("HH:MM", "HH:MM")')
+            for q in quiet:
+                h, _, m = q.partition(":")
+                if not (h.isdigit() and m.isdigit() and 0 <= int(h) < 24 and 0 <= int(m) < 60):
+                    raise ValueError('quiet is ("HH:MM", "HH:MM")')
         self.quiet, self.offset, self.deliver = quiet, utc_offset_minutes, deliver
+        self._deliver_fails, self._deliver_after = 0, 0.0
         self._fns: dict[str, Callable[[], "str | None"]] = {}
         self._running: set[str] = set()
         self._lock = _lock_for(self.path)
@@ -93,18 +114,28 @@ class Scheduler:
 
     def add(self, job_id: str, fn: Callable[[], "str | None"], *, every: float = 0.0, at: float | None = None,
             max_runs: int = 0, note: str = "") -> None:
-        """Register a job. Calling again after a restart keeps its saved schedule and counters."""
-        if every and every < self.min_interval:
+        """Register a job. Calling again after a restart keeps its saved schedule and counters. A one-shot that already
+        ran is scheduled again when add() gives it a different at=; pass a fixed at= to keep it done across restarts."""
+        if every and (every != every or every < self.min_interval):          # NaN is not an interval
             raise ValueError(f"the shortest interval is {self.min_interval:g} seconds")
+        if at is not None and at != at:
+            raise ValueError("at must be a number")
         if not every and at is None:
             raise ValueError("give every= or at=")
         self._fns[job_id] = fn
         with self._lock:
             data = self._load()
             old = data["jobs"].get(job_id)
-            if old is None or old.get("every_seconds") != every:
+            new_one_shot = (not every and at is not None and old is not None and not old.get("enabled", True)
+                            and old.get("next_at") != at)         # only a FINISHED one-shot is re-armed by a new time
+            if old is None or old.get("every_seconds") != every or new_one_shot:   # a one-shot re-added with a new time is new work
                 data["jobs"][job_id] = asdict(Job(job_id, every, at if at is not None else self.clock() + every,
                                                   max_runs if every else 1, note=note))
+                self._save(data)
+            elif every and old.get("max_runs") != max_runs:                         # a changed run limit takes effect
+                old["max_runs"] = max_runs
+                if not old.get("enabled", True) and (not max_runs or old.get("runs", 0) < max_runs):
+                    old["enabled"], old["failures"] = True, 0
                 self._save(data)
 
     def set_enabled(self, job_id: str, enabled: bool) -> None:
@@ -191,24 +222,35 @@ class Scheduler:
             self._save(data)
 
     def _release(self, now: float) -> list[tuple[str, str]]:
-        messages: list[tuple[str, str]] = []
-        if not (self.quiet and in_quiet_hours(now, *self.quiet, utc_offset_minutes=self.offset)):
-            with self._lock:
-                data = self._load()
-                messages = [tuple(m) for m in data["held"]]
-                if messages:
-                    data["held"] = []
+        """Deliver held messages. Returns only what was delivered. A delivery that fails stops the round and the next
+        attempt waits (1 min, doubling, at most an hour): a sink that is down is not called for every message every tick."""
+        delivered: list[tuple[str, str]] = []
+        if self.quiet and in_quiet_hours(now, *self.quiet, utc_offset_minutes=self.offset):
+            return delivered
+        if self.deliver and now < self._deliver_after:
+            return delivered
+        with self._lock:
+            data = self._load()
+            messages = [tuple(m) for m in data["held"]]
+            if messages:
+                data["held"] = []
+                self._save(data)
+        if not self.deliver:
+            return messages
+        for i, (jid, text) in enumerate(messages):
+            try:
+                self.deliver(jid, text)
+            except Exception:
+                self._deliver_fails += 1
+                self._deliver_after = now + min(3600.0, 60.0 * 2 ** (self._deliver_fails - 1))
+                with self._lock:                          # keep this one and everything after it, in order
+                    data = self._load()
+                    data["held"] = [list(m) for m in messages[i:]] + data["held"]
                     self._save(data)
-            for jid, text in messages:
-                if self.deliver:
-                    try:
-                        self.deliver(jid, text)
-                    except Exception:
-                        with self._lock:                  # keep what could not be delivered
-                            data = self._load()
-                            data["held"].append([jid, text])
-                            self._save(data)
-        return messages
+                return delivered
+            delivered.append((jid, text))
+        self._deliver_fails = 0
+        return delivered
 
     def run_forever(self, stop: threading.Event, interval: float = 5.0,
                     on_error: Callable[[BaseException], None] | None = None) -> None:
@@ -268,9 +310,10 @@ class Suggestions:
         """False when already suggested (even if declined) or when the queue is full."""
         with self._lock:
             rows = self._load()
+            key = key[:120]                          # stored and compared in the same form, or a long key is offered twice
             if any(r["key"] == key for r in rows) or sum(r["state"] == "pending" for r in rows) >= self.max_pending:
                 return False
-            rows.append({"key": key[:120], "title": redact(title)[:200], "detail": redact(detail)[:1000], "state": "pending"})
+            rows.append({"key": key, "title": redact(title)[:200], "detail": redact(detail)[:1000], "state": "pending"})
             self.path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write(self.path, json.dumps(rows, ensure_ascii=False, indent=1))
             return True
@@ -282,7 +325,9 @@ class Suggestions:
     def decide(self, key: str, accept: bool) -> dict:
         with self._lock:
             rows = self._load()
-            row = next(r for r in rows if r["key"] == key and r["state"] == "pending")
+            row = next((r for r in rows if r["key"] == key[:120] and r["state"] == "pending"), None)
+            if row is None:
+                raise KeyError(key)
             row["state"] = "accepted" if accept else "declined"
             _atomic_write(self.path, json.dumps(rows, ensure_ascii=False, indent=1))
             return row

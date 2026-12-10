@@ -18,6 +18,7 @@ ap.add_argument("--repeats", type=int, default=2)
 ap.add_argument("--role", default="general")
 ap.add_argument("--timeout", type=int, default=300)
 a = ap.parse_args()
+os.makedirs(a.out, exist_ok=True)
 
 corpus = {}
 for p in a.corpus:
@@ -46,6 +47,8 @@ for case in bench.load_cases([a.cases]):
         except Exception as e:
             row = dict(id=case.id, rep=rep, error=type(e).__name__)
         rows.append(row)
+        with open(os.path.join(a.out, "partial.jsonl"), "a", encoding="utf-8") as _p:   # an interrupted run keeps what it measured
+            _p.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(row["id"], rep, row.get("passed"), row.get("error", ""), flush=True)
 json.dump(dict(role=a.role, repeats=a.repeats, records=rows), open(os.path.join(a.out, "grounded.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 json.dump(answers, open(os.path.join(a.out, "grounded_answers.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)

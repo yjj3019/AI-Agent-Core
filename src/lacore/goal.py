@@ -32,6 +32,9 @@ from .policy import PolicyGate
 from .tools import ToolRegistry
 
 _ZERO = ("prompt_tokens", "completion_tokens", "calls")
+_EARLY = {"max_iterations": "Note: your last turn ran out of steps before you finished. Do the most important remaining step first and keep each turn short.",
+          "truncated": "Note: your last reply was cut off by the length limit. Write shorter replies and split the work.",
+          "empty": "Note: your last reply was empty. Answer with what you did or what you need."}
 
 
 @dataclass
@@ -329,6 +332,39 @@ class GoalOutcome:
     pending: RunResult | None = None                        # set when status == needs_approval
     state: dict = field(default_factory=dict, repr=False)   # pass back to GoalLoop.continue_()
 
+    def dump(self) -> dict:
+        """A JSON-serializable copy, so a goal that stopped (waiting, out of turns) can outlive a restart. A goal that is
+        waiting for an approval cannot be dumped: its pending run holds a live conversation state."""
+        if self.status == "needs_approval" or self.pending is not None:
+            raise ValueError("a goal waiting for approval cannot be saved; decide first")
+        import dataclasses
+        st = dict(self.state)
+        c = st.get("contract")
+        if isinstance(c, Contract):
+            st["contract"] = dataclasses.asdict(c)
+        return {"status": self.status, "final": self.final, "reason": self.reason, "turns": self.turns,
+                "wait_seconds": self.wait_seconds, "mutated": self.mutated, "history": self.history,
+                "usage": self.usage, "state": st}
+
+    @classmethod
+    def load(cls, data: dict) -> "GoalOutcome":
+        """The inverse of dump(). Raises ValueError for anything that is not a dumped goal."""
+        try:
+            st = dict(data["state"])
+            c = st["contract"]
+            if isinstance(c, dict):
+                st["contract"] = Contract(goal=str(c["goal"]), outcome=str(c.get("outcome", "")),
+                                          verification=str(c.get("verification", "")),
+                                          constraints=tuple(str(x) for x in c.get("constraints", ())),
+                                          stop_when=str(c.get("stop_when", "")))
+            if not isinstance(st.get("messages"), list) or not isinstance(st.get("usage"), dict):
+                raise ValueError("malformed state")
+            return cls(str(data["status"]), str(data.get("final", "")), str(data.get("reason", "")), int(data.get("turns", 0)),
+                       int(data.get("wait_seconds", 0)), bool(data.get("mutated", False)), list(data.get("history", [])),
+                       dict(data.get("usage", {})), None, st)
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise ValueError(f"not a saved goal: {type(e).__name__}") from None
+
     @property
     def result(self) -> RunResult:
         return RunResult(self.final, self.state.get("messages", []), self.turns,
@@ -340,7 +376,10 @@ class GoalLoop:
                  role: str = "general", judge_role: str = "reasoning", gates: Sequence[Gate] = (), max_turns: int = 20,
                  gate_retries: int = 3, judge_failures: int = 3, stall_turns: int = 2,
                  on_turn: Callable[[dict], None] | None = None, gate_budgets: dict[str, int] | None = None,
-                 **loop_kwargs):
+                 plan=None, **loop_kwargs):
+        """plan: an optional context.PlanBoard. The agent gets an update_plan tool for this goal only (the host's
+        registry is not changed) and every continuation lists the steps still open, so a long goal keeps its shape."""
+        self.plan = plan
         self.router, self.registry, self.policy = router, registry or ToolRegistry(), gate or PolicyGate()
         self.role, self.judge_role = role, judge_role
         self.gates, self.max_turns = list(gates), max(1, max_turns)
@@ -353,7 +392,8 @@ class GoalLoop:
         self.gate_budgets = None if gate_budgets is None else {str(k): max(0, int(v)) for k, v in gate_budgets.items()}
 
     def _loop(self) -> AgentLoop:
-        return AgentLoop(self.router, self.registry, self.policy, role=self.role, **self.loop_kwargs)
+        reg = self.registry.derive(self.plan.tool()) if self.plan is not None else self.registry
+        return AgentLoop(self.router, reg, self.policy, role=self.role, **self.loop_kwargs)
 
     def run(self, contract: Contract, system: str | None = None, session_id: str = "goal", cancel=None,
             limits: RunBudget | None = None) -> GoalOutcome:
@@ -413,7 +453,7 @@ class GoalLoop:
             state["mutated"] = state["mutated"] or r.mutated
             if r.stop_reason == "needs_approval":
                 return out("needs_approval", r.final, "a tool call needs approval", pending=r)
-            if r.stop_reason in ("cancelled", "budget", "error", "strikes", "tool_failures", "tool_repeat"):
+            if r.stop_reason in ("cancelled", "budget", "error", "strikes", "tool_failures", "tool_repeat", "tool_cycle", "repetition"):
                 return out(r.stop_reason, state["last"] or r.final, r.final)
             answer = r.final
             state["same"] = state["same"] + 1 if answer.strip() == state["last"].strip() else 0
@@ -473,6 +513,13 @@ class GoalLoop:
                 return self._record(state, out, "stalled", answer, "the same report came back repeatedly", verdict)
             self._record(state, None, "", answer, reason, verdict)
             state["next"] = self._continuation(c, reason)
+            if self.plan is not None:
+                open_steps = self.plan.open_text(state["session"])
+                if open_steps:
+                    state["next"] += chr(10) + open_steps
+            early = _EARLY.get(r.stop_reason)
+            if early:                                  # the inner run was cut short: say why, so the next turn changes tactics
+                state["next"] += "\n" + early
             if state["mutated"]:
                 state["next"] += "\nSome changes were already made. Check the current state before repeating any action."
             r = None

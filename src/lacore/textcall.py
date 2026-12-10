@@ -87,8 +87,10 @@ def extract_text_tool_calls(content: str, tagged_only: bool = False) -> list[dic
     blobs: list[str] = []
     if tags:
         tail = content[tags[-1].end():].strip()
-        if tail and len(tail) <= 300 and content.count("```", 0, tags[-1].start()) % 2 == 0:
-            # a real call followed by a little chatter: ask the model to resend it cleanly (a strike, not "done")
+        opens_message = not content[:tags[0].start()].strip()
+        if tail and (len(tail) <= 300 or opens_message) and content.count("```", 0, tags[-1].start()) % 2 == 0:
+            # a real call followed by chatter: ask the model to resend it cleanly (a strike, not "done"). A message that
+            # BEGINS with the call is a call however long the explanation after it: unattended, "done" would mean no work.
             return [{"id": "text_call_0", "type": "function", "function": {"name": INVALID_CALL, "arguments": "{}"}}]
         keep, nxt = [], len(content)
         for m in reversed(tags):                    # a contiguous run of blocks that ends the message

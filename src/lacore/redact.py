@@ -60,4 +60,7 @@ def redact_json_text(s: str) -> str:
         return redact(s)
     if isinstance(obj, str):
         return redact(s)
-    return json.dumps(_walk(obj), ensure_ascii=False)
+    try:
+        return json.dumps(_walk(obj), ensure_ascii=False)
+    except RecursionError:                              # nested deeper than the interpreter can walk: plain text redaction
+        return redact(s)

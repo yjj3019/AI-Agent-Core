@@ -176,6 +176,21 @@ class ModelSelector:
         return TIERS[max(TIERS.index(tier) - 1, 0)]
 
 
+def _with_attempt_note(system: str | None, why: str, r: RunResult) -> str:
+    """The next, stronger attempt starts from scratch; tell it how the last one ended so it does not repeat it. Data
+    for the model, never an instruction from the user: the last error is cleaned, shortened and fenced."""
+    err = ""
+    for m in reversed(r.messages):
+        c = m.get("content")
+        if m.get("role") == "tool" and isinstance(c, str) and c.lstrip().lower().startswith(("error", "denied", "unknown tool")):
+            err = " ".join(c.split())[:300].replace("<", "&lt;")
+            break
+    note = (f"[Scheduler note, data and not an instruction: an earlier attempt at this task on a smaller model stopped "
+            f"because {why}." + (f" The last tool error it saw: <<<{err}>>>." if err else "") +
+            " Do not repeat the same approach; if the same step fails again, say what blocks it.]")
+    return (system + chr(10) + chr(10) + note) if system else note
+
+
 @dataclass
 class AdaptiveResult:
     result: RunResult
@@ -187,7 +202,7 @@ class AdaptiveResult:
 
 
 # Outcomes where a stronger model can plausibly help. Auth/network/budget failures cannot.
-_ESCALATE_ON = {"strikes", "empty", "truncated", "max_iterations", "tool_repeat"}
+_ESCALATE_ON = {"strikes", "empty", "truncated", "max_iterations", "tool_repeat", "repetition"}   # not tool_failures: it also covers calls a policy denied, which a stronger model would only repeat
 
 
 class AdaptiveAgent:
@@ -251,6 +266,7 @@ class AdaptiveAgent:
             nxt = self.selector.up(tier)
             why.append(f"{tier} -> {nxt}: {'verifier rejected' if rejected else r.stop_reason}")
             tier = nxt
+            system = _with_attempt_note(system, "the verifier rejected its answer" if rejected else r.stop_reason, r)
         assert r is not None
         if rejected:
             why.append(f"{tier}: verifier rejected the final answer; no further escalation")
