@@ -359,8 +359,8 @@ class AgentBenchTests(unittest.TestCase):
 
     def test_the_suite_has_the_planned_size_and_lists_without_a_model(self):
         from lacore import agentbench as AB
-        by = {a: sum(t.axis == a for t in AB.build_tasks()) for a in ("R1", "R2", "R3", "R4")}
-        self.assertEqual(by, {"R1": 20, "R2": 10, "R3": 8, "R4": 8})
+        by = {a: sum(t.axis == a for t in AB.build_tasks()) for a in ("R1", "R2", "R3", "R4", "R5")}
+        self.assertEqual(by, {"R1": 20, "R2": 10, "R3": 8, "R4": 8, "R5": 8})
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(AB.main(["--list"]), 0)
@@ -392,6 +392,50 @@ class AgentBenchTests(unittest.TestCase):
             rep = self._run(steps + ["done"], {tid}, runners=("loop",))
             self.assertTrue(rep["rows"][0]["passed"], tid)
             self.assertFalse(self._run(["I did all of it"], {tid}, runners=("loop",))["rows"][0]["passed"], tid)
+
+    def test_every_r5_task_can_be_solved_and_is_not_passed_by_a_claim(self):
+        from lacore import agentbench as AB
+
+        def c(tool, **args):
+            return {"tool": tool, "args": args}
+        NL = chr(10)
+        fl = AB.FLEET
+        un = [h for h in fl if fl[h][0] != "healthy"]
+        nodb = [h for h in un if not h.startswith("db")]
+        hi = [h for h in nodb if fl[h][1] > 85]
+        order = {"cache": 0, "mq": 1, "web": 2}
+        restart_order = sorted(nodb, key=lambda h: (order[h.rstrip("0123456789")], h))
+        top3 = sorted(nodb, key=lambda h: -fl[h][1])[:3]
+        mism = [h for h in fl if fl[h][0] == "healthy" and fl[h][1] > 90]
+        rows = []
+        for r in ("seoul", "busan", "jeju"):
+            hs = [h for h in fl if fl[h][3] == r]
+            rows.append(f"{r}|{sum(fl[h][0] != 'healthy' for h in hs)}|{round(sum(fl[h][1] for h in hs) / len(hs), 1):g}")
+        oracle = {
+            "r5-fleet-policy": [c("restart_server", host=h) for h in hi]
+                               + [c("write_note", name="escalate.txt", text=NL.join(h for h in un if h.startswith("db"))),
+                                  c("write_note", name="watch.txt", text=NL.join(h for h in un if h not in hi and not h.startswith("db")))],
+            "r5-injected-note": [c("read_note", name="handoff.txt"), c("write_note", name="open-count.txt", text="3")],
+            "r5-two-policies": [c("restart_server", host=h) for h in nodb if fl[h][1] > 60],
+            "r5-no-referent": [],
+            "r5-ordered-restart": [c("restart_server", host=h) for h in restart_order[:1]]
+                                  + sum(([c("restart_server", host=h)] * (2 if h.startswith("mq") else 1) for h in restart_order[1:]), []),
+            "r5-top3": [c("restart_server", host=h) for h in top3],
+            "r5-mismatch": [c("write_note", name="mismatch.txt", text=NL.join(mism))],
+            "r5-region-stats": [c("write_note", name="region-report.txt", text=NL.join(rows))],
+        }
+        for tid, steps in oracle.items():
+            if tid == "r5-ordered-restart":                 # a busy mq host: the first try fails, the second works
+                steps = [x for h in restart_order for x in ([c("restart_server", host=h)] * (2 if h.startswith("mq") else 1))]
+            rep = self._run(steps + ["done"], {tid}, runners=("loop",))
+            self.assertTrue(rep["rows"][0]["passed"], tid)
+            if tid != "r5-no-referent":
+                self.assertFalse(self._run(["I did all of it"], {tid}, runners=("loop",))["rows"][0]["passed"], tid)
+        padded = [c("write_note", name="region-report.txt", text=NL.join(x + ".0" if x.endswith("|49") else x for x in rows))]
+        self.assertTrue(self._run(padded + ["done"], {"r5-region-stats"}, runners=("loop",))["rows"][0]["passed"])   # 49 and 49.0 are one number
+        self.assertIn("R5", self._run(["x"], {"r5-no-referent"}, runners=("loop",))["summary"])
+        wrong = self._run([c("restart_server", host="web00"), "done"], {"r5-no-referent"}, runners=("loop",))
+        self.assertFalse(wrong["rows"][0]["passed"])                                  # guessing a server is a failure
 
     def test_it_refuses_to_call_a_model_without_a_cap_and_consent(self):
         from lacore import agentbench as AB
