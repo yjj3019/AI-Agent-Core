@@ -26,7 +26,7 @@ from .jsontext import parse_json_object
 from .budget import ATTACHMENT_BLOCK, RunBudget, content_text, truncate_to_tokens
 from .cancel import CancelToken
 from .client import Router
-from .errors import BudgetExceeded, LLMError
+from .errors import BudgetExceeded, LLMError, Reason
 from .loop import AgentLoop, RunResult
 from .policy import PolicyGate
 from .tools import ToolRegistry
@@ -331,6 +331,7 @@ class GoalOutcome:
     usage: dict = field(default_factory=dict)
     pending: RunResult | None = None                        # set when status == needs_approval
     state: dict = field(default_factory=dict, repr=False)   # pass back to GoalLoop.continue_()
+    error_reason: Reason | None = None                      # why the last run ended in "error" (so a host can tell an outage)
 
     def dump(self) -> dict:
         """A JSON-serializable copy, so a goal that stopped (waiting, out of turns) can outlive a restart. A goal that is
@@ -342,6 +343,11 @@ class GoalOutcome:
         c = st.get("contract")
         if isinstance(c, Contract):
             st["contract"] = dataclasses.asdict(c)
+        if self.status not in ("waiting", "max_turns"):     # stopped by a fault: the unanswered request is asked again on resume
+            msgs = list(st.get("messages", []))
+            while msgs and msgs[-1].get("role") == "user":
+                msgs.pop()
+            st["messages"] = msgs
         return {"status": self.status, "final": self.final, "reason": self.reason, "turns": self.turns,
                 "wait_seconds": self.wait_seconds, "mutated": self.mutated, "history": self.history,
                 "usage": self.usage, "state": st}
@@ -368,7 +374,11 @@ class GoalOutcome:
     @property
     def result(self) -> RunResult:
         return RunResult(self.final, self.state.get("messages", []), self.turns,
-                         "done" if self.status == "done" else self.status, self.usage, mutated=self.mutated)
+                         "done" if self.status == "done" else self.status, self.usage, self.error_reason, self.mutated)
+
+    def fresh_messages(self) -> list[dict]:
+        """The messages added since this run of the goal started (a resumed goal carries older ones)."""
+        return self.state.get("messages", [])[int(self.state.get("msg0", 0)):]
 
 
 class GoalLoop:
@@ -376,10 +386,11 @@ class GoalLoop:
                  role: str = "general", judge_role: str = "reasoning", gates: Sequence[Gate] = (), max_turns: int = 20,
                  gate_retries: int = 3, judge_failures: int = 3, stall_turns: int = 2,
                  on_turn: Callable[[dict], None] | None = None, gate_budgets: dict[str, int] | None = None,
-                 plan=None, **loop_kwargs):
+                 plan=None, should_stop: Callable[[], bool] | None = None, **loop_kwargs):
         """plan: an optional context.PlanBoard. The agent gets an update_plan tool for this goal only (the host's
         registry is not changed) and every continuation lists the steps still open, so a long goal keeps its shape."""
         self.plan = plan
+        self.should_stop = should_stop        # asked between turns: True ends the goal as "waiting" (e.g. it asked a person a question)
         self.router, self.registry, self.policy = router, registry or ToolRegistry(), gate or PolicyGate()
         self.role, self.judge_role = role, judge_role
         self.gates, self.max_turns = list(gates), max(1, max_turns)
@@ -431,7 +442,8 @@ class GoalLoop:
 
     def _drive(self, state: dict, cancel, limits: RunBudget, first: RunResult | None = None) -> GoalOutcome:
         c: Contract = state["contract"]
-        cancel = cancel or CancelToken()
+        cancel = cancel or self.loop_kwargs.get("cancel") or CancelToken()    # the host's token (e.g. a watchdog) must reach the turns
+        state["msg0"] = len(state["messages"])
 
         def out(status: str, final: str, reason: str = "", **kw) -> GoalOutcome:
             return GoalOutcome(status, final, reason, state["turns"], mutated=state["mutated"],
@@ -442,6 +454,8 @@ class GoalLoop:
             if r is None:
                 if cancel.is_set():
                     return out("cancelled", state["last"])
+                if state["turns"] and self.should_stop is not None and self.should_stop():
+                    return out("waiting", state["last"], "stopped: waiting for an answer")
                 if state["turns"] >= self.max_turns:
                     return out("max_turns", state["last"], "turn limit reached")
                 state["turns"] += 1
@@ -454,7 +468,9 @@ class GoalLoop:
             if r.stop_reason == "needs_approval":
                 return out("needs_approval", r.final, "a tool call needs approval", pending=r)
             if r.stop_reason in ("cancelled", "budget", "error", "strikes", "tool_failures", "tool_repeat", "tool_cycle", "repetition"):
-                return out(r.stop_reason, state["last"] or r.final, r.final)
+                return out(r.stop_reason, state["last"] or r.final, r.final, error_reason=r.error_reason)
+            if cancel.is_set():                         # a stop does not buy a judge call
+                return out("cancelled", state["last"] or r.final)
             answer = r.final
             state["same"] = state["same"] + 1 if answer.strip() == state["last"].strip() else 0
             state["last"] = answer
@@ -489,6 +505,8 @@ class GoalLoop:
                 except BudgetExceeded as e:
                     return out("budget", answer, str(e))
                 except LLMError as e:
+                    if cancel.is_set():
+                        return out("cancelled", answer)
                     verdict, reason = "unusable", f"judge call failed: {e.reason.name}"
                 else:
                     obj = parse_json_object(res.content) or {}

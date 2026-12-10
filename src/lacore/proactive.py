@@ -230,24 +230,26 @@ class Scheduler:
         if self.deliver and now < self._deliver_after:
             return delivered
         with self._lock:
-            data = self._load()
-            messages = [tuple(m) for m in data["held"]]
-            if messages:
-                data["held"] = []
-                self._save(data)
+            messages = [tuple(m) for m in self._load()["held"]]
         if not self.deliver:
+            with self._lock:                              # no hook: the caller takes them (the old behaviour)
+                data = self._load()
+                if data["held"]:
+                    data["held"] = []
+                    self._save(data)
             return messages
-        for i, (jid, text) in enumerate(messages):
+        for jid, text in messages:
             try:
                 self.deliver(jid, text)
             except Exception:
                 self._deliver_fails += 1
                 self._deliver_after = now + min(3600.0, 60.0 * 2 ** (self._deliver_fails - 1))
-                with self._lock:                          # keep this one and everything after it, in order
-                    data = self._load()
-                    data["held"] = [list(m) for m in messages[i:]] + data["held"]
+                return delivered                          # the message stays held, in order: nothing is lost by a crash here
+            with self._lock:                              # taken off the list only after it was delivered
+                data = self._load()
+                if data["held"] and tuple(data["held"][0]) == (jid, text):
+                    data["held"].pop(0)
                     self._save(data)
-                return delivered
             delivered.append((jid, text))
         self._deliver_fails = 0
         return delivered

@@ -42,6 +42,7 @@ from .redact import redact
 from .sidefx import SideEffectLedger
 from .context import ResultVault
 from .errors import Reason
+from .cancel import CancelToken
 from .watchdog import IdleWatchdog
 from .tools import ToolRegistry, ToolSpec
 
@@ -89,6 +90,7 @@ class JobSpec:
     last_failure: str = ""                             # state: why the previous run failed (told to the next run)
     outage: int = 0                                    # state: consecutive runs that could not reach the model server
     outage_at: float = 0.0                             # state: when the last of them happened
+    capped: bool = False                               # state: switched off by max_runs (an outage gives the run back)
 
 
 _PROC = uuid.uuid4().hex[:8]
@@ -240,6 +242,8 @@ class Automation:
         self.cipher, self.protect_inbox, self.inbox_keep = cipher, protect_inbox, inbox_keep
         self._ledger = SideEffectLedger(self.dir / "ledger.jsonl")
         self._told_unknown: set[str] = set()
+        self._learn_busy = threading.Semaphore(1)
+        self._outage_told = False                           # one "unreachable" notice per outage, not one per job
         self.seen_path = self.dir / "seen.json"
         self.questions_path, self._qlock = self.dir / "questions.json", threading.Lock()
         self._asked: set[str] = set()                       # jobs that parked a question during the current run
@@ -261,6 +265,8 @@ class Automation:
         self.outage_delays = tuple(float(x) for x in outage_delays) or (300.0,)
         self.idle_seconds, self.stream_progress = float(idle_seconds), bool(stream_progress)
         self._last_ok = 0.0                                 # when any job last got an answer from the model server
+        self._outage_until = 0.0                            # after an outage nothing is started until this (one probe, not one per job)
+        self._stop_ev = threading.Event()                   # set by run_forever's stop: ends the runs in progress too
         self._tick_outage = False                           # set when a job of the current tick could not reach the model server
         self.before_run = before_run
         self.vault = (loop_kwargs or {}).get("vault") or ResultVault()
@@ -488,7 +494,8 @@ class Automation:
         gate, kw, reg = self._parts(spec, run, wd)
         kw.pop("limits", None)                            # a goal has one budget across its turns (see _run_goal)
         return GoalLoop(wd.router(self.router, self.stream_progress) if wd is not None else self.router, reg, gate, judge_role=self.judge_role, gates=self.gates.get(spec.id, ()),
-                        max_turns=spec.max_turns, plan=PlanBoard() if spec.plan else None, **kw)
+                        max_turns=spec.max_turns, plan=PlanBoard() if spec.plan else None,
+                        should_stop=lambda: spec.id in self._asked, **kw)
 
     # -- goal jobs: a stopped goal continues at the next slot -------------------------------
     def _goal_path(self, spec_id: str) -> Path:
@@ -527,8 +534,8 @@ class Automation:
         except OSError:
             pass
 
-    def _run_goal(self, spec: JobSpec, prompt: str, system: str, run, wd=None) -> tuple[RunResult, str, str]:
-        """Returns (RunResult, goal status, the judge's or gate's reason)."""
+    def _run_goal(self, spec: JobSpec, prompt: str, system: str, run, wd=None) -> tuple[RunResult, str, str, list]:
+        """Returns (RunResult, goal status, the judge's or gate's reason, the messages this run added)."""
         from .goal import Contract
         loop = self._goal_loop(spec, run, wd)
         limits = RunBudget(max_calls=min(300, spec.max_turns * (spec.max_iterations + 2)),
@@ -542,13 +549,21 @@ class Automation:
             resumes = -1
         if spec.id in self._asked:                            # it asked a person: the goal waits for the answer, it is not failed
             self._asked.discard(spec.id)
-            if out.status in ("done", "waiting", "max_turns"):
-                out.status = "waiting" if out.status != "done" else "done"
+            if out.status in ("waiting", "max_turns", "blocked", "stalled", "judge_unusable"):
+                out.status = "waiting"                        # the judge says "blocked" because the goal needs the person: that is the wait
+        fresh = out.fresh_messages()
+        progressed = out.mutated or any(m.get("role") == "tool" for m in fresh)
         if out.status in ("waiting", "max_turns"):
             self._goal_save(spec.id, out, resumes + 1)
+        elif out.status in ("error", "cancelled", "budget"):      # a fault, not an end: what the goal has done must survive it
+            if progressed:
+                self._goal_save(spec.id, out, resumes + 1)          # new progress: keep the new state (bounded by max_goal_resumes)
+            elif saved is None:
+                self._goal_drop(spec.id)                            # nothing happened and nothing was saved
+            # else: the saved state is untouched and the next slot resumes from it
         else:
             self._goal_drop(spec.id)
-        return out.result, out.status, out.reason
+        return out.result, out.status, out.reason, fresh
 
     def _say(self, spec: JobSpec, subject: str, text: str, meta: dict | None = None) -> bool:
         """Deliver to the job's targets. When there are none, or every one failed, the message goes to the always-on
@@ -586,11 +601,13 @@ class Automation:
 
     _OUTAGE = (Reason.NETWORK, Reason.TIMEOUT, Reason.OVERLOADED, Reason.RATE_LIMIT, Reason.SERVER)
 
-    def _is_outage(self, res: RunResult) -> bool:
+    def _is_outage(self, res: RunResult, fresh: list | None = None) -> bool:
         """The run ended because the model server could not be reached, and no tool had run yet, so nothing happened that a
-        retry could repeat. (Hermes keys the same decision on zero completed model calls.)"""
-        return (res.stop_reason == "error" and res.error_reason in self._OUTAGE and not res.mutated
-                and not any(m.get("role") == "tool" for m in res.messages))
+        retry could repeat. (Hermes keys the same decision on zero completed model calls.) `fresh`: for a resumed goal, only
+        the messages this run added count (older tool messages belong to earlier slots)."""
+        msgs = res.messages if fresh is None else fresh
+        return (res.stop_reason == "error" and res.error_reason in self._OUTAGE and (fresh is not None or not res.mutated)
+                and not any(m.get("role") == "tool" for m in msgs))
 
     def _failure_note(self, res: RunResult) -> str:
         """Why a run failed, in a form safe to show the next run: the stop reason and the last tool error, cleaned,
@@ -634,7 +651,7 @@ class Automation:
                     system += "\nSkills you may load with load_skill:\n" + idx
             note, answered = self._answers_note(spec)
             prompt = note + self._reflection(spec) + prompt
-            wd = IdleWatchdog(self.idle_seconds) if self.idle_seconds > 0 else None
+            wd = IdleWatchdog(self.idle_seconds, CancelToken(self.loop_kwargs.get("cancel"), self._stop_ev))
             with self._gate:                          # a refresh must not run while another job is picking its tools
                 if self.before_run is not None:
                     try:
@@ -642,18 +659,20 @@ class Automation:
                     except Exception:
                         pass                          # a failing refresh must not stop the job; the old tools stay
                 loop = self._goal_loop(spec, run, wd) if spec.goal else self._loop(spec, run, wd)
-            goal_status, goal_reason = "", ""
-            with (wd if wd is not None else contextlib.nullcontext()):
+            goal_status, goal_reason, fresh = "", "", None
+            with wd:
                 if spec.goal:
-                    res, goal_status, goal_reason = self._run_goal(spec, prompt, system, run, wd)
+                    res, goal_status, goal_reason, fresh = self._run_goal(spec, prompt, system, run, wd)
                 else:
                     res = loop.run(prompt, system=system, session_id=f"job:{spec.id}")
-            if wd is not None and wd.tripped and res.stop_reason == "cancelled":
+            if res.usage.get("calls", 0) > 0 and not self._is_outage(res, fresh):
+                self._last_ok = self.clock()                 # the model server answered something: it is up
+            if wd.tripped and res.stop_reason == "cancelled":
                 note = f"no sign of life for {self.idle_seconds:g} seconds (a model request or a tool call hung); the run was cancelled"
                 self._remember_failure(spec, note)
                 self._say(spec, f"{spec.id}: stalled", note + ".")
                 return "failed:idle"
-            if self._is_outage(res):                     # the model server was down before anything ran: not this job's fault
+            if self._is_outage(res, fresh):              # the model server was down before anything ran: not this job's fault
                 return "unreachable"
             if run is not None:
                 run.finish(res.ok, int(res.usage.get("calls", 0)))
@@ -667,9 +686,14 @@ class Automation:
                     self._say(spec, f"{spec.id}: {goal_status}", body[:1800], {"goal": goal_status})
             if self.learner is not None and (res.ok or (getattr(self.learner, "learn_from_failure", False)
                                                         and res.stop_reason not in ("cancelled", "budget", "needs_approval"))):
-                threading.Thread(target=self._learn, args=(spec.id, res.messages, res.ok), daemon=True).start()
+                if self._learn_busy.acquire(blocking=False):          # one review at a time: it uses the model server too
+                    threading.Thread(target=self._learn_guarded, args=(spec.id, res.messages, res.ok), daemon=True).start()
+                else:
+                    self._history(spec.id, "learning:skipped_busy")
             if status == "failed":
                 status = f"failed:{goal_status or res.stop_reason}"
+                if not spec.goal and res.final.strip() and res.stop_reason in ("truncated", "max_iterations", "repetition"):
+                    self._say(spec, f"{spec.id}: failed ({res.stop_reason})", res.final[:1800], {"partial": True})    # the text is not thrown away
             if status.startswith("failed"):
                 self._remember_failure(spec, self._failure_note(res))
             elif status in ("reported", "reported:outbox", "silent"):
@@ -764,7 +788,11 @@ class Automation:
         store = getattr(getattr(self.learning, "skills", None), "lifecycle", None)
         if store is not None:
             try:
-                store()                                       # skills nobody loaded for weeks age to stale, then archived
+                aged = store()                                # skills nobody loaded for weeks age to stale, then archived
+                if aged:
+                    self.notifier.send(["outbox"], "skills: aged", "Skills not used for a long time: " +
+                                       ", ".join(f"{n} -> {s}" for n, s in aged.items()) + ". An archived skill is kept; "
+                                       "restore() brings it back.", {})
             except Exception:
                 pass
         try:
@@ -794,10 +822,18 @@ class Automation:
                 eid = str(e.get("id"))
                 if eid in self._told_unknown:
                     continue
+                if len(self._told_unknown) > 1000:
+                    self._told_unknown.clear()
                 self._told_unknown.add(eid)
                 self.notifier.send(["outbox"], f"a {e.get('tool')} call has an unknown outcome",
                                    f"Entry {eid}: the call may or may not have happened, and the same call is refused until "
                                    f"a person checks and runs reconcile(). Arguments: {e.get('args')}", {"entry": eid})
+
+    def _learn_guarded(self, job: str, messages: list[dict], ok: bool) -> None:
+        try:
+            self._learn(job, messages, ok)
+        finally:
+            self._learn_busy.release()
 
     def _learn(self, job: str, messages: list[dict], ok: bool = True) -> None:
         try:
@@ -850,7 +886,7 @@ class Automation:
                 self._say(spec, f"{spec.id}: switched off", f"The process died while this job was running {n} times in a "
                           "row. It stays off until a person turns it back on (set_enabled).")
 
-    def _book(self, spec_id: str, status: str) -> None:
+    def _book(self, spec_id: str, status: str, event: bool = False) -> None:
         """Record the outcome: consecutive failures pause the job and say so."""
         paused, outage_told, recovered = False, False, False
         with self._lock:
@@ -859,25 +895,37 @@ class Automation:
             if row is None:
                 return
             now = self.clock()
+            if status == "unreachable" and event:               # an event run is retried by its sender, not by the schedule
+                row["runs"] = max(0, row.get("runs", 1) - 1)
+                row["inflight"], row["inflight_proc"], row["crashes"] = 0.0, "", 0
+                row["last_status"] = status
+                self._save(data)
+                self._history(spec_id, status)
+                return
             if status == "unreachable" and self._last_ok > float(row.get("outage_at", 0.0)) and row.get("outage", 0):
                 status = "failed:unreachable"              # the server answered other jobs since: this job's own request is what fails
+                row["outage_at"] = now                      # the next proof of life must be newer than this attempt
             bad = status.startswith("failed")
             if status == "unreachable":                    # neither a success nor the job's failure: retry soon, count apart
                 row["outage"] = row.get("outage", 0) + 1
                 row["outage_at"] = now
                 delay = self.outage_delays[min(row["outage"] - 1, len(self.outage_delays) - 1)]
                 row["runs"] = max(0, row.get("runs", 1) - 1)                 # the slot was not used
+                if row.pop("capped", False):                                  # the run limit was used up by a run that never happened
+                    row["enabled"] = True
                 if row.get("cron") or row.get("every_seconds"):
                     row["next_at"] = max(float(row.get("next_at", now + delay)), now + delay)
                 else:                                                         # a one-shot was switched off when it was claimed
                     row["enabled"], row["next_at"] = True, now + delay
                 self._tick_outage = True
-                outage_told = row["outage"] == 3
+                self._outage_until = max(self._outage_until, now + self.outage_delays[0])
+                outage_told = row["outage"] >= 3 and not self._outage_told
+                self._outage_told = self._outage_told or outage_told
             else:
-                if status not in ("unavailable", "waiting") and not status.startswith("failed:idle"):
-                    self._last_ok = now
                 if status != "unavailable" and not bad and row.get("outage", 0):
-                    recovered = row["outage"] >= 3
+                    recovered = row["outage"] >= 3 and self._outage_told
+                    if recovered:
+                        self._outage_told = False
                     row["outage"] = 0
                 row["failures"] = row.get("failures", 0) + 1 if bad else 0
             row["last_status"] = status
@@ -888,6 +936,8 @@ class Automation:
             spec = self._spec(row)
         self._noted_overlap.discard(spec_id)
         self.log.append((self.clock(), spec_id, status))
+        if len(self.log) > 2000:
+            del self.log[:1000]
         self._history(spec_id, status)
         if paused:
             self._say(spec, f"{spec_id}: paused", f"Paused after {spec.failures} failures in a row (last: {status}).")
@@ -933,7 +983,7 @@ class Automation:
             row["runs"] = row.get("runs", 0) + 1
             row["inflight"], row["inflight_proc"] = now, self._proc
             if row.get("max_runs") and row["runs"] >= row["max_runs"] and not event:
-                row["enabled"] = False
+                row["enabled"], row["capped"] = False, True
             self._save(data)
             self._running.add(spec_id)
             return self._spec(row)
@@ -947,6 +997,8 @@ class Automation:
             due = [r["id"] for r in self._load().values() if r.get("enabled", True)
                    and (r.get("cron") or r.get("every_seconds") or r.get("at") is not None)
                    and float(r.get("next_at", 0)) <= self.clock()]
+        if self.clock() < self._outage_until:                # the model server was just found unreachable: one probe at a time
+            return out
         self._tick_outage = False
         for jid in due:
             if self._tick_outage:                            # an earlier job in this tick found the model server unreachable: ask once per tick
@@ -999,7 +1051,7 @@ class Automation:
             with self._seen_lock:                            # a failed delivery must be retryable by the sender
                 self._seen.pop((job_id, ident), None)
                 self._seen_save()
-        self._book(job_id, status)
+        self._book(job_id, status, event=True)
         return status
 
     # --------------------------------------------------------------- inbox
@@ -1068,6 +1120,7 @@ class Automation:
     def run_forever(self, stop: threading.Event, interval: float = 5.0,
                     on_error: Callable[[BaseException], None] | None = None) -> None:
         delay, failing = interval, False
+        self._stop_ev = stop                                 # a stop request also ends the runs in progress
         while not stop.is_set():
             try:
                 self.tick()

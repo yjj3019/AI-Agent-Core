@@ -100,10 +100,10 @@ class OutageStarvationTests(unittest.TestCase):
             auto.add_job(JobSpec("a", "poison", every_seconds=60))
             auto.add_job(JobSpec("b", "healthy", every_seconds=60))
             ran_b = 0
-            for _ in range(40):
+            for _ in range(120):
                 clock.t += 61
                 ran_b += sum(1 for j, _s in auto.tick() if j == "b")
-            self.assertGreaterEqual(ran_b, 30)                                  # b keeps running
+            self.assertGreaterEqual(ran_b, 80)                                  # b keeps running (it waits only while a probe of the dead server is on hold)
             self.assertFalse(auto._load()["a"]["enabled"])                      # a ends up counted as failing and paused
 
     def test_three_jobs_and_a_dead_server_escalate_once_and_tell_a_person_once(self):
@@ -419,14 +419,332 @@ class SkillLifecycleTests(unittest.TestCase):
             self.assertIn("old-skill", [n for n, _ in store.active()])           # stale is still offered
             store.record("old-skill", True)
             self.assertEqual(store.stats()["old-skill"]["state"], "active")      # used: not stale any more
-            clock.t += 31 * 86400
-            self.assertEqual(store.lifecycle(), {"old-skill": "archived"})
+            changed = {}
+            for _ in range(31):                                                 # a running host checks every day
+                clock.t += 86400
+                changed.update(store.lifecycle())
+            self.assertEqual(changed, {"old-skill": "archived"})
             self.assertNotIn("old-skill", [n for n, _ in store.active()])
             self.assertTrue(Path(d, "skills", "old-skill", "SKILL.md").exists())  # files are kept
             self.assertIn("kept", [n for n, _ in store.active()])                # pinned never ages
             self.assertNotIn("old-skill", SkillLibrary(Path(d, "skills")).index_text())
             store.restore("old-skill")
             self.assertIn("old-skill", [n for n, _ in store.active()])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Round 4: problems found by the Fable audit (docs/INTELLIGENCE_2026-12-10.md, "audit 4")
+# ---------------------------------------------------------------------------------------------------------------
+from lacore.cancel import CancelToken
+from lacore.goal import Contract, GoalLoop
+
+
+class GoalPlumbingTests(unittest.TestCase):
+    def test_a_host_cancel_token_stops_a_goal_run(self):                       # I1
+        tok = CancelToken()
+        calls = []
+
+        class R(ContinuationTests.Cut):
+            def chat(self, role, messages, tools=None, **kw):
+                calls.append(1)
+                tok.set()
+                return ChatResult("working on it", [], "stop", {"prompt_tokens": 1, "completion_tokens": 1}, "m")
+        out = GoalLoop(R(), max_turns=5, cancel=tok).run(Contract(goal="g"))
+        self.assertEqual(out.status, "cancelled")
+        self.assertEqual(len(calls), 1)
+
+    def test_a_goal_job_with_the_server_down_is_an_outage_not_a_failure(self):  # I2
+        with tempfile.TemporaryDirectory() as d:
+            clock, calls = Clock(), []
+            auto, router, _ = build(d, ["unused"], clock)
+            router.chat = down(calls)
+            auto.add_job(JobSpec("g", "finish the report", goal=True, every_seconds=60, outcome="done"))
+            for _ in range(30):
+                clock.t += 61
+                auto.tick()
+            row = auto._load()["g"]
+            self.assertTrue(row["enabled"])
+            self.assertEqual((row["failures"], row["last_failure"]), (0, ""))
+
+    def test_a_resumed_goal_with_old_tool_messages_is_still_an_outage(self):   # I2, second cause
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["unused"], clock)
+            from lacore.goal import GoalOutcome
+            old = [{"role": "user", "content": "x"}, {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "type": "function", "function": {"name": "t", "arguments": "{}"}}]},
+                   {"role": "tool", "tool_call_id": "1", "content": "ok"}, {"role": "assistant", "content": "partial"}]
+            st = {"contract": Contract(goal="g"), "system": None, "session": "job:g", "messages": old, "turns": 1, "mutated": False,
+                  "gate_fails": {}, "judge_bad": 0, "same": 0, "last": "partial", "history": [], "usage": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}, "next": "go"}
+            out = GoalOutcome("waiting", "partial", "", 1, 60, False, [], {}, None, st)
+            auto.add_job(JobSpec("g", "finish", goal=True, every_seconds=60))
+            auto._goal_save("g", out, 1)
+            router.chat = down([])
+            clock.t += 61
+            self.assertEqual(auto.tick()[0][1], "unreachable")
+            self.assertTrue(auto._goal_path("g").exists())                      # I3: and the saved goal is still there
+
+    def test_saved_goal_progress_survives_a_transient_stop(self):               # I3
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["unused"], clock)
+            from lacore.goal import GoalOutcome
+            st = {"contract": Contract(goal="g"), "system": None, "session": "job:g", "messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "four turns of work"}],
+                  "turns": 4, "mutated": True, "gate_fails": {}, "judge_bad": 0, "same": 0, "last": "four turns of work", "history": [],
+                  "usage": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}, "next": "go"}
+            auto.add_job(JobSpec("g", "finish", goal=True, every_seconds=60))
+            auto._goal_save("g", GoalOutcome("waiting", "four turns of work", "", 4, 60, True, [], {}, None, st), 1)
+            def boom(role, messages, tools=None, **kw):
+                raise LLMError(Reason.BAD_REQUEST, "no", 400)                   # a non-outage fault ends the run in "error"
+            router.chat = boom
+            clock.t += 61
+            self.assertTrue(auto.tick()[0][1].startswith("failed"))
+            saved, _n = auto._goal_load("g")
+            self.assertIsNotNone(saved)
+            self.assertTrue(saved.mutated)                                      # the "changes were already made" knowledge is kept
+
+    def test_the_hosts_stop_event_ends_a_run_in_progress(self):                 # I6
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, [{"tool": "slow", "args": {}}, "done"], clock, idle_seconds=0)
+            stop = threading.Event()
+            auto._stop_ev = stop
+            auto.registry.register(ToolSpec("slow", "slow", {"type": "object", "properties": {}}, lambda: (stop.set(), "ok")[1], readonly=True))
+            auto.add_job(JobSpec("j", "go", tools=["slow"], every_seconds=60, max_iterations=10))
+            clock.t += 61
+            self.assertEqual(auto.tick()[0][1], "failed:cancelled")
+
+
+class OutageBookkeepingTests(unittest.TestCase):
+    def test_a_run_that_died_without_an_answer_is_not_proof_that_the_server_is_up(self):   # I4
+        with tempfile.TemporaryDirectory() as d:
+            clock, calls = Clock(), []
+            auto, router, _ = build(d, ["unused"], clock)
+
+            def chat(role, messages, tools=None, **kw):
+                calls.append(1)
+                if "other" in json.dumps(messages):
+                    raise LLMError(Reason.BAD_REQUEST, "no", 400)               # fails by itself, never gets an answer
+                raise LLMError(Reason.NETWORK, "refused")
+            router.chat = chat
+            auto.add_job(JobSpec("a", "plain", every_seconds=60))
+            auto.add_job(JobSpec("b", "other", every_seconds=60))
+            for _ in range(40):
+                clock.t += 61
+                auto.tick()
+            self.assertTrue(auto._load()["a"]["enabled"])
+            self.assertEqual(auto._load()["a"]["failures"], 0)
+
+    def test_a_run_limit_is_not_used_up_by_an_outage(self):                     # I5
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["all good"], clock)
+            ok = router.chat
+            router.chat = down([])
+            auto.add_job(JobSpec("j", "go", every_seconds=3600, max_runs=1))
+            clock.t += 3601
+            self.assertEqual(auto.tick()[0][1], "unreachable")
+            row = auto._load()["j"]
+            self.assertTrue(row["enabled"])
+            self.assertEqual(row["runs"], 0)
+            router.chat = ok
+            clock.t += 4000
+            self.assertTrue(auto.tick()[0][1].startswith("reported"))
+            self.assertFalse(auto._load()["j"]["enabled"])                      # now the one run was really used
+
+    def test_an_event_that_meets_an_outage_leaves_the_schedule_alone(self):     # M8
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["x"], clock)
+            router.chat = down([])
+            auto.add_job(JobSpec("j", "handle", at=clock.t + 86400, triggerable=True, min_gap=0))
+            before = auto._load()["j"]["next_at"]
+            self.assertEqual(auto.trigger("j", "payload"), "unreachable")
+            row = auto._load()["j"]
+            self.assertEqual(row["next_at"], before)
+            self.assertEqual(row["runs"], 0)
+
+    def test_with_a_dead_server_the_other_jobs_wait_for_one_probe(self):         # M7
+        with tempfile.TemporaryDirectory() as d:
+            clock, calls = Clock(), []
+            auto, router, _ = build(d, ["x"], clock)
+            router.chat = down(calls)
+            for n in "abcde":
+                auto.add_job(JobSpec(n, "go", every_seconds=5))
+            for _ in range(20):                                                 # 20 ticks of 5 s = 100 s
+                clock.t += 5
+                auto.tick()
+            self.assertEqual(len(calls), 1)                                     # one probe in 100 s, not one per job
+
+    def test_one_unreachable_notice_per_outage_not_per_job(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock, calls = Clock(), []
+            auto, router, _ = build(d, ["x"], clock)
+            router.chat = down(calls)
+            for n in "abc":
+                auto.add_job(JobSpec(n, "go", every_seconds=60, notify=["file"]))
+            for _ in range(80):
+                clock.t += 61
+                auto.tick()
+            self.assertEqual(sum("unreachable" in m["subject"] for m in sent(d)), 1)
+
+
+class LoopRoundFourTests(unittest.TestCase):
+    def test_a_looping_reply_cut_by_a_small_window_is_caught_on_the_first_piece(self):   # M1
+        loop_text = "the same sentence over and over again. " * 200               # 7,800 characters: below the 16,000 bar
+        r = ContinuationTests.Cut((loop_text, "length"), (loop_text, "length"), (loop_text, "length"), (loop_text, "length"))
+        out = AgentLoop(r).run("go")
+        self.assertEqual(out.stop_reason, "repetition")
+        self.assertLessEqual(len(r.seen), 1)
+
+    def test_a_stop_leaves_the_rest_of_a_tool_batch_unrun(self):                # M3
+        ran = []
+        tok = CancelToken()
+        reg = ToolRegistry()
+        for n in ("w1", "w2", "w3"):
+            reg.register(ToolSpec(n, n, {"type": "object", "properties": {}}, (lambda n=n: (ran.append(n), tok.set() if n == "w1" else None, "ok")[2])))
+        call = lambda i, n: {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": "{}"}}
+
+        class R(ContinuationTests.Cut):
+            def chat(self, role, messages, tools=None, **kw):
+                return ChatResult("", [call(1, "w1"), call(2, "w2"), call(3, "w3")], "tool_calls", {"prompt_tokens": 1, "completion_tokens": 1}, "m")
+        from lacore.policy import PolicyGate
+        out = AgentLoop(R(), reg, PolicyGate(allow_writes=True) if "allow_writes" in PolicyGate.__init__.__code__.co_varnames else PolicyGate(), parallel_tools=1).run("go", cancel=tok)
+        self.assertEqual(ran, ["w1"])
+
+    def test_the_continuation_request_is_not_taken_for_the_users_request(self):  # M9
+        from lacore.compress import _NOTICES
+        from lacore.learn import _LOOP_MADE
+        from lacore.loop import CONTINUE_NOTICE
+        self.assertTrue(CONTINUE_NOTICE.startswith(_NOTICES[0]) and CONTINUE_NOTICE.startswith(_LOOP_MADE[0]))
+
+    def test_cancel_between_pieces_keeps_the_text_and_says_cancelled(self):
+        tok = CancelToken()
+
+        class R(ContinuationTests.Cut):
+            def chat(self, role, messages, tools=None, **kw):
+                res = super().chat(role, messages, tools, **kw)
+                tok.set()
+                return res
+        out = AgentLoop(R(("piece one " + "w" * 40, "length"))).run("go", cancel=tok)
+        self.assertEqual(out.stop_reason, "cancelled")
+        self.assertIn("piece one", out.final)
+
+    def test_a_repetition_stop_after_continuations_returns_the_whole_answer_trimmed(self):
+        loop_text = "x marks the spot again and again. " * 130
+        r = ContinuationTests.Cut(("Intro text that is useful. " + "y" * 50, "length"), (loop_text, "length"))
+        out = AgentLoop(r).run("go")
+        self.assertEqual(out.stop_reason, "repetition")
+        self.assertIn("Intro text that is useful", out.final)
+
+    def test_the_client_repetition_stop_is_honoured_even_when_the_loop_guard_is_off(self):
+        r = ContinuationTests.Cut(("some looping text " * 10, "repetition"))
+        out = AgentLoop(r, repetition_chars=0).run("go")
+        self.assertEqual(out.stop_reason, "repetition")
+
+    def test_history_has_one_answer_after_compression_rewrote_it(self):
+        r = ContinuationTests.Cut(("Part one. " + "z" * 60, "length"), ("Part two.", "stop"))
+        loop = AgentLoop(r)
+        out = loop.run("write")
+        self.assertEqual(sum(m["role"] == "assistant" for m in out.messages), 1)
+
+
+class RoundFourSmallFixTests(unittest.TestCase):
+    def test_a_failed_job_that_wrote_text_does_not_throw_it_away(self):          # M2
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, ["x"], clock)
+            router.chat = ContinuationTests.Cut(*[(f"piece{i} " + "w" * 40, "length") for i in range(8)]).chat
+            auto.add_job(JobSpec("j", "report", every_seconds=60, notify=["file"]))
+            clock.t += 61
+            self.assertTrue(auto.tick()[0][1].startswith("failed"))
+            outbox = [m for m in sent(d) if "failed" in m["subject"]]
+            self.assertTrue(outbox and "piece0" in outbox[0]["text"])
+
+    def test_a_goal_that_asked_a_person_waits_when_the_judge_says_blocked(self):   # M4
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, [{"tool": "ask_person", "args": {"question": "which region?"}}, "I asked which region.",
+                                        '{"verdict": "blocked", "reason": "needs the person"}'], clock)
+            auto.add_job(JobSpec("g", "deploy", goal=True, tools=["ask_person"], every_seconds=60, max_turns=5))
+            clock.t += 61
+            self.assertEqual(auto.tick()[0][1], "waiting")                       # not "failed:blocked"
+            self.assertEqual(auto._load()["g"]["failures"], 0)
+            self.assertTrue(auto._goal_path("g").exists())
+
+    def test_a_goal_that_asked_a_person_does_not_spend_the_remaining_turns(self):  # M4, second part
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            auto, router, _ = build(d, [{"tool": "ask_person", "args": {"question": "which region?"}}, "I asked which region.",
+                                        '{"verdict": "continue", "reason": "more to do"}'] + ["more work"] * 20, clock)
+            n = []
+            real = router.chat
+            router.chat = lambda *a, **k: (n.append(1), real(*a, **k))[1]
+            auto.add_job(JobSpec("g", "deploy", goal=True, tools=["ask_person"], every_seconds=60, max_turns=6))
+            clock.t += 61
+            self.assertEqual(auto.tick()[0][1], "waiting")
+            self.assertLessEqual(len(n), 4)                                      # tool call, report, judge, (one more at most)
+            self.assertEqual(len(auto.questions()), 1)
+
+    def test_a_damaged_learning_file_does_not_fail_every_job(self):              # M6
+        from lacore import LearningContext, Notes
+        with tempfile.TemporaryDirectory() as d:
+            notes_path = Path(d, "notes.json")
+            notes_path.write_text("{not json", "utf-8")
+            ctx = LearningContext(notes=Notes(notes_path), skills=SkillStore(Path(d, "sk")))
+            text = ctx.begin().system("base")
+            self.assertIn("base", text)
+            self.assertEqual(sum(ctx.problems.values()), 1)
+
+    def test_loading_a_skill_counts_as_using_it_and_downtime_is_not_idle_time(self):   # M5
+        with tempfile.TemporaryDirectory() as d:
+            clock = Clock()
+            store = SkillStore(Path(d, "sk"), clock=clock)
+            store.write("a-skill", "d", "Step one.")
+            store.write("b-skill", "d", "Step one.")
+            store.lifecycle()                                                   # a running host: first check
+            for _ in range(20):                                                 # a running host checks every day
+                clock.t += 86400
+                store.lifecycle()
+            store.tool().fn("a-skill")                                          # used through load_skill, no LearningRun
+            self.assertEqual(store.stats()["a-skill"]["state"], "active")      # it was stale; loading it made it active again
+            self.assertEqual(store.lifecycle().get("a-skill"), None)
+            self.assertEqual(store.stats()["b-skill"]["state"], "stale")
+            clock.t += 90 * 86400                                               # the host was off for 90 days
+            self.assertEqual(store.lifecycle(), {})                             # that is not 90 days of disuse
+            self.assertEqual(store.stats()["b-skill"]["state"], "stale")
+
+    def test_held_messages_survive_a_crash_during_delivery(self):               # M11
+        from lacore.proactive import Scheduler
+        with tempfile.TemporaryDirectory() as d:
+            def crash(j, t):
+                raise KeyboardInterrupt()                                         # the process is stopped mid-delivery
+            sch = Scheduler(Path(d, "p.json"), deliver=crash)
+            sch._save({**sch._load(), "held": [["j", "hello"], ["j", "second"]]})
+            with self.assertRaises(KeyboardInterrupt):
+                sch.tick(release=True)
+            self.assertEqual(sch._load()["held"], [["j", "hello"], ["j", "second"]])
+            got = []
+            sch.deliver = lambda j, t: got.append(t)
+            sch.tick(release=True)
+            self.assertEqual((got, sch._load()["held"]), (["hello", "second"], []))
+
+    def test_the_side_effect_ledger_does_not_reparse_an_unchanged_file(self):    # M10
+        from lacore.sidefx import SideEffectLedger
+        with tempfile.TemporaryDirectory() as d:
+            led = SideEffectLedger(Path(d, "l.jsonl"))
+            eid, _ = led.begin("s", "tool", {"a": 1})
+            led.done(eid, "ok") if hasattr(led, "done") else None
+            a = led._state()
+            sig = led._cache[0]
+            b = led._state()
+            self.assertEqual(a, b)
+            self.assertEqual(led._cache[0], sig)
+            led._cache = (sig, {"planted": {"id": "planted", "state": "done"}})      # proves the cache is what answers
+            self.assertIn("planted", led._state())
+            led._cache = (sig, {k: dict(v) for k, v in a.items()})
+            b[next(iter(b))]["state"] = "tampered"                              # callers get copies
+            self.assertNotEqual(led._state(), b)
 
 
 if __name__ == "__main__":

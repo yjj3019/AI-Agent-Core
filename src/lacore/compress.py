@@ -57,7 +57,7 @@ def _merge_adjacent_users(msgs: list[dict]) -> list[dict]:
     return out
 
 
-_NOTICES = ("Your previous tool call", "Iteration limit reached", "A check of your answer", "Why it is not finished")
+_NOTICES = ("Your answer was cut off", "Your previous tool call", "Iteration limit reached", "A check of your answer", "Why it is not finished")
 _PIN = "Latest request (verbatim): "
 
 
