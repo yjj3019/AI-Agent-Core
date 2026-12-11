@@ -251,6 +251,20 @@ class Console(unittest.TestCase):
         self.assertEqual(self.call("/api/mcp/remove", {"name": "stub"})[0], 200)
         self.assertNotIn("stub", self.call("/api/settings")[1]["settings"]["mcp"])
 
+    def test_the_page_can_delete_a_saved_key_and_turn_saving_off_over_http(self):
+        self.open()
+        url = f"http://127.0.0.1:{self.fake.server_port}/v1"
+        self.assertTrue(self.call("/api/connect", {"base_url": url, "api_key": "typed-secret-value"})[1]["ok"])
+        self.assertEqual(self.call("/api/settings")[1]["saved_keys"], ["model"])
+        self.assertNotIn("typed-secret-value", json.dumps(self.call("/api/settings")[1]))
+        status, view = self.call("/api/forget_key", {"section": "model"})
+        self.assertEqual((status, view["saved_keys"], view["typed_keys"]), (200, [], []))
+        self.assertEqual(self.call("/api/forget_key", {"section": "nonsense"})[0], 400)
+        self.assertTrue(self.call("/api/connect", {"base_url": url, "api_key": "second-secret-value", "save_key": False})[1]["ok"])
+        self.assertEqual(self.call("/api/settings")[1]["saved_keys"], [])
+        self.open()                                                           # a restart
+        self.assertEqual(self.call("/api/settings")[1]["typed_keys"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

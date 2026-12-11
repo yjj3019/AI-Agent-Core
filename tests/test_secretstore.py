@@ -138,6 +138,32 @@ class ConsoleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.forget_key("nonsense")
 
+    def test_a_named_environment_variable_that_exists_wins_over_a_saved_key(self):
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            url = dead_url()
+            app = self._app(d)
+            app.connect({"base_url": url, "api_key": KEY})
+            os.environ["LACORE_TEST_KEY_VAR"] = "env-value"
+            try:
+                info = self._app(d).connect({"base_url": url, "api_key_env": "LACORE_TEST_KEY_VAR"})
+                self.assertEqual(info["key_source"], "env")
+                again = self._app(d)
+                again.connect({"base_url": url, "api_key_env": "LACORE_TEST_KEY_VAR"})
+                self.assertNotIn("model", again.keys)                                # the saved key is not loaded over it
+            finally:
+                del os.environ["LACORE_TEST_KEY_VAR"]
+            self.assertTrue(self._app(d).secrets.has("model"))                       # and it is still saved for later
+
+    def test_typing_a_key_with_saving_off_removes_an_older_saved_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            url = dead_url()
+            self._app(d).connect({"base_url": url, "api_key": KEY})
+            app = self._app(d)
+            app.connect({"base_url": url, "api_key": "another-key-value", "save_key": False})
+            self.assertEqual(app.keys["model"], "another-key-value")
+            self.assertNotIn("model", self._app(d).keys)                             # the old key does not come back at the next start
+
     def test_without_a_settings_file_nothing_is_ever_written(self):
         app = App(settings_path=None)
         app.connect({"base_url": dead_url(), "api_key": KEY})

@@ -2,6 +2,7 @@
 vector database, saved MCP servers and benchmark that depend on it."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from .. import settings as S
@@ -51,6 +52,9 @@ class ConfigMixin:
         for section in ("model", "embedding", "rerank", "vectordb"):
             if section in self.keys:
                 continue
+            env = self.settings[section].get("api_key_env")
+            if env and os.environ.get(env):
+                continue                             # a named environment variable that exists wins over a saved key
             value = self.secrets.get(section, self.key_address(self.settings, section))
             if value:
                 self.keys[section] = value
@@ -58,7 +62,10 @@ class ConfigMixin:
 
     def remember_key(self, section: str, settings: dict, save: bool) -> None:
         """A key was typed on the page: keep it encrypted when asked to (and when there is a settings file to sit beside)."""
-        if self.secrets is None or not save or section not in self.keys:
+        if self.secrets is None or section not in self.keys:
+            return
+        if not save:
+            self.secrets.delete(section)             # "do not save" must not leave an older saved key to come back at the next start
             return
         try:
             self.secrets.put(section, self.key_address(settings, section), self.keys[section])

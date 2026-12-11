@@ -7,7 +7,7 @@ Security model (it can start local processes for stdio MCP servers and reaches y
   * binds to 127.0.0.1 only; the Host header must be loopback (blocks DNS rebinding);
   * every /api call needs a random per-launch token (sent as X-Lacore-Token; printed in the start URL
     fragment, so it is never sent to a server and never appears in logs);
-  * API keys are read from an environment variable (or typed in and kept in memory only); they are never
+  * API keys are read from an environment variable (or typed in on the page; a typed key is kept encrypted next to the settings file, see secretstore.py); they are never
     written to disk or returned by any endpoint. Other settings are saved in the user's profile.
 """
 from __future__ import annotations
