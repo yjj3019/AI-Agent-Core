@@ -37,6 +37,48 @@ class _LazyStore:
 class ConfigMixin:
     """Needs: settings, settings_path, keys, catalog, registry, mcp, lock, bench_report."""
 
+    # -- API keys kept encrypted on disk (secretstore.py) ---------------------------------------------------
+    @staticmethod
+    def key_address(settings: dict, section: str) -> str:
+        """The address a key of this section is for (embedding/rerank without their own address use the model server)."""
+        s = settings[section]
+        return str(s.get("url") if section == "vectordb" else s.get("base_url") or settings["model"]["base_url"])
+
+    def load_saved_keys(self) -> None:
+        """Use the saved key of every section whose address is exactly the one the key was saved for."""
+        if self.secrets is None:
+            return
+        for section in ("model", "embedding", "rerank", "vectordb"):
+            if section in self.keys:
+                continue
+            value = self.secrets.get(section, self.key_address(self.settings, section))
+            if value:
+                self.keys[section] = value
+                self.saved_keys.add(section)
+
+    def remember_key(self, section: str, settings: dict, save: bool) -> None:
+        """A key was typed on the page: keep it encrypted when asked to (and when there is a settings file to sit beside)."""
+        if self.secrets is None or not save or section not in self.keys:
+            return
+        try:
+            self.secrets.put(section, self.key_address(settings, section), self.keys[section])
+            self.saved_keys.add(section)
+        except (OSError, ValueError):
+            self.saved_keys.discard(section)         # not saving only means it must be typed again next time
+
+    def forget_key(self, section: str) -> dict:
+        """Delete a key from memory and from the encrypted file."""
+        if section not in ("model", "embedding", "rerank", "vectordb"):
+            raise ValueError("unknown section")
+        with self.lock:
+            self.keys.pop(section, None)
+            self.saved_keys.discard(section)
+            if self.secrets is not None:
+                self.secrets.delete(section)
+            if section == "model":
+                self.client = None
+        return self.settings_view()
+
     def persist(self) -> None:
         if self.settings_path:
             self.settings = S.save(self.settings_path, self.settings)
@@ -83,6 +125,7 @@ class ConfigMixin:
     def settings_view(self) -> dict:
         return {"settings": self.settings, "path": str(self.settings_path or ""),
                 "typed_keys": sorted(k for k, v in self.keys.items() if v),
+                "saved_keys": sorted(self.saved_keys), "key_storage": self.secrets.scheme if self.secrets else "",
                 "roles": {r: list(c) for r, c in S.role_map(self.settings).items()},
                 "server_models": list(self.server_models),
                 "mcp_connected": sorted(self.mcp.clients),
@@ -100,10 +143,14 @@ class ConfigMixin:
                 typed = body.get("key")
                 if isinstance(typed, str) and typed:
                     self.keys[section] = typed
+                    self.saved_keys.discard(section)
+                    self.remember_key(section, clean, bool(body.get("save_key", True)))
                 elif clean[section][field] != old[section][field] or clean[section]["api_key_env"]:
                     self.keys.pop(section, None)                 # never carry a key to another address
+                    self.saved_keys.discard(section)
             self.settings = clean
             self.persist()
+            self.load_saved_keys()
             if section == "models":
                 self.catalog = S.catalog(self.settings)
             self.refresh_vector_tool()

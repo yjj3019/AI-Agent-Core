@@ -47,11 +47,12 @@ details{margin:4px 0}summary{cursor:pointer;color:var(--mute);font-size:12px}
   <div class="card"><h2>1. 모델 서버 연결 (OpenAI 호환, 예: vLLM)</h2>
     <div class="row"><div><label>Base URL (끝이 /v1)</label><input type="text" id="c_url" placeholder="http://서버:8000/v1"></div>
       <div><label>환경변수 이름 (키 값이 아님. 환경변수를 안 만들었으면 비워 두세요)</label><input type="text" id="c_env" placeholder="비워 둠"></div></div>
-    <div class="row"><div><label>API 키 직접 입력 (메모리에만 보관, 다시 시작하면 다시 입력)</label><input type="password" id="c_key" autocomplete="off"></div>
+    <div class="row"><div><label>API 키 직접 입력 (비워 두면 저장된 키를 그대로 사용)</label><input type="password" id="c_key" autocomplete="off"></div>
       <div><label>사설 CA 인증서 파일 경로 (https, 폐쇄망)</label><input type="text" id="c_ca" placeholder="C:\certs\internal-ca.pem"></div>
       <div><label>요청 제한시간(초)</label><input type="number" id="c_to" value="300"></div></div>
     <label class="chk"><input type="checkbox" id="c_insecure"> 인증서 검증 끄기 (자체서명 서버 임시 시험 전용)</label>
-    <p><button class="b" id="c_go">연결</button></p><p class="mute" id="c_saved"></p><div id="c_out"></div></div>
+    <label class="chk"><input type="checkbox" id="c_save" checked> 입력한 키를 암호화해서 이 PC에 저장 (이 주소에서만 다시 사용)</label>
+    <p><button class="b" id="c_go">연결</button> <button class="b" id="c_forget" style="display:none">저장된 키 삭제</button></p><p class="mute" id="c_saved"></p><div id="c_out"></div></div>
   <div class="card"><h2>2. 모델 기능 확인 (probe)</h2>
     <p class="mute">서버가 실제로 도구 호출과 이미지 입력을 지원하는지 확인합니다. 결과를 이 세션에 적용하면 도구 호출 불가 모델은 텍스트 방식으로 전환됩니다.</p>
     <div id="p_models"></div><p><button class="b" id="p_go">확인 시작</button> <button class="b sec" id="p_apply" disabled>이 세션에 적용</button></p><div id="p_out"></div></div>
@@ -207,10 +208,11 @@ async function init() {
   } catch (e) { document.querySelector("main").prepend(banner("bad", "접속 토큰이 없습니다. 터미널에 출력된 주소(# 뒤 토큰 포함)로 다시 여세요.")); }
   showTab("connect");
 }
+$("c_forget").onclick = async () => { try { drawSettings(await api("/api/forget_key", {section: "model"})); $("c_out").replaceChildren(banner("ok", "키를 삭제했습니다.")); } catch (e) { $("c_out").replaceChildren(banner("bad", e.message)); } };
 $("c_go").onclick = async () => {
   $("c_out").replaceChildren("연결 중...");
   try {
-    const r = await api("/api/connect", {base_url: $("c_url").value, api_key_env: $("c_env").value, api_key: $("c_key").value, ca_file: $("c_ca").value, insecure: $("c_insecure").checked, timeout: +$("c_to").value});
+    const r = await api("/api/connect", {base_url: $("c_url").value, api_key_env: $("c_env").value, api_key: $("c_key").value, save_key: $("c_save").checked, ca_file: $("c_ca").value, insecure: $("c_insecure").checked, timeout: +$("c_to").value});
     $("c_key").value = ""; loadSettings();
     const out = [];
     if (!r.ok) out.push(banner("bad", "서버 응답 실패: " + r.error + " (주소 끝이 /v1 인지, 키·인증서 설정을 확인하세요)"));
@@ -329,9 +331,9 @@ async function loadAudit() { try { const r = await api("/api/audit"); $("u_rows"
 $("u_ref").onclick = loadAudit;
 $("r_go").onclick = async () => { const r = await api("/api/report"); const a = h("a", {href: URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], {type: "application/json"})), download: "lacore-report.json"}); document.body.append(a); a.click(); a.remove(); };
 const FIELDS = {
-  embedding: [["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "임베딩 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (저장 안 함)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
-  rerank: [["enabled", "벡터 DB 결과에 재순위 사용"], ["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "재순위 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (저장 안 함)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
-  vectordb: [["enabled", "채팅에서 벡터 DB 검색 사용"], ["url", "Qdrant 주소 (예: http://서버:6333)"], ["collection", "컬렉션 이름"], ["text_field", "본문이 든 payload 필드"], ["source_field", "출처가 든 payload 필드"], ["vector_name", "벡터 이름 (이름 있는 벡터일 때만)"], ["limit", "결과 수"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (저장 안 함)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
+  embedding: [["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "임베딩 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
+  rerank: [["enabled", "벡터 DB 결과에 재순위 사용"], ["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "재순위 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
+  vectordb: [["enabled", "채팅에서 벡터 DB 검색 사용"], ["url", "Qdrant 주소 (예: http://서버:6333)"], ["collection", "컬렉션 이름"], ["text_field", "본문이 든 payload 필드"], ["source_field", "출처가 든 payload 필드"], ["vector_name", "벡터 이름 (이름 있는 벡터일 때만)"], ["limit", "결과 수"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
 };
 let CFG = null;
 function drawForm(name, values, typed) {
@@ -354,8 +356,10 @@ async function saveSection(name, body) {
 }
 function drawSettings(v) {
   CFG = v; const s = v.settings;
-  $("s_path").textContent = v.path ? "설정 파일: " + v.path + " (키는 저장하지 않습니다)" : "설정을 메모리에만 보관합니다.";
-  $("c_saved").textContent = v.typed_keys.includes("model") ? "직접 입력한 모델 키가 이번 실행 동안 메모리에 있습니다." : "";
+  $("s_path").textContent = v.path ? "설정 파일: " + v.path + " (키는 암호화해서 secrets.json에 따로 저장)" : "설정을 메모리에만 보관합니다.";
+  const how = {dpapi: "Windows 계정 암호화(DPAPI): 이 PC의 이 사용자만 복호화", passphrase: "암호문(LACORE_MASTER_KEY)으로 암호화", "key-file": "암호화 키 파일을 옆에 둠: 파일 하나만 유출될 때만 보호"}[v.key_storage] || "";
+  $("c_saved").textContent = v.saved_keys.includes("model") ? `저장된 모델 키를 사용 중입니다 (${how}).` : v.typed_keys.includes("model") ? "입력한 모델 키가 이번 실행 동안만 메모리에 있습니다." : "";
+  $("c_forget").style.display = (v.saved_keys.includes("model") || v.typed_keys.includes("model")) ? "" : "none";
   $("s_ids").replaceChildren(...[...new Set([...v.server_models, ...Object.keys(S.profiles)])].map(m => h("option", {value: m})));
   $("s_roles").replaceChildren(...Object.keys(v.roles).map(r => { const i = h("input", {type: "text", list: "s_ids", id: "r_" + r, placeholder: "기본: " + v.roles[r].join(", ")}); i.value = (s.roles[r] || []).join(", "); return h("div", {}, h("label", {}, r), i); }));
   const ids = [...new Set([...v.server_models.filter(m => !S.profiles[m]), ...Object.keys(s.models), ...Object.values(s.roles).flat().filter(m => !S.profiles[m])])];

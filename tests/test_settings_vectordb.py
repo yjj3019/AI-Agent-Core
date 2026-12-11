@@ -207,7 +207,7 @@ class Console(unittest.TestCase):
             with e:
                 return e.code, json.loads(e.read())
 
-    def test_settings_survive_a_restart_without_keys_and_bench_runs(self):
+    def test_settings_and_encrypted_keys_survive_a_restart_and_bench_runs(self):
         self.open()
         url = f"http://127.0.0.1:{self.fake.server_port}/v1"
         self.assertTrue(self.call("/api/connect", {"base_url": url, "api_key": "typed-secret-value"})[1]["ok"])
@@ -236,11 +236,15 @@ class Console(unittest.TestCase):
         self.assertTrue(job["result"]["fake_server"])
         saved = self.path.read_text("utf-8")
         self.assertNotIn("secret-value", saved)
+        for f in self.path.parent.iterdir():                              # the keys are on disk only encrypted
+            self.assertNotIn(b"typed-secret-value", f.read_bytes())
+            self.assertNotIn(b"qdrant-secret-value", f.read_bytes())
 
         self.open()                                                      # a restart
         view = self.call("/api/settings")[1]
         self.assertEqual(view["settings"]["model"]["base_url"], url)
-        self.assertEqual((view["typed_keys"], view["mcp_connected"]), ([], []))     # saved MCP is not auto-started
+        self.assertEqual((view["typed_keys"], view["saved_keys"]), (["model", "vectordb"], ["model", "vectordb"]))   # keys come back from the encrypted store
+        self.assertEqual(view["mcp_connected"], [])                                  # saved MCP is not auto-started
         self.assertIn("stub", view["settings"]["mcp"])
         self.assertIsNotNone(self.app.registry.get("search_vector_db"))
         self.assertTrue(self.call("/api/mcp/connect", {"name": "stub"})[1]["added"])
