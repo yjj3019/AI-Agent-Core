@@ -7,6 +7,8 @@ change to those texts, shows which ones changed, and passes again after a delibe
 
 Review the diff of tests/golden/prompt_surface.json in the same commit as the change. (Idea after hermes-agent's
 tests/ci/test_prompt_surface.py, MIT; written from the description.)"""
+import ast
+import hashlib
 import importlib
 import json
 import os
@@ -23,6 +25,43 @@ GOLDEN = Path(__file__).parent / "golden" / "prompt_surface.json"
 SKIP_MODULES = {"lacore.devserver", "lacore.agentbench"}              # test fixtures and task text, not model-facing prompts
 
 
+_CONSTS: dict[str, str] = {}
+
+
+def _text_of(node) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):      # "A" + "B", or CONSTANT + "B"
+        return _text_of(node.left) + _text_of(node.right)
+    if isinstance(node, ast.Name):
+        return _CONSTS.get(node.id, "")
+    if isinstance(node, ast.JoinedStr):                       # an f-string: its fixed parts
+        return "".join(v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+    return ""
+
+
+def inline_texts(source: str) -> list[str]:
+    """Long string literals that are written straight into a message the model will read: arguments of `_append_user(...)`
+    and the value of a `"content"` key in a dict. Found from the source, so a new notice is caught without anyone remembering
+    to turn it into a constant."""
+    out = []
+    tree = ast.parse(source)
+    _CONSTS.clear()
+    for node in tree.body:                                   # module-level NAME = "text" constants, so CONSTANT + "..." resolves
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            t = _text_of(node.value)
+            if t:
+                _CONSTS[node.targets[0].id] = t
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_append_user":
+            out += [_text_of(a) for a in node.args[1:]]
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and k.value == "content":
+                    out.append(_text_of(v))
+    return [t for t in out if len(t) >= 40]
+
+
 def collect() -> dict:
     out: dict = {}
     for mod in sorted(pkgutil.walk_packages(lacore.__path__, "lacore."), key=lambda i: i.name):
@@ -36,6 +75,11 @@ def collect() -> dict:
             if name.isupper() and not name.startswith("_X") and isinstance(value, str) and len(value) >= 40 \
                     and getattr(m, "__name__", "") == mod.name:
                 out[f"{mod.name}.{name}"] = value
+    for mod in sorted(pkgutil.iter_modules(lacore.__path__), key=lambda i: i.name):
+        if f"lacore.{mod.name}" in SKIP_MODULES or mod.name == "webui":
+            continue
+        for t in inline_texts((Path(lacore.__path__[0]) / f"{mod.name}.py").read_text("utf-8"))                 if (Path(lacore.__path__[0]) / f"{mod.name}.py").exists() else []:
+            out[f"lacore.{mod.name}:inline:{hashlib.sha1(t.encode()).hexdigest()[:8]}"] = t
     from lacore.context import PlanBoard, ResultVault
     from lacore.tools import ToolRegistry
     for label, spec in (("recall_result", ResultVault().tool()), ("update_plan", PlanBoard().tool())):

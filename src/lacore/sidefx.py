@@ -54,17 +54,28 @@ class SideEffectLedger:
 
     def _state(self) -> dict[str, dict]:
         """entry id -> latest record. Unreadable lines are skipped (a torn last line must not lose the rest)."""
-        out: dict[str, dict] = {}
         if not self.path.exists():
-            return out
-        for raw in self.path.read_text("utf-8", errors="replace").splitlines():
-            try:
-                r = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(r, dict) and isinstance(r.get("id"), str):
-                prev = out.get(r["id"], {})
-                out[r["id"]] = {**prev, **r}
+            return {}
+        try:
+            st = self.path.stat()
+            sig = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            sig = None
+        cached = getattr(self, "_cache", None)
+        if sig is not None and cached is not None and cached[0] == sig:       # the file did not change: do not parse it again
+            out = {k: dict(v) for k, v in cached[1].items()}
+        else:
+            out = {}
+            for raw in self.path.read_text("utf-8", errors="replace").splitlines():
+                try:
+                    r = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("id"), str):
+                    prev = out.get(r["id"], {})
+                    out[r["id"]] = {**prev, **r}
+            if sig is not None:
+                self._cache = (sig, {k: dict(v) for k, v in out.items()})
         for r in out.values():                        # in flight in another process = outcome cannot be known
             if r.get("state") == IN_FLIGHT and r.get("proc") != self._proc:
                 r["state"] = UNKNOWN

@@ -108,24 +108,58 @@ def _fold_content(old, new):
     return [*_parts(old), {"type": "text", "text": FOLD_SEP.strip("\n")}, *_parts(new)]
 
 
+CONTINUE_NOTICE = "Your answer was cut off by the output limit."
+
+
+def _overlap(tail: str, head: str, min_overlap: int = 32) -> int:
+    """Length of the longest suffix of `tail` that is also a prefix of `head` (0 when shorter than min_overlap). Linear."""
+    probe = head[:2000] + chr(0) + tail[-2000:]
+    pi = [0] * len(probe)
+    k = 0
+    for i in range(1, len(probe)):
+        while k and probe[i] != probe[k]:
+            k = pi[k - 1]
+        if probe[i] == probe[k]:
+            k += 1
+        pi[i] = k
+    ov = pi[-1] if probe else 0
+    return ov if ov >= min_overlap else 0
+
+
+class _SeamFilter:
+    """Passes the pieces of a continuation to the caller's on_delta without the words the model repeated at the seam.
+    The start of the piece (up to HOLD characters) is held back until the overlap with the text already shown is known;
+    flush() releases whatever is still held."""
+    HOLD = 2000
+
+    def __init__(self, shown: str, sink):
+        self.shown, self.sink, self.buf, self.done = shown, sink, "", False
+
+    def __call__(self, piece: str) -> None:
+        if self.done:
+            self.sink(piece)
+            return
+        self.buf += piece
+        if len(self.buf) >= self.HOLD:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.done:
+            return
+        self.done = True
+        text = self.buf[_overlap(self.shown, self.buf):]
+        self.buf = ""
+        if text:
+            self.sink(text)
+
+
 def join_continuations(parts: list[str], min_overlap: int = 32) -> str:
     """Join pieces of one answer. A model asked to continue often repeats the last words it wrote; when the end of the text
     so far equals the start of the next piece for at least `min_overlap` characters, that overlap is dropped once
     (longest-overlap match by the prefix function, so it is linear in the length)."""
     out = parts[0] if parts else ""
     for nxt in parts[1:]:
-        head, tail = nxt[:2000], out[-2000:]
-        probe = head + chr(0) + tail
-        pi = [0] * len(probe)
-        k = 0
-        for i in range(1, len(probe)):
-            while k and probe[i] != probe[k]:
-                k = pi[k - 1]
-            if probe[i] == probe[k]:
-                k += 1
-            pi[i] = k
-        overlap = pi[-1] if probe else 0
-        out += nxt[overlap:] if overlap >= min_overlap else nxt
+        out += nxt[_overlap(out, nxt, min_overlap):]
     return out
 
 
@@ -458,6 +492,8 @@ class AgentLoop:
         while st.it < self.max_iterations:
             st.it += 1
             if st.cancel.is_set():
+                if st.parts:                              # cancelled between pieces: keep what was written
+                    return self._finish_parts(st, "", "cancelled")
                 return self._done(st, "", "cancelled")
             try:
                 st.msgs = self._compress(st, int(max(self.budget.compress_at - _schema_tokens(schemas),
@@ -473,7 +509,7 @@ class AgentLoop:
                 return self._done(st, str(e), "budget")
             except LLMError as e:
                 if st.parts:                              # a continuation failed: the earlier pieces are not lost
-                    return self._finish_parts(st, "", "truncated")
+                    return self._finish_parts(st, "", "cancelled" if st.cancel.is_set() else "truncated")
                 if st.cancel.is_set():
                     return self._done(st, "", "cancelled")
                 return self._done(st, str(e), "error", e.reason)
@@ -486,9 +522,13 @@ class AgentLoop:
             if not calls:
                 ignored = bool(res.tool_calls and not schemas and not self._text_mode)
                 cut = res.finish_reason == "length"
-                if self.repetition_chars and (res.finish_reason == "repetition" or
-                                              is_runaway_repetition(res.content, self.repetition_chars)):
-                    text = trim_repetition(res.content)
+                # An answer cut by the output limit that ends in a loop is already known to be broken, so a lower bar
+                # applies there: with a small context window the whole reply may be shorter than repetition_chars.
+                joined = join_continuations([*st.parts, res.content]) if st.parts else res.content
+                bar = min(self.repetition_chars, 4000) if cut else self.repetition_chars
+                if res.finish_reason == "repetition" or (self.repetition_chars and is_runaway_repetition(joined, bar)):
+                    text = trim_repetition(joined)
+                    self._drop_pieces(st)
                     st.msgs.append({"role": "assistant", "content": text})
                     out = self._done(st, text, "repetition")
                     out.diagnosis = "the model fell into a loop and repeated the same text until its output limit"
@@ -501,7 +541,7 @@ class AgentLoop:
                     st.parts.append(res.content)
                     st.conts += 1
                     st.msgs.append({"role": "assistant", "content": res.content})
-                    _append_user(st.msgs, "Your answer was cut off by the output limit. Continue exactly where you stopped. "
+                    _append_user(st.msgs, CONTINUE_NOTICE + " Continue exactly where you stopped. "
                                  "Do not repeat what you already wrote and do not start over.")
                     continue
                 if st.parts:
@@ -635,8 +675,13 @@ class AgentLoop:
             kw["on_attempt"] = hook
         if st.limits and st.limits.remaining_seconds() is not None:
             kw["timeout"] = max(1.0, st.limits.remaining_seconds())
+        seam = None
         if st.on_delta is not None:
-            kw["on_delta"] = st.on_delta
+            if st.parts:                                  # a continuation: do not show the words repeated at the seam
+                seam = _SeamFilter(join_continuations(list(st.parts)), st.on_delta)
+                kw["on_delta"] = seam
+            else:
+                kw["on_delta"] = st.on_delta
         if (self.vision_fallback_role and has_images(st.msgs)
                 and not chain_supports_vision(self.router, self.role)):
             def charge(u: dict) -> None:            # caption calls cost tokens and calls like any other
@@ -654,6 +699,8 @@ class AgentLoop:
                 raise
             st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
             res = self.router.chat(self.role, st.msgs, schemas, **kw)
+        if seam is not None:
+            seam.flush()
         st.usage["calls"] += 1
         st.usage["prompt_tokens"] += int(res.usage.get("prompt_tokens") or 0)
         st.usage["completion_tokens"] += int(res.usage.get("completion_tokens") or 0)
@@ -814,11 +861,13 @@ class AgentLoop:
                 st.mutated = True                   # a write that passed validation may have had effects, even if it fails
         if self.parallel_tools > 1 and len(todo) > 1 and all(prepared[i][3] for i in todo):
             with ThreadPoolExecutor(max_workers=min(self.parallel_tools, len(todo))) as ex:
-                for i, t in zip(todo, ex.map(lambda i: self._run_tool(prepared[i][1], prepared[i][2], st), todo)):
+                for i, t in zip(todo, ex.map(lambda i: (self._run_tool(prepared[i][1], prepared[i][2], st) if not st.cancel.is_set()
+                                                       else "ERROR: not run: the run was cancelled"), todo)):
                     texts[i] = t
         else:
             for i in todo:
-                texts[i] = self._run_tool(prepared[i][1], prepared[i][2], st)
+                texts[i] = (self._run_tool(prepared[i][1], prepared[i][2], st) if not st.cancel.is_set()
+                            else "ERROR: not run: the run was cancelled")      # a stop must not let the rest of the batch write
         if from_text:     # text protocol: no tool role; results come back in one user turn
             st.msgs.append({"role": "assistant", "content": content})
             st.msgs.append({"role": "user", "content": "\n\n".join(
@@ -845,11 +894,24 @@ class AgentLoop:
     def _finish_parts(st: _Run, last: str, reason: str) -> RunResult:
         """An answer written in several pieces: join them, keep ONE assistant message in the history."""
         text = join_continuations([*st.parts, last] if last else list(st.parts))
-        n = 2 * len(st.parts)                                  # the exchange is the last n messages (an index would go stale if the context was compressed)
-        if len(st.msgs) >= n and st.msgs[-n].get("role") == "assistant" and st.msgs[-n].get("content") == st.parts[0]:
-            del st.msgs[-n:]
+        AgentLoop._drop_pieces(st)
         st.msgs.append({"role": "assistant", "content": text})
         return AgentLoop._done(st, text, reason)
+
+    @staticmethod
+    def _drop_pieces(st: _Run) -> None:
+        """Take the continuation exchange (the pieces and our "continue" requests) off the end of the history, so one
+        answer is left. Matches by content, so it still works after the context was compressed."""
+        pieces = set(st.parts)
+        while st.msgs:
+            m = st.msgs[-1]
+            c = m.get("content")
+            if m.get("role") == "assistant" and c in pieces and not m.get("tool_calls"):
+                st.msgs.pop()
+            elif m.get("role") == "user" and isinstance(c, str) and c.startswith(CONTINUE_NOTICE):
+                st.msgs.pop()
+            else:
+                break
 
     @staticmethod
     def _done(st: _Run, final: str, reason: str, error_reason: Reason | None = None) -> RunResult:

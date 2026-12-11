@@ -58,8 +58,10 @@ class IdleWatchdog:
                 return
 
     # -- instruments: each wraps something so that using it is a sign of life ---------------------------
-    def router(self, router):
-        """A router whose chat() touches the watchdog before and after the request. Everything else is forwarded."""
+    def router(self, router, stream_progress: bool = False):
+        """A router whose chat() touches the watchdog before and after the request, and on every streamed piece when the
+        caller streams. stream_progress=True makes the requests stream (a touch-only on_delta) so that a model that is
+        writing counts as alive and idle_seconds can be much shorter than the request timeout. Everything else is forwarded."""
         wd = self
 
         class _Stamped:
@@ -68,6 +70,14 @@ class IdleWatchdog:
 
             def chat(self, *a, **kw):
                 wd.touch()
+                inner = kw.get("on_delta")
+                if inner is not None:
+                    def delta(piece, _inner=inner):
+                        wd.touch()
+                        _inner(piece)
+                    kw["on_delta"] = delta
+                elif stream_progress:
+                    kw["on_delta"] = lambda piece: wd.touch()
                 try:
                     return router.chat(*a, **kw)
                 finally:

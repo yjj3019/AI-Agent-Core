@@ -119,7 +119,7 @@ def _norm(s: str) -> str:
     return " ".join(str(s).split()).casefold()
 
 
-_LOOP_MADE = ("Your previous tool call", "Iteration limit reached", "A check of your answer", "Continue towards the goal")
+_LOOP_MADE = ("Your answer was cut off", "Your previous tool call", "Iteration limit reached", "A check of your answer", "Continue towards the goal")
 
 
 def _typed_part(c: str) -> str:
@@ -216,15 +216,44 @@ class SkillStore:
             _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
             return e["state"]
 
+    def touch(self, name: str) -> None:
+        """A skill was loaded: it is in use, whoever scores the run (a host without LearningRun.finish included)."""
+        try:
+            with self._lock:
+                ledger = self._read()
+                e = ledger.get(name)
+                if isinstance(e, dict):
+                    e["last_used"] = self.clock()
+                    if e.get("state") == "stale":
+                        e["state"] = "active"
+                    _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
+        except Exception:
+            pass
+
     def lifecycle(self) -> dict[str, str]:
         """Age the skills by when they were last loaded (or written): active -> stale after stale_days, stale -> archived
         after archive_days. Returns {name: new state} for the ones that changed. Never deletes: an archived skill keeps its
-        files and `restore` makes it active again. Call it from a housekeeping step; it is cheap."""
+        files and `restore` makes it active again. Call it from a housekeeping step (at most hourly is plenty); it is cheap.
+        Assumption: the host calls it at least once a day while it runs. A gap of more than a day between calls is treated as
+        the host having been off, and that time is not counted as disuse."""
         if not (self.stale_days or self.archive_days):
             return {}
         now, changed = self.clock(), {}
         with self._lock:
             ledger = self._read()
+            marker = self.root / "lifecycle.json"
+            try:
+                last_check = float(json.loads(marker.read_text("utf-8")).get("at", 0.0))
+            except (OSError, ValueError, AttributeError):
+                last_check = 0.0
+            gap = now - last_check if last_check else 0.0
+            if gap > 86400.0:                                # the host was not running: that time is not time the skills went unused
+                for e in ledger.values():
+                    if isinstance(e, dict):
+                        key = "last_used" if e.get("last_used") else "created"
+                        if e.get(key):
+                            e[key] = min(now, float(e[key]) + gap)
+                _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
             for name, e in ledger.items():
                 if not isinstance(e, dict) or e.get("pinned") or e.get("state") not in ("active", "stale"):
                     continue
@@ -242,6 +271,7 @@ class SkillStore:
                     e["state"] = changed[name] = new
             if changed or any(isinstance(e, dict) and e.get("created") == now for e in ledger.values()):
                 _atomic_write(self._ledger, json.dumps(ledger, ensure_ascii=False, indent=1))
+            _atomic_write(marker, json.dumps({"at": now}))
         return changed
 
     def restore(self, name: str) -> None:
@@ -292,6 +322,7 @@ class SkillStore:
                 return "No active skill with that name."
             if on_load:
                 on_load(name)
+            self.touch(name)
             return (self.root / name / "SKILL.md").read_text("utf-8")
 
         return ToolSpec("load_skill", "Load a saved procedure by name.",
@@ -462,10 +493,14 @@ class LearningRun:
         """`base` plus saved notes, the index of active skills and the notes that match `task`. Stable text first
         (it caches), what depends on the task last."""
         c, parts = self._ctx, [base or ""]
-        if c.notes is not None:
-            parts.append(c.notes.prompt_block())
-        if c.skills is not None and skills:
-            parts.append(c.skills.index_block())
+        for what, make in ((c.notes, lambda: c.notes.prompt_block()), (c.skills if skills else None, lambda: c.skills.index_block())):
+            if what is None:
+                continue
+            try:
+                parts.append(make())
+            except Exception as e:                         # a damaged notes or ledger file must not fail every job
+                c.problems[type(e).__name__] = c.problems.get(type(e).__name__, 0) + 1
+                parts.append("")
         if c.memory is not None and task:
             try:
                 parts.append(c.memory.recall(task, c.recall_tokens, c.recall_limit))
@@ -515,6 +550,7 @@ class LearningContext:
                  recall_tokens: int = 600, recall_limit: int = 3):
         self.notes, self.skills, self.memory = notes, skills, memory
         self.recall_tokens, self.recall_limit = recall_tokens, recall_limit
+        self.problems: dict[str, int] = {}                 # {exception name: times} for learning files that could not be read
 
     def begin(self) -> LearningRun:
         return LearningRun(self)
