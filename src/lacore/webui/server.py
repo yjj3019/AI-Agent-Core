@@ -7,7 +7,7 @@ Security model (it can start local processes for stdio MCP servers and reaches y
   * binds to 127.0.0.1 only; the Host header must be loopback (blocks DNS rebinding);
   * every /api call needs a random per-launch token (sent as X-Lacore-Token; printed in the start URL
     fragment, so it is never sent to a server and never appears in logs);
-  * API keys are read from an environment variable (or typed in and kept in memory only); they are never
+  * API keys are read from an environment variable (or typed in on the page; a typed key is kept encrypted next to the settings file, see secretstore.py); they are never
     written to disk or returned by any endpoint. Other settings are saved in the user's profile.
 """
 from __future__ import annotations
@@ -42,6 +42,7 @@ from ..mcp import MCPManager, ServerConfig
 from ..models import Catalog
 from ..multimodal import user_content
 from ..policy import PolicyGate
+from ..secretstore import SecretStore
 from ..probe import probe_catalog
 from ..redact import redact
 from ..routing import AdaptiveAgent, AdaptiveResult, assess
@@ -97,7 +98,10 @@ class App(ConfigMixin):
             if v:
                 self.settings["model"][k] = v
         self.settings = S.validate(self.settings)
-        self.keys: dict[str, str] = {}               # typed-in keys by endpoint: memory only
+        self.keys: dict[str, str] = {}               # keys by endpoint, in memory; saved ones are loaded from the encrypted store
+        self.secrets = SecretStore(self.settings_path.with_name("secrets.json")) if self.settings_path else None
+        self.saved_keys: set[str] = set()            # sections whose key came from (or went to) the encrypted store
+        self.load_saved_keys()
         self.server_models: list[str] = []
         self.fake_server = False
         self.bench_report: dict | None = None
@@ -154,13 +158,18 @@ class App(ConfigMixin):
                 "timeout": float(body.get("timeout") or 300)}})
             if isinstance(typed, str) and typed.strip():
                 self.keys["model"] = typed.strip()
+                self.saved_keys.discard("model")
+                self.remember_key("model", clean, bool(body.get("save_key", True)))
             elif clean["model"]["base_url"] != old["model"]["base_url"] or clean["model"]["api_key_env"]:
                 self.keys.pop("model", None)         # never carry a typed key to another address
+                self.saved_keys.discard("model")
             self.settings = clean
             self.persist()
+            if "model" not in self.keys:
+                self.load_saved_keys()               # a key saved for exactly this address is used again
         self.client, self.server_models, self.fake_server = None, [], False
         self.client = S.client_for(self.settings, "model", self.keys, max_retries=1)
-        source = "typed" if self.keys.get("model") else "env" if self.cfg["api_key_env"] else "none"
+        source = ("saved" if "model" in self.saved_keys else "typed") if self.keys.get("model") else "env" if self.cfg["api_key_env"] else "none"
         info: dict = {"ok": True, "key_source": source}
         try:
             raw = self.client.models_raw(timeout=20)
@@ -553,6 +562,8 @@ def make_handler(app: App):
                     return self._send(200, app.mcp_connect(str(b.get("name") or ""), str(b.get("token") or "")))
                 if p == "/api/mcp/remove":
                     return self._send(200, app.mcp_remove(str(b.get("name") or "")))
+                if p == "/api/forget_key":
+                    return self._send(200, app.forget_key(str(b.get("section") or "")))
                 if p == "/api/settings":
                     return self._send(200, app.settings_update(b))
                 if p == "/api/vectordb/test":
