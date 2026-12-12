@@ -26,6 +26,7 @@ import re
 import secrets
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
@@ -133,11 +134,13 @@ def _overlap(tail: str, head: str, min_overlap: int = 32) -> int:
 class _SeamFilter:
     """Passes the pieces of a continuation to the caller's on_delta without the words the model repeated at the seam.
     The start of the piece (up to HOLD characters) is held back until the overlap with the text already shown is known;
-    flush() releases whatever is still held."""
+    flush() releases whatever is still held. at_lines: the text shown ends at a line boundary, so the piece is treated
+    exactly as the final answer treats it (_next_lines)."""
     HOLD = 2000
 
-    def __init__(self, shown: str, sink):
+    def __init__(self, shown: str, sink, at_lines: bool = False):
         self.shown, self.sink, self.buf, self.done = shown, sink, "", False
+        self.at_lines = at_lines and shown.endswith("\n")
 
     def __call__(self, piece: str) -> None:
         if self.done:
@@ -151,7 +154,7 @@ class _SeamFilter:
         if self.done:
             return
         self.done = True
-        text = self.buf[_overlap(self.shown, self.buf):]
+        text = _next_lines(self.shown, self.buf) if self.at_lines else self.buf[_overlap(self.shown, self.buf):]
         self.buf = ""
         if text:
             self.sink(text)
@@ -172,27 +175,48 @@ def _cut_at_line(text: str) -> tuple[str, str]:
     return text[:end], rest
 
 
+# Lines that legitimately come twice in a row: punctuation only, a lone markup tag, a block closer. Saying one of these
+# again is never removed: a doubled closer can be seen, a missing one cannot.
+_STRUCTURAL = re.compile(r"\s*(?:[^\w]*|</?[\w:.-]+(?:\s[^<>]*)?/?>|(?:end|else)\b\W*)\s*")
+REWIND_MAX = 50
+
+
+def _said_again(written: list[str], piece: list[str]) -> int:
+    """How many lines at the start of `piece` only repeat the end of what was written. When in doubt, 0."""
+    counts = Counter(written)
+    for k in range(min(len(written), len(piece), REWIND_MAX), 1, -1):    # several lines: all must be unmistakable
+        block = written[-k:]
+        if piece[:k] == block and sum(map(bool, block)) >= 2 and all(counts[x] == 1 for x in block if x):
+            return k
+    last = written[-1]
+    if not piece or piece[0] != last or _STRUCTURAL.fullmatch(last):
+        return 0
+    return 0 if len(written) > 1 and written[-2] == last else 1          # rows that already repeat go on repeating
+
+
 def _next_lines(written: str, piece: str) -> str:
     """A continuation of text that ends at a line boundary: without the blank lines the model opened with, and without the
-    last written line when the model says it again. Indentation is kept."""
+    written lines the model says again (see _said_again). Indentation is kept."""
     body = piece.lstrip("\r\n")
-    last = written.rstrip("\r\n").rsplit("\n", 1)[-1]
-    first, sep, rest = body.partition("\n")
-    if last.strip() and first.rstrip() == last.rstrip():
-        body = rest.lstrip("\r\n") if sep else ""
+    lines = body.split("\n")
+    drop = _said_again([x.rstrip() for x in written.rstrip("\r\n").split("\n")], [x.rstrip() for x in lines])
+    if drop:
+        body = "\n".join(lines[drop:]).lstrip("\r\n")
     # blank lines the answer merely starts with (a server's habit) say nothing about its style
     if body and "\n\n" in written.strip() and not written.endswith("\n\n"):
         body = "\n" + body                               # this text separates paragraphs with blank lines: keep doing so
     return body
 
 
-def join_continuations(parts: list[str], min_overlap: int = 32) -> str:
+def join_continuations(parts: list[str], min_overlap: int = 32, at_lines: bool = False) -> str:
     """Join pieces of one answer. A model asked to continue often repeats the last words it wrote; when the end of the text
     so far equals the start of the next piece for at least `min_overlap` characters, that overlap is dropped once
-    (longest-overlap match by the prefix function, so it is linear in the length)."""
+    (longest-overlap match by the prefix function, so it is linear in the length).
+    at_lines: where the text so far ends with a newline the next piece was already cleaned by _next_lines and is appended
+    as it is; cutting an overlap there would remove repeated rows that belong to the answer."""
     out = parts[0] if parts else ""
     for nxt in parts[1:]:
-        out += nxt[_overlap(out, nxt, min_overlap):]
+        out += nxt if at_lines and out.endswith("\n") else nxt[_overlap(out, nxt, min_overlap):]
     return out
 
 
@@ -563,8 +587,8 @@ class AgentLoop:
                 # applies there: with a small context window the whole reply may be shorter than repetition_chars.
                 content = res.content
                 if self.line_resume and st.parts and st.parts[-1].endswith("\n"):
-                    content = _next_lines(join_continuations(list(st.parts)), content)
-                joined = join_continuations([*st.parts, content]) if st.parts else content
+                    content = _next_lines(join_continuations(list(st.parts), at_lines=True), content)
+                joined = join_continuations([*st.parts, content], at_lines=self.line_resume) if st.parts else content
                 bar = min(self.repetition_chars, 4000) if cut else self.repetition_chars
                 if res.finish_reason == "repetition" or (self.repetition_chars and is_runaway_repetition(joined, bar)):
                     text = trim_repetition(joined)
@@ -722,7 +746,8 @@ class AgentLoop:
         seam = None
         if st.on_delta is not None:
             if st.parts:                                  # a continuation: do not show the words repeated at the seam
-                seam = _SeamFilter(join_continuations(list(st.parts)), st.on_delta)
+                seam = _SeamFilter(join_continuations(list(st.parts), at_lines=self.line_resume), st.on_delta,
+                                   at_lines=self.line_resume)
                 kw["on_delta"] = seam
             else:
                 kw["on_delta"] = st.on_delta
@@ -934,10 +959,9 @@ class AgentLoop:
         st.fails = 0 if clean else st.fails + 1      # only a fully clean batch resets: one good call cannot mask denials
         return None
 
-    @staticmethod
-    def _finish_parts(st: _Run, last: str, reason: str) -> RunResult:
+    def _finish_parts(self, st: _Run, last: str, reason: str) -> RunResult:
         """An answer written in several pieces: join them, keep ONE assistant message in the history."""
-        text = join_continuations([*st.parts, last] if last else list(st.parts))
+        text = join_continuations([*st.parts, last] if last else list(st.parts), at_lines=self.line_resume)
         if not last:
             text += st.held                  # nothing replaced the line that was taken off: give it back
         AgentLoop._drop_pieces(st)
