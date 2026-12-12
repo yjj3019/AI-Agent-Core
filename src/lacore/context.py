@@ -48,6 +48,12 @@ class ResultVault:
         with self._lock:
             return self._data.get((session, ref))
 
+    def drop(self, session: str) -> None:
+        """Forget everything kept for one session (its conversation is gone)."""
+        with self._lock:
+            for key in [k for k in self._data if k[0] == session]:
+                self._size -= len(self._data.pop(key))
+
     def tool(self, page_chars: int = 8000) -> ToolSpec:
         def recall(id: str, offset: int = 0):
             text = self.get(current_session(), id)

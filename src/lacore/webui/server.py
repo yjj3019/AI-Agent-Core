@@ -35,6 +35,7 @@ from ..attachments import AttachmentError, AttachmentSet
 from ..calib import evaluate as calib_evaluate
 from ..calib import load as calib_load
 from ..cancel import CancelToken
+from ..context import ResultVault
 from ..client import ChatClient, Router
 from ..errors import LLMError
 from ..goal import VerifiedAgent
@@ -110,6 +111,8 @@ class App(ConfigMixin):
         self.registry = ToolRegistry(allow_mutating=True)
         self.notes: list[str] = []
         self._demo_tools()
+        self.vault = ResultVault()               # tool output too long for the conversation stays readable
+        self.registry.register(self.vault.tool())
         self.gate = PolicyGate(approver=lambda spec, args: "pending")
         self.mcp = MCPManager(self.registry)
         self.state_key = secrets.token_bytes(32)
@@ -212,7 +215,7 @@ class App(ConfigMixin):
 
     def _agent(self, registry: ToolRegistry | None = None) -> AdaptiveAgent:
         return AdaptiveAgent(self.router(), registry or self.registry, self.gate,
-                             state_key=self.state_key, max_calls=120, vision_fallback_role="fast")
+                             state_key=self.state_key, max_calls=120, vision_fallback_role="fast", vault=self.vault)
 
     # -- attachments -------------------------------------------------------------------------------------
     def attach(self, conv: str, files: list) -> list[str]:
@@ -246,16 +249,21 @@ class App(ConfigMixin):
                 reg.register(spec)
         return reg
 
+    def forget_conversation(self, conv: str) -> None:
+        self.convs.pop(conv, None)
+        self.vault.drop(conv)
+
     def _finish_run(self, job: Job, adaptive: AdaptiveResult | None, r, conv: str, start: int) -> None:
         if adaptive is not None:
             job.adaptive = adaptive
         elif job.adaptive is not None:               # resumed run: keep the tiers of the original attempt
-            job.adaptive = AdaptiveResult(r, job.adaptive.tiers, job.adaptive.reasons, r.usage, job.adaptive.limits)
+            job.adaptive = AdaptiveResult(r, job.adaptive.tiers, job.adaptive.reasons, r.usage, job.adaptive.limits,
+                                          note=job.adaptive.note)
         ad = job.adaptive
         self.convs.pop(conv, None)
         self.convs[conv] = r.messages
         while len(self.convs) > MAX_CONVERSATIONS:      # least recently used goes first
-            del self.convs[next(iter(self.convs))]
+            self.forget_conversation(next(iter(self.convs)))
         job.result = {"final": r.final, "stop_reason": r.stop_reason, "iterations": r.iterations,
                       "usage": r.usage, "mutated": r.mutated, "tiers": ad.tiers if ad else [],
                       "reasons": ad.reasons if ad else [], "pending": r.pending,
@@ -300,10 +308,10 @@ class App(ConfigMixin):
         if job.question is None or not r.ok:
             return r, None
         checker = VerifiedAgent(self.router(), job.registry, self.gate,
-                                role=tiers[-1], state_key=self.state_key, vision_fallback_role="fast")
+                                role=tiers[-1], state_key=self.state_key, vision_fallback_role="fast", vault=self.vault)
         v = checker.check(job.question, r, session_id=conv, cancel=job.cancel, limits=limits)
         v.result.usage = v.usage
-        return v.result, {"status": v.status, "issues": v.issues, "revisions": v.revisions}
+        return v.result, {"status": v.status, "issues": v.issues, "revisions": v.revisions, "why": v.why}
 
     def approve(self, job: Job, src: Job, decisions: dict) -> None:
         if src.adaptive is None or src.adaptive.result.stop_reason != "needs_approval":
@@ -574,7 +582,7 @@ def make_handler(app: App):
                 if p == "/api/mcp/call":
                     return self._send(200, app.mcp_call(b))
                 if p == "/api/reset":
-                    app.convs.pop(str(b.get("conv") or ""), None)
+                    app.forget_conversation(str(b.get("conv") or ""))
                     with app.lock:
                         old = app.attached.pop(str(b.get("conv") or ""), None)
                     if old:
