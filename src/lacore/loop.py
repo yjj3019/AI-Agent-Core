@@ -109,6 +109,10 @@ def _fold_content(old, new):
 
 
 CONTINUE_NOTICE = "Your answer was cut off by the output limit."
+CONTINUE_REDO_LINE = ("Your last line was unfinished and has been removed: continue with that line, written again in full, "
+                      "then go on.")
+CONTINUE_NEXT_LINE = "Continue with the next line."
+CONTINUE_IN_PLACE = "Continue exactly where you stopped."
 
 
 def _overlap(tail: str, head: str, min_overlap: int = 32) -> int:
@@ -151,6 +155,35 @@ class _SeamFilter:
         self.buf = ""
         if text:
             self.sink(text)
+
+
+# A continuation starts again at a line boundary. Splicing in the middle of a line goes wrong in ways no join can repair
+# afterwards: the model opens with blank lines (splitting a half-written number in two), restarts the line it was writing, or
+# loses the space before its next word. So the unfinished last line is taken off before the model is asked to go on.
+LINE_REDO_MAX = 500                  # a longer unfinished "line" is a paragraph: throwing it away would cost too much
+
+
+def _cut_at_line(text: str) -> tuple[str, str]:
+    """(whole lines, unfinished rest). The rest is "" when there is nothing safe to take off."""
+    end = text.rfind("\n") + 1
+    rest = text[end:]
+    if not end or not rest or len(rest) > LINE_REDO_MAX or not text[:end].strip():
+        return text, ""
+    return text[:end], rest
+
+
+def _next_lines(written: str, piece: str) -> str:
+    """A continuation of text that ends at a line boundary: without the blank lines the model opened with, and without the
+    last written line when the model says it again. Indentation is kept."""
+    body = piece.lstrip("\r\n")
+    last = written.rstrip("\r\n").rsplit("\n", 1)[-1]
+    first, sep, rest = body.partition("\n")
+    if last.strip() and first.rstrip() == last.rstrip():
+        body = rest.lstrip("\r\n") if sep else ""
+    # blank lines the answer merely starts with (a server's habit) say nothing about its style
+    if body and "\n\n" in written.strip() and not written.endswith("\n\n"):
+        body = "\n" + body                               # this text separates paragraphs with blank lines: keep doing so
+    return body
 
 
 def join_continuations(parts: list[str], min_overlap: int = 32) -> str:
@@ -198,6 +231,7 @@ class _Run:
     run_id: str | None = None   # checkpoint key (None = no checkpointing for this run)
     parts: list = field(default_factory=list)   # pieces of one answer cut by the output limit and continued (max_continuations)
     cont_from: int | None = None                # index in msgs where the continuation exchange began
+    held: str = ""                              # the unfinished last line taken off before asking for more
     nogain: int = 0             # consecutive compactions that left the context over its target (see AgentLoop._compress)
 
 
@@ -212,7 +246,7 @@ class AgentLoop:
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
                  repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0,
-                 max_continuations: int = 3, repetition_chars: int = 16000):
+                 max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -235,6 +269,8 @@ class AgentLoop:
         max_continuations: a plain answer cut by the output limit is continued this many times ("continue exactly where
         you stopped"); the pieces are joined with the repeated seam removed, and the history keeps ONE answer. If it is
         still cut after that the run ends "truncated" with everything written so far. 0 = the old behaviour (stop at once).
+        line_resume: ask for the continuation from a line boundary (the unfinished last line is written again), so the
+        pieces never meet in the middle of a line. False = splice exactly where the text stopped.
         repetition_chars: a plain answer longer than this that ends in one unit repeated again and again is a loop: the
         run stops with "repetition" and the answer is cut back to the first copy. 0 = off."""
         self.parallel_tools = max(1, parallel_tools)   # >1: run a batch of read-only calls concurrently
@@ -251,6 +287,7 @@ class AgentLoop:
         self.approval_ttl, self._consume = approval_ttl, consume
         self.max_repeats = max_repeats
         self.max_continuations, self.repetition_chars = max(0, int(max_continuations)), max(0, int(repetition_chars))
+        self.line_resume = bool(line_resume)
         self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
         self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
@@ -524,7 +561,10 @@ class AgentLoop:
                 cut = res.finish_reason == "length"
                 # An answer cut by the output limit that ends in a loop is already known to be broken, so a lower bar
                 # applies there: with a small context window the whole reply may be shorter than repetition_chars.
-                joined = join_continuations([*st.parts, res.content]) if st.parts else res.content
+                content = res.content
+                if self.line_resume and st.parts and st.parts[-1].endswith("\n"):
+                    content = _next_lines(join_continuations(list(st.parts)), content)
+                joined = join_continuations([*st.parts, content]) if st.parts else content
                 bar = min(self.repetition_chars, 4000) if cut else self.repetition_chars
                 if res.finish_reason == "repetition" or (self.repetition_chars and is_runaway_repetition(joined, bar)):
                     text = trim_repetition(joined)
@@ -533,19 +573,23 @@ class AgentLoop:
                     out = self._done(st, text, "repetition")
                     out.diagnosis = "the model fell into a loop and repeated the same text until its output limit"
                     return out
-                if st.parts and not res.content.strip():        # the continuation came back empty: keep what was written
+                if st.parts and not content.strip():            # the continuation came back empty: keep what was written
                     return self._finish_parts(st, "", "truncated")
-                if cut and not ignored and res.content.strip() and st.conts < self.max_continuations:
+                if cut and not ignored and content.strip() and st.conts < self.max_continuations:
                     if st.cont_from is None:
                         st.cont_from = len(st.msgs)
-                    st.parts.append(res.content)
+                    piece, st.held = _cut_at_line(content) if self.line_resume else (content, "")
+                    st.parts.append(piece)
                     st.conts += 1
-                    st.msgs.append({"role": "assistant", "content": res.content})
-                    _append_user(st.msgs, CONTINUE_NOTICE + " Continue exactly where you stopped. "
-                                 "Do not repeat what you already wrote and do not start over.")
+                    st.msgs.append({"role": "assistant", "content": piece})
+                    if st.held and st.on_delta:
+                        st.on_delta("\n")                # the screen shows the cut line; its rewrite starts on a new one
+                    where = (CONTINUE_REDO_LINE if st.held else
+                             CONTINUE_NEXT_LINE if self.line_resume and piece.endswith("\n") else CONTINUE_IN_PLACE)
+                    _append_user(st.msgs, f"{CONTINUE_NOTICE} {where} Do not repeat what you already wrote and do not start over.")
                     continue
                 if st.parts:
-                    return self._finish_parts(st, res.content, "truncated" if cut else "done")
+                    return self._finish_parts(st, content, "truncated" if cut else "done")
                 if not res.content.strip() and not ignored:
                     # Thinking models can spend the whole output budget on reasoning and return nothing.
                     if not st.retried_empty:
@@ -894,6 +938,8 @@ class AgentLoop:
     def _finish_parts(st: _Run, last: str, reason: str) -> RunResult:
         """An answer written in several pieces: join them, keep ONE assistant message in the history."""
         text = join_continuations([*st.parts, last] if last else list(st.parts))
+        if not last:
+            text += st.held                  # nothing replaced the line that was taken off: give it back
         AgentLoop._drop_pieces(st)
         st.msgs.append({"role": "assistant", "content": text})
         return AgentLoop._done(st, text, reason)
