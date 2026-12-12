@@ -9,7 +9,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_attempt_note import Script
 
-from lacore.loop import AgentLoop
+from lacore.compress import _live_question
+from lacore.delegate import SubResult
+from lacore.learn import _typed_part
+from lacore.loop import TEXT_CALL_NOTICE, AgentLoop
 from lacore.tools import ToolRegistry, ToolSpec
 
 N = chr(10)
@@ -99,6 +102,18 @@ class PromiseTests(unittest.TestCase):
         r, out = run((PROMISE, "stop"), (PROMISE, "stop"), reg=tools(), promise_check=True)
         self.assertEqual((out.stop_reason, out.final, len(r.seen)), ("truncated", PROMISE, 2))
         self.assertIn("announc", out.diagnosis)
+
+
+class LoopWrittenLineTests(unittest.TestCase):
+    def test_the_new_notices_are_not_taken_for_the_persons_words(self):
+        from lacore.goal import promise_gate
+        for line in (TEXT_CALL_NOTICE, promise_gate(PROMISE, None).feedback):
+            msgs = [{"role": "user", "content": "the real question"}, {"role": "user", "content": line}]
+            self.assertEqual(_live_question(msgs), "the real question")
+            self.assertEqual(_typed_part(line).strip(), "")
+
+    def test_a_subtask_with_ignored_calls_and_no_text_is_not_ok(self):
+        self.assertFalse(SubResult("t", "", "tools_disabled_ignored", [], {}).ok)
 
 
 if __name__ == "__main__":
