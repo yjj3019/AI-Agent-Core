@@ -231,6 +231,17 @@ def _append_user(msgs: list, text: str) -> None:
         msgs.append({"role": "user", "content": text})
 
 
+def _with_note(msgs: list, note: str | None) -> list:
+    """A copy of the request with `note` added to its system message; the history itself is not touched."""
+    if not note:
+        return msgs
+    if msgs and msgs[0].get("role") == "system":
+        c = msgs[0].get("content")
+        c = [*c, {"type": "text", "text": note}] if isinstance(c, list) else (f"{c}\n\n{note}" if c else note)
+        return [{**msgs[0], "content": c}, *msgs[1:]]
+    return [{"role": "system", "content": note}, *msgs]
+
+
 @dataclass
 class _Run:
     msgs: list[dict]
@@ -256,6 +267,7 @@ class _Run:
     parts: list = field(default_factory=list)   # pieces of one answer cut by the output limit and continued (max_continuations)
     cont_from: int | None = None                # index in msgs where the continuation exchange began
     held: str = ""                              # the unfinished last line taken off before asking for more
+    note: str | None = None     # added to the system prompt of every request of this run, never to the history
     nogain: int = 0             # consecutive compactions that left the context over its target (see AgentLoop._compress)
 
 
@@ -341,8 +353,9 @@ class AgentLoop:
     # -- public API --------------------------------------------------------
     def run(self, user_message, system: str | None = None, history: list[dict] | None = None,
             session_id: str = "default", cancel=None, limits: RunBudget | None = None,
-            on_delta: Callable[[str], None] | None = None, run_id: str | None = None) -> RunResult:
-        """One conversation turn. run_id: with a checkpoint store configured, state is saved under this id. `user_message` may be a str or content parts (see multimodal.py).
+            on_delta: Callable[[str], None] | None = None, run_id: str | None = None,
+            note: str | None = None) -> RunResult:
+        """One conversation turn. note: extra system text for this run's requests only (not saved). run_id: with a checkpoint store configured, state is saved under this id. `user_message` may be a str or content parts (see multimodal.py).
         cancel/limits/on_delta override the constructor defaults for this call only."""
         from .multimodal import validate_content_parts      # raw content parts reach the model server: validate
         msgs: list[dict] = list(history or [])
@@ -371,6 +384,7 @@ class AgentLoop:
             msgs.append({"role": "user", "content": user_message})
         st = _Run(msgs, session_id, cancel or self.cancel, limits or self.limits, on_delta or self.on_delta)
         st.run_id = run_id if self.checkpoint is not None else None
+        st.note = note
         res = self._drive(st)
         try:
             self._save_checkpoint(st, done=True, stop=res.stop_reason)
@@ -421,7 +435,7 @@ class AgentLoop:
 
     def resume(self, result: RunResult, decisions: dict[str, str], session_id: str | None = None,
                cancel=None, limits: RunBudget | None = None,
-               on_delta: Callable[[str], None] | None = None) -> RunResult:
+               on_delta: Callable[[str], None] | None = None, note: str | None = None) -> RunResult:
         """Continue a run that stopped with `needs_approval`. decisions: call_id -> once|session|deny
         (missing ids are denied). Single use; bound to the original session (a different `session_id`
         is refused); the saved calls must match their signature."""
@@ -451,6 +465,7 @@ class AgentLoop:
         st = _Run(list(result.messages), rs["session"], cancel or self.cancel, limits or self.limits,
                   on_delta or self.on_delta, usage={**_NEW_USAGE(), **rs["usage"]}, it=int(rs["iterations"]),
                   mutated=bool(rs["mutated"]))
+        st.note = note
         if st.cancel.is_set():                      # cancelled while waiting for the human: run nothing
             return self._done(st, "", "cancelled")
         outcome = self._exec_batch(rs["calls"], rs["content"], rs["from_text"], st, decisions,
@@ -762,12 +777,12 @@ class AgentLoop:
             st.msgs[:] = caption_images(self.router, st.msgs, self.vision_fallback_role, on_usage=charge,
                                         on_attempt=hook)
         try:
-            res = self.router.chat(self.role, st.msgs, schemas, **kw)
+            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
         except LLMError as e:
             if e.reason is not Reason.CONTEXT_OVERFLOW:
                 raise
             st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
-            res = self.router.chat(self.role, st.msgs, schemas, **kw)
+            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
         if seam is not None:
             seam.flush()
         st.usage["calls"] += 1
