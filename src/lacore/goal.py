@@ -137,10 +137,7 @@ def side_call(router: Router, role: str, messages: list[dict], limits: RunBudget
     if retry_empty and not (res.content or "").strip():
         if res.finish_reason == "length" and kw.get("max_tokens"):
             kw["max_tokens"] = _more_room(router, role, kw["max_tokens"])
-        try:
-            return _side_call(router, role, messages, limits, usage, **kw)
-        except (LLMError, BudgetExceeded):
-            pass                                    # the first reply stands: no verdict
+        return _side_call(router, role, messages, limits, usage, **kw)     # budget and server errors reach the caller
     return res
 
 

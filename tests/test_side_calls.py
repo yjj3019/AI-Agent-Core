@@ -61,6 +61,21 @@ class SideCallTests(unittest.TestCase):
         v, _ = verify(r)
         self.assertEqual((v.status, len(r.kw)), ("unusable", 1))
 
+    def test_a_budget_that_runs_out_on_the_retry_is_reported_as_budget(self):
+        from lacore.budget import RunBudget
+        from lacore.errors import BudgetExceeded
+
+        class Live(Script):                          # charges the budget the way the real client does
+            def chat(self, role, messages, tools=None, on_attempt=None, **kw):
+                if on_attempt:
+                    on_attempt()
+                return super().chat(role, messages, tools, **kw)
+        with self.assertRaises(BudgetExceeded):
+            goal.verify_answer(Live(("", "stop")), "reasoning", "q", "a", "", RunBudget(max_calls=1),
+                               {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
+        out = goal.GoalLoop(Live(("report", "stop"), ("", "stop"))).run(goal.Contract("g"), limits=RunBudget(max_calls=2))
+        self.assertEqual(out.status, "budget")
+
     def test_the_tool_reviewer_has_room_to_think(self):
         r = Script(('{"allow": true, "risk": "low", "confidence": 0.9, "reason": "asked for"}', "stop"))
         ok, _ = ToolReviewer(r, request=lambda: "restart it")(ToolSpec("restart", "d", {"type": "object"}, lambda: ""), {})

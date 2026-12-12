@@ -91,6 +91,11 @@ class VaultTests(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_reading_a_kept_result_needs_no_approval(self):
+        from lacore.policy import Decision, PolicyGate
+        gate = PolicyGate(approver=lambda spec, args: "pending")
+        self.assertEqual(gate.check(ResultVault().tool(), {"id": "r1"})[0], Decision.ALLOW)
+
     def test_a_resumed_run_keeps_the_note_about_earlier_attempts(self):
         from lacore.loop import RunResult
         from lacore.routing import AdaptiveResult
