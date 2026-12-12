@@ -73,7 +73,8 @@ class RunResult:
 
     @property
     def ok(self) -> bool:
-        return self.stop_reason in ("done", "tools_disabled_ignored")
+        # calls ignored because tools were off are a success only when there is also an answer
+        return self.stop_reason == "done" or (self.stop_reason == "tools_disabled_ignored" and bool(self.final.strip()))
 
     def to_state(self) -> dict:
         """JSON-serializable snapshot of a `needs_approval` result (store it in your own database; delete
@@ -114,6 +115,20 @@ CONTINUE_REDO_LINE = ("Your last line was unfinished and has been removed: conti
                       "then go on.")
 CONTINUE_NEXT_LINE = "Continue with the next line."
 CONTINUE_IN_PLACE = "Continue exactly where you stopped."
+TEXT_CALL_NOTICE = ("Your reply wrote a tool call as text, so it was not run. Call the tool through the tool calling "
+                    "interface, or answer without it.")
+
+
+def _drop_leading_think(content: str, cut: bool) -> str:
+    """Remove a reasoning block the server left at the START of the reply. An unclosed one is reasoning only when the
+    reply was cut off; a tag mentioned later in the text is part of the answer."""
+    body = content.lstrip()
+    if not body.startswith("<think>"):
+        return content
+    end = body.find("</think>")
+    if end != -1:
+        return body[end + len("</think>"):].lstrip()
+    return "" if cut else content
 
 
 def _overlap(tail: str, head: str, min_overlap: int = 32) -> int:
@@ -252,7 +267,9 @@ class _Run:
     usage: dict = field(default_factory=_NEW_USAGE)
     it: int = 0
     strikes: int = 0
-    retried_empty: bool = False
+    retried_empty: bool = False      # reset by a tool batch in which everything worked
+    retried_piece: bool = False      # an empty continuation was asked for again
+    promised: bool = False           # told once that announcing work is not doing it (promise_check)
     conts: int = 0              # continuations of a cut-off answer so far
     cut: int = 0                # consecutive generations cut off while writing a tool call
     nudge: str | None = None                  # one-shot, request-only text (see AgentLoop.empty_nudge)
@@ -282,7 +299,8 @@ class AgentLoop:
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
                  repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0,
-                 max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True):
+                 max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True,
+                 promise_check: bool = False):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -307,6 +325,8 @@ class AgentLoop:
         still cut after that the run ends "truncated" with everything written so far. 0 = the old behaviour (stop at once).
         line_resume: ask for the continuation from a line boundary (the unfinished last line is written again), so the
         pieces never meet in the middle of a line. False = splice exactly where the text stopped.
+        promise_check: opt-in. An answer whose last line only announces work ("I will check the log.") is sent back once;
+        a second one ends the run as "truncated". Only while tools are available.
         repetition_chars: a plain answer longer than this that ends in one unit repeated again and again is a loop: the
         run stops with "repetition" and the answer is cut back to the first copy. 0 = off."""
         self.parallel_tools = max(1, parallel_tools)   # >1: run a batch of read-only calls concurrently
@@ -324,6 +344,7 @@ class AgentLoop:
         self.max_repeats = max_repeats
         self.max_continuations, self.repetition_chars = max(0, int(max_continuations)), max(0, int(repetition_chars))
         self.line_resume = bool(line_resume)
+        self.promise_check = bool(promise_check)
         self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
         self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
@@ -598,6 +619,17 @@ class AgentLoop:
             if not calls:
                 ignored = bool(res.tool_calls and not schemas and not self._text_mode)
                 cut = res.finish_reason == "length"
+                res.content = _drop_leading_think(res.content, cut)
+                if schemas and not cut and not st.parts and self.text_tool_calls is None:
+                    # native tools are on, so a call written as text is neither run nor an answer
+                    written = extract_text_tool_calls(res.content, tagged_only=True)
+                    if written and all(self.registry.get(c["function"]["name"]) for c in written):
+                        st.msgs.append({"role": "assistant", "content": res.content})
+                        st.strikes += 1
+                        if st.strikes >= self.max_strikes:
+                            return self._done(st, "Stopped: repeated invalid tool calls.", "strikes")
+                        _append_user(st.msgs, TEXT_CALL_NOTICE)
+                        continue
                 # An answer cut by the output limit that ends in a loop is already known to be broken, so a lower bar
                 # applies there: with a small context window the whole reply may be shorter than repetition_chars.
                 content = res.content
@@ -613,6 +645,10 @@ class AgentLoop:
                     out.diagnosis = "the model fell into a loop and repeated the same text until its output limit"
                     return out
                 if st.parts and not content.strip():            # the continuation came back empty: keep what was written
+                    if not st.retried_piece:                    # one more try first
+                        st.retried_piece = True
+                        st.nudge = self.empty_nudge or None
+                        continue
                     return self._finish_parts(st, "", "truncated")
                 if cut and not ignored and content.strip() and st.conts < self.max_continuations:
                     if st.cont_from is None:
@@ -645,6 +681,18 @@ class AgentLoop:
                         out.diagnosis = (f"the server reported {gen} generated tokens but returned no text "
                                          "(reasoning only, or output filtered by the server)")
                     return out
+                if self.promise_check and self._tools_active and not cut and not ignored:
+                    from .goal import promise_gate              # goal imports this module
+                    gate = promise_gate(res.content, None)
+                    if not gate.ok:
+                        st.msgs.append({"role": "assistant", "content": res.content})
+                        if not st.promised:
+                            st.promised = True
+                            _append_user(st.msgs, gate.feedback)
+                            continue
+                        out = self._done(st, res.content, "truncated")
+                        out.diagnosis = "the answer ends by announcing work that was not done"
+                        return out
                 st.msgs.append({"role": "assistant", "content": res.content})
                 return self._done(st, res.content,
                                   "tools_disabled_ignored" if ignored else ("truncated" if cut else "done"))
@@ -668,6 +716,8 @@ class AgentLoop:
             if outcome is not None:
                 return outcome
             self._save_checkpoint(st)
+            if not st.fails:
+                st.retried_empty = False                 # the run is making progress: a later hiccup gets its own retry
             if (self.max_repeats or self.max_cycles) and (
                     self._repeated(st, calls, before, 24 if not self.max_cycles else max(24, 6 * self.max_cycles),
                                    bool(self.max_repeats)) >= self.max_repeats > 0):
