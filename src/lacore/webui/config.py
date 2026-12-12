@@ -3,6 +3,7 @@ vector database, saved MCP servers and benchmark that depend on it."""
 from __future__ import annotations
 
 import os
+from collections import deque
 from pathlib import Path
 
 from .. import settings as S
@@ -93,7 +94,18 @@ class ConfigMixin:
             self.settings = S.validate(self.settings)
 
     def router(self) -> Router:
-        return Router(self.need_client(), self.catalog, role_map=S.role_map(self.settings))
+        return Router(self.need_client(), self.catalog, role_map=S.role_map(self.settings),
+                      on_failover=self.note_failover)
+
+    def note_failover(self, entry: dict) -> None:
+        """A router lives for one run, so the console keeps its own list of the last model failures."""
+        with self.lock:
+            self.failover_seq += 1
+            self.failovers.append({**entry, "seq": self.failover_seq})
+
+    def failovers_since(self, seq: int = 0) -> list[dict]:
+        with self.lock:
+            return [e for e in self.failovers if e["seq"] > seq]
 
     # -- embeddings, rerank, vector database --------------------------------------------------------------
     def embed(self, texts: list[str]) -> list[list[float]]:
