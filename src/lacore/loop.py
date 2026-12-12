@@ -180,7 +180,8 @@ def _next_lines(written: str, piece: str) -> str:
     first, sep, rest = body.partition("\n")
     if last.strip() and first.rstrip() == last.rstrip():
         body = rest.lstrip("\r\n") if sep else ""
-    if body and "\n\n" in written and not written.endswith("\n\n"):
+    # blank lines the answer merely starts with (a server's habit) say nothing about its style
+    if body and "\n\n" in written.strip() and not written.endswith("\n\n"):
         body = "\n" + body                               # this text separates paragraphs with blank lines: keep doing so
     return body
 

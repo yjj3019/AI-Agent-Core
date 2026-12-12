@@ -43,6 +43,10 @@ class LineResumeTests(unittest.TestCase):
         _, out = run((f"Para one.{N}{N}Para two.{N}Para thr", "length"), (f"{N}{N}Para three.", "stop"))
         self.assertEqual(out.final, f"Para one.{N}{N}Para two.{N}{N}Para three.")
 
+    def test_blank_lines_the_answer_merely_starts_with_are_not_a_paragraph_style(self):
+        _, out = run((f"{N}{N}1: a{N}2: b{N}3: c", "length"), (f"{N}{N}3: c{N}4: d", "stop"))
+        self.assertEqual(out.final, f"{N}{N}1: a{N}2: b{N}3: c{N}4: d")
+
     def test_indentation_of_the_next_line_is_kept(self):
         _, out = run((f"def f():{N}    a = 1{N}    b =", "length"), (f"{N}{N}    b = 2{N}    return a + b", "stop"))
         self.assertEqual(out.final, f"def f():{N}    a = 1{N}    b = 2{N}    return a + b")
