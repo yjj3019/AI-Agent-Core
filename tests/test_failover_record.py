@@ -54,6 +54,21 @@ class FailoverRecordTests(unittest.TestCase):
         self.assertEqual(router.client.seen[-2:], ["a", "b"])
         self.assertEqual([x["kind"] for x in router.failovers], ["failed", "skipped", "failed"])
 
+    def test_repeated_skips_do_not_push_the_cause_out(self):
+        router, _ = _router({"a": LLMError(Reason.OVERLOADED, "busy", 503, 500.0)})
+        for _ in range(80):
+            self.ask(router)
+        self.assertEqual([e["kind"] for e in router.failovers], ["failed", "skipped"])
+        self.assertEqual(router.failovers[0]["status"], 503)
+
+    def test_a_cooling_model_in_the_middle_of_the_chain_is_recorded(self):
+        router = Router(_Client({"a": LLMError(Reason.SERVER, "x", 500), "b": LLMError(Reason.SERVER, "y", 500)}),
+                        role_map={"x": ("a", "b", "c")}, clock=lambda: 0.0)
+        self.ask(router)
+        self.ask(router)
+        self.assertEqual([(e["model"], e["next"]) for e in router.failovers if e["kind"] == "skipped"],
+                         [("a", "c"), ("b", "c")])
+
     def test_when_every_model_fails_the_last_record_has_no_next(self):
         router, _ = _router({m: LLMError(Reason.SERVER, "boom", 500) for m in "ab"})
         with self.assertRaises(LLMError):
