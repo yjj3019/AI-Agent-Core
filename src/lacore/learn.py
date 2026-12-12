@@ -119,7 +119,7 @@ def _norm(s: str) -> str:
     return " ".join(str(s).split()).casefold()
 
 
-_LOOP_MADE = ("Your answer was cut off", "Your previous tool call", "Iteration limit reached", "A check of your answer", "Continue towards the goal")
+_LOOP_MADE = ("Your answer was cut off", "Your reply wrote a tool call", "The answer ends by announcing", "Your previous tool call", "Iteration limit reached", "A check of your answer", "Continue towards the goal")
 
 
 def _typed_part(c: str) -> str:

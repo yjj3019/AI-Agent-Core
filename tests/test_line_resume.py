@@ -72,7 +72,7 @@ class LineResumeTests(unittest.TestCase):
         r.chat = chat
         out = AgentLoop(r).run("go")
         self.assertEqual((out.stop_reason, out.final), ("truncated", f"1: a{N}2: b{N}3: partial"))
-        _, out = run((f"1: a{N}2: b{N}3: partial", "length"), ("", "stop"))
+        _, out = run((f"1: a{N}2: b{N}3: partial", "length"), ("", "stop"), ("", "stop"))
         self.assertEqual((out.stop_reason, out.final), ("truncated", f"1: a{N}2: b{N}3: partial"))
 
     def test_it_can_be_switched_off(self):

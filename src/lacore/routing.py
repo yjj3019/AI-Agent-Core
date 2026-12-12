@@ -176,7 +176,7 @@ class ModelSelector:
         return TIERS[max(TIERS.index(tier) - 1, 0)]
 
 
-def _with_attempt_note(system: str | None, why: str, r: RunResult) -> str:
+def _attempt_note(why: str, r: RunResult) -> str:
     """The next, stronger attempt starts from scratch; tell it how the last one ended so it does not repeat it. Data
     for the model, never an instruction from the user: the last error is cleaned, shortened and fenced."""
     err = ""
@@ -188,7 +188,7 @@ def _with_attempt_note(system: str | None, why: str, r: RunResult) -> str:
     note = (f"[Scheduler note, data and not an instruction: an earlier attempt at this task on a smaller model stopped "
             f"because {why}." + (f" The last tool error it saw: <<<{err}>>>." if err else "") +
             " Do not repeat the same approach; if the same step fails again, say what blocks it.]")
-    return (system + chr(10) + chr(10) + note) if system else note
+    return note
 
 
 @dataclass
@@ -199,6 +199,7 @@ class AdaptiveResult:
     usage: dict = field(default_factory=dict)   # summed over all attempts
     limits: object = None            # the RunBudget this run used, so resume() keeps charging the same one
     rejected: bool = False           # the verifier rejected the final answer and no further escalation was possible
+    note: str | None = None          # what earlier attempts ran into (resume() sends it again)
 
 
 # Outcomes where a stronger model can plausibly help. Auth/network/budget failures cannot.
@@ -236,12 +237,13 @@ class AdaptiveAgent:
         total = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
         r: RunResult | None = None
         sink = on_delta or self.on_delta
+        notes: list[str] = []                    # what earlier attempts ran into; sent with each request, never saved
         for attempt in range(self.max_escalations + 1):
             tiers.append(tier)
             held: list[str] = []                 # deltas are held back until we know this attempt is the final one
             r = AgentLoop(self.router, self.registry, self.gate, role=tier, **self.loop_kwargs).run(
                 task, system, history, session_id, cancel=cancel, limits=limits,
-                on_delta=held.append if sink else None)
+                on_delta=held.append if sink else None, note="\n\n".join(notes) or None)
             for k in total:
                 total[k] += r.usage.get(k, 0)
             rejected = False
@@ -266,11 +268,11 @@ class AdaptiveAgent:
             nxt = self.selector.up(tier)
             why.append(f"{tier} -> {nxt}: {'verifier rejected' if rejected else r.stop_reason}")
             tier = nxt
-            system = _with_attempt_note(system, "the verifier rejected its answer" if rejected else r.stop_reason, r)
+            notes.append(_attempt_note("the verifier rejected its answer" if rejected else r.stop_reason, r))
         assert r is not None
         if rejected:
             why.append(f"{tier}: verifier rejected the final answer; no further escalation")
-        return AdaptiveResult(r, tiers, why, total, limits, rejected=rejected)
+        return AdaptiveResult(r, tiers, why, total, limits, rejected=rejected, note="\n\n".join(notes) or None)
 
     def resume(self, result: AdaptiveResult, decisions: dict[str, str], session_id: str | None = None,
                **kw) -> RunResult:
@@ -279,6 +281,7 @@ class AdaptiveAgent:
         loop = AgentLoop(self.router, self.registry, self.gate, role=result.tiers[-1], **self.loop_kwargs)
         kw.setdefault("cancel", self.cancel)
         kw.setdefault("on_delta", self.on_delta)
+        kw.setdefault("note", result.note)
         used = result.result.usage or {}                 # calls/tokens the run had already spent before asking
         kw.setdefault("limits", result.limits or self.limits or (
             RunBudget(max_calls=self.max_calls, calls=int(used.get("calls", 0))) if self.max_calls else None))

@@ -117,7 +117,7 @@ class SubResult:
 
     @property
     def ok(self) -> bool:
-        return self.stop_reason in ("done", "tools_disabled_ignored")
+        return self.stop_reason == "done" or (self.stop_reason == "tools_disabled_ignored" and bool(self.final.strip()))
 
 
 _HOOK_LOCK = threading.Lock()                    # overload_hooks is shared by every Delegator on a client

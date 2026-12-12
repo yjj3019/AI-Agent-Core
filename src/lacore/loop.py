@@ -26,6 +26,7 @@ import re
 import secrets
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
@@ -72,7 +73,8 @@ class RunResult:
 
     @property
     def ok(self) -> bool:
-        return self.stop_reason in ("done", "tools_disabled_ignored")
+        # calls ignored because tools were off are a success only when there is also an answer
+        return self.stop_reason == "done" or (self.stop_reason == "tools_disabled_ignored" and bool(self.final.strip()))
 
     def to_state(self) -> dict:
         """JSON-serializable snapshot of a `needs_approval` result (store it in your own database; delete
@@ -113,6 +115,20 @@ CONTINUE_REDO_LINE = ("Your last line was unfinished and has been removed: conti
                       "then go on.")
 CONTINUE_NEXT_LINE = "Continue with the next line."
 CONTINUE_IN_PLACE = "Continue exactly where you stopped."
+TEXT_CALL_NOTICE = ("Your reply wrote a tool call as text, so it was not run. Call the tool through the tool calling "
+                    "interface, or answer without it.")
+
+
+def _drop_leading_think(content: str, cut: bool) -> str:
+    """Remove a reasoning block the server left at the START of the reply. An unclosed one is reasoning only when the
+    reply was cut off; a tag mentioned later in the text is part of the answer."""
+    body = content.lstrip()
+    if not body.startswith("<think>"):
+        return content
+    end = body.find("</think>")
+    if end != -1:
+        return body[end + len("</think>"):].lstrip()
+    return "" if cut else content
 
 
 def _overlap(tail: str, head: str, min_overlap: int = 32) -> int:
@@ -133,11 +149,13 @@ def _overlap(tail: str, head: str, min_overlap: int = 32) -> int:
 class _SeamFilter:
     """Passes the pieces of a continuation to the caller's on_delta without the words the model repeated at the seam.
     The start of the piece (up to HOLD characters) is held back until the overlap with the text already shown is known;
-    flush() releases whatever is still held."""
+    flush() releases whatever is still held. at_lines: the text shown ends at a line boundary, so the piece is treated
+    exactly as the final answer treats it (_next_lines)."""
     HOLD = 2000
 
-    def __init__(self, shown: str, sink):
+    def __init__(self, shown: str, sink, at_lines: bool = False):
         self.shown, self.sink, self.buf, self.done = shown, sink, "", False
+        self.at_lines = at_lines and shown.endswith("\n")
 
     def __call__(self, piece: str) -> None:
         if self.done:
@@ -151,7 +169,7 @@ class _SeamFilter:
         if self.done:
             return
         self.done = True
-        text = self.buf[_overlap(self.shown, self.buf):]
+        text = _next_lines(self.shown, self.buf) if self.at_lines else self.buf[_overlap(self.shown, self.buf):]
         self.buf = ""
         if text:
             self.sink(text)
@@ -172,27 +190,48 @@ def _cut_at_line(text: str) -> tuple[str, str]:
     return text[:end], rest
 
 
+# Lines that legitimately come twice in a row: punctuation only, a lone markup tag, a block closer. Saying one of these
+# again is never removed: a doubled closer can be seen, a missing one cannot.
+_STRUCTURAL = re.compile(r"\s*(?:[^\w]*|</?[\w:.-]+(?:\s[^<>]*)?/?>|(?:end|else)\b\W*)\s*")
+REWIND_MAX = 50
+
+
+def _said_again(written: list[str], piece: list[str]) -> int:
+    """How many lines at the start of `piece` only repeat the end of what was written. When in doubt, 0."""
+    counts = Counter(written)
+    for k in range(min(len(written), len(piece), REWIND_MAX), 1, -1):    # several lines: all must be unmistakable
+        block = written[-k:]
+        if piece[:k] == block and sum(map(bool, block)) >= 2 and all(counts[x] == 1 for x in block if x):
+            return k
+    last = written[-1]
+    if not piece or piece[0] != last or _STRUCTURAL.fullmatch(last):
+        return 0
+    return 0 if len(written) > 1 and written[-2] == last else 1          # rows that already repeat go on repeating
+
+
 def _next_lines(written: str, piece: str) -> str:
     """A continuation of text that ends at a line boundary: without the blank lines the model opened with, and without the
-    last written line when the model says it again. Indentation is kept."""
+    written lines the model says again (see _said_again). Indentation is kept."""
     body = piece.lstrip("\r\n")
-    last = written.rstrip("\r\n").rsplit("\n", 1)[-1]
-    first, sep, rest = body.partition("\n")
-    if last.strip() and first.rstrip() == last.rstrip():
-        body = rest.lstrip("\r\n") if sep else ""
+    lines = body.split("\n")
+    drop = _said_again([x.rstrip() for x in written.rstrip("\r\n").split("\n")], [x.rstrip() for x in lines])
+    if drop:
+        body = "\n".join(lines[drop:]).lstrip("\r\n")
     # blank lines the answer merely starts with (a server's habit) say nothing about its style
     if body and "\n\n" in written.strip() and not written.endswith("\n\n"):
         body = "\n" + body                               # this text separates paragraphs with blank lines: keep doing so
     return body
 
 
-def join_continuations(parts: list[str], min_overlap: int = 32) -> str:
+def join_continuations(parts: list[str], min_overlap: int = 32, at_lines: bool = False) -> str:
     """Join pieces of one answer. A model asked to continue often repeats the last words it wrote; when the end of the text
     so far equals the start of the next piece for at least `min_overlap` characters, that overlap is dropped once
-    (longest-overlap match by the prefix function, so it is linear in the length)."""
+    (longest-overlap match by the prefix function, so it is linear in the length).
+    at_lines: where the text so far ends with a newline the next piece was already cleaned by _next_lines and is appended
+    as it is; cutting an overlap there would remove repeated rows that belong to the answer."""
     out = parts[0] if parts else ""
     for nxt in parts[1:]:
-        out += nxt[_overlap(out, nxt, min_overlap):]
+        out += nxt if at_lines and out.endswith("\n") else nxt[_overlap(out, nxt, min_overlap):]
     return out
 
 
@@ -207,6 +246,17 @@ def _append_user(msgs: list, text: str) -> None:
         msgs.append({"role": "user", "content": text})
 
 
+def _with_note(msgs: list, note: str | None) -> list:
+    """A copy of the request with `note` added to its system message; the history itself is not touched."""
+    if not note:
+        return msgs
+    if msgs and msgs[0].get("role") == "system":
+        c = msgs[0].get("content")
+        c = [*c, {"type": "text", "text": note}] if isinstance(c, list) else (f"{c}\n\n{note}" if c else note)
+        return [{**msgs[0], "content": c}, *msgs[1:]]
+    return [{"role": "system", "content": note}, *msgs]
+
+
 @dataclass
 class _Run:
     msgs: list[dict]
@@ -217,7 +267,9 @@ class _Run:
     usage: dict = field(default_factory=_NEW_USAGE)
     it: int = 0
     strikes: int = 0
-    retried_empty: bool = False
+    retried_empty: bool = False      # reset by a tool batch in which everything worked
+    retried_piece: bool = False      # an empty continuation was asked for again
+    promised: bool = False           # told once that announcing work is not doing it (promise_check)
     conts: int = 0              # continuations of a cut-off answer so far
     cut: int = 0                # consecutive generations cut off while writing a tool call
     nudge: str | None = None                  # one-shot, request-only text (see AgentLoop.empty_nudge)
@@ -232,6 +284,7 @@ class _Run:
     parts: list = field(default_factory=list)   # pieces of one answer cut by the output limit and continued (max_continuations)
     cont_from: int | None = None                # index in msgs where the continuation exchange began
     held: str = ""                              # the unfinished last line taken off before asking for more
+    note: str | None = None     # added to the system prompt of every request of this run, never to the history
     nogain: int = 0             # consecutive compactions that left the context over its target (see AgentLoop._compress)
 
 
@@ -246,7 +299,8 @@ class AgentLoop:
                  approval_ttl: float = 3600.0, consume: Callable[[str], bool] | None = None,
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
                  repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0,
-                 max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True):
+                 max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True,
+                 promise_check: bool = False):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -271,6 +325,8 @@ class AgentLoop:
         still cut after that the run ends "truncated" with everything written so far. 0 = the old behaviour (stop at once).
         line_resume: ask for the continuation from a line boundary (the unfinished last line is written again), so the
         pieces never meet in the middle of a line. False = splice exactly where the text stopped.
+        promise_check: opt-in. An answer whose last line only announces work ("I will check the log.") is sent back once;
+        a second one ends the run as "truncated". Only while tools are available.
         repetition_chars: a plain answer longer than this that ends in one unit repeated again and again is a loop: the
         run stops with "repetition" and the answer is cut back to the first copy. 0 = off."""
         self.parallel_tools = max(1, parallel_tools)   # >1: run a batch of read-only calls concurrently
@@ -288,6 +344,7 @@ class AgentLoop:
         self.max_repeats = max_repeats
         self.max_continuations, self.repetition_chars = max(0, int(max_continuations)), max(0, int(repetition_chars))
         self.line_resume = bool(line_resume)
+        self.promise_check = bool(promise_check)
         self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
         self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
@@ -317,8 +374,9 @@ class AgentLoop:
     # -- public API --------------------------------------------------------
     def run(self, user_message, system: str | None = None, history: list[dict] | None = None,
             session_id: str = "default", cancel=None, limits: RunBudget | None = None,
-            on_delta: Callable[[str], None] | None = None, run_id: str | None = None) -> RunResult:
-        """One conversation turn. run_id: with a checkpoint store configured, state is saved under this id. `user_message` may be a str or content parts (see multimodal.py).
+            on_delta: Callable[[str], None] | None = None, run_id: str | None = None,
+            note: str | None = None) -> RunResult:
+        """One conversation turn. note: extra system text for this run's requests only (not saved). run_id: with a checkpoint store configured, state is saved under this id. `user_message` may be a str or content parts (see multimodal.py).
         cancel/limits/on_delta override the constructor defaults for this call only."""
         from .multimodal import validate_content_parts      # raw content parts reach the model server: validate
         msgs: list[dict] = list(history or [])
@@ -347,6 +405,7 @@ class AgentLoop:
             msgs.append({"role": "user", "content": user_message})
         st = _Run(msgs, session_id, cancel or self.cancel, limits or self.limits, on_delta or self.on_delta)
         st.run_id = run_id if self.checkpoint is not None else None
+        st.note = note
         res = self._drive(st)
         try:
             self._save_checkpoint(st, done=True, stop=res.stop_reason)
@@ -397,7 +456,7 @@ class AgentLoop:
 
     def resume(self, result: RunResult, decisions: dict[str, str], session_id: str | None = None,
                cancel=None, limits: RunBudget | None = None,
-               on_delta: Callable[[str], None] | None = None) -> RunResult:
+               on_delta: Callable[[str], None] | None = None, note: str | None = None) -> RunResult:
         """Continue a run that stopped with `needs_approval`. decisions: call_id -> once|session|deny
         (missing ids are denied). Single use; bound to the original session (a different `session_id`
         is refused); the saved calls must match their signature."""
@@ -427,6 +486,7 @@ class AgentLoop:
         st = _Run(list(result.messages), rs["session"], cancel or self.cancel, limits or self.limits,
                   on_delta or self.on_delta, usage={**_NEW_USAGE(), **rs["usage"]}, it=int(rs["iterations"]),
                   mutated=bool(rs["mutated"]))
+        st.note = note
         if st.cancel.is_set():                      # cancelled while waiting for the human: run nothing
             return self._done(st, "", "cancelled")
         outcome = self._exec_batch(rs["calls"], rs["content"], rs["from_text"], st, decisions,
@@ -559,12 +619,23 @@ class AgentLoop:
             if not calls:
                 ignored = bool(res.tool_calls and not schemas and not self._text_mode)
                 cut = res.finish_reason == "length"
+                res.content = _drop_leading_think(res.content, cut)
+                if schemas and not cut and not st.parts and self.text_tool_calls is None:
+                    # native tools are on, so a call written as text is neither run nor an answer
+                    written = extract_text_tool_calls(res.content, tagged_only=True)
+                    if written and all(self.registry.get(c["function"]["name"]) for c in written):
+                        st.msgs.append({"role": "assistant", "content": res.content})
+                        st.strikes += 1
+                        if st.strikes >= self.max_strikes:
+                            return self._done(st, "Stopped: repeated invalid tool calls.", "strikes")
+                        _append_user(st.msgs, TEXT_CALL_NOTICE)
+                        continue
                 # An answer cut by the output limit that ends in a loop is already known to be broken, so a lower bar
                 # applies there: with a small context window the whole reply may be shorter than repetition_chars.
                 content = res.content
                 if self.line_resume and st.parts and st.parts[-1].endswith("\n"):
-                    content = _next_lines(join_continuations(list(st.parts)), content)
-                joined = join_continuations([*st.parts, content]) if st.parts else content
+                    content = _next_lines(join_continuations(list(st.parts), at_lines=True), content)
+                joined = join_continuations([*st.parts, content], at_lines=self.line_resume) if st.parts else content
                 bar = min(self.repetition_chars, 4000) if cut else self.repetition_chars
                 if res.finish_reason == "repetition" or (self.repetition_chars and is_runaway_repetition(joined, bar)):
                     text = trim_repetition(joined)
@@ -574,6 +645,10 @@ class AgentLoop:
                     out.diagnosis = "the model fell into a loop and repeated the same text until its output limit"
                     return out
                 if st.parts and not content.strip():            # the continuation came back empty: keep what was written
+                    if not st.retried_piece:                    # one more try first
+                        st.retried_piece = True
+                        st.nudge = self.empty_nudge or None
+                        continue
                     return self._finish_parts(st, "", "truncated")
                 if cut and not ignored and content.strip() and st.conts < self.max_continuations:
                     if st.cont_from is None:
@@ -606,6 +681,18 @@ class AgentLoop:
                         out.diagnosis = (f"the server reported {gen} generated tokens but returned no text "
                                          "(reasoning only, or output filtered by the server)")
                     return out
+                if self.promise_check and self._tools_active and not cut and not ignored:
+                    from .goal import promise_gate              # goal imports this module
+                    gate = promise_gate(res.content, None)
+                    if not gate.ok:
+                        st.msgs.append({"role": "assistant", "content": res.content})
+                        if not st.promised:
+                            st.promised = True
+                            _append_user(st.msgs, gate.feedback)
+                            continue
+                        out = self._done(st, res.content, "truncated")
+                        out.diagnosis = "the answer ends by announcing work that was not done"
+                        return out
                 st.msgs.append({"role": "assistant", "content": res.content})
                 return self._done(st, res.content,
                                   "tools_disabled_ignored" if ignored else ("truncated" if cut else "done"))
@@ -629,6 +716,8 @@ class AgentLoop:
             if outcome is not None:
                 return outcome
             self._save_checkpoint(st)
+            if not st.fails:
+                st.retried_empty = False                 # the run is making progress: a later hiccup gets its own retry
             if (self.max_repeats or self.max_cycles) and (
                     self._repeated(st, calls, before, 24 if not self.max_cycles else max(24, 6 * self.max_cycles),
                                    bool(self.max_repeats)) >= self.max_repeats > 0):
@@ -722,7 +811,8 @@ class AgentLoop:
         seam = None
         if st.on_delta is not None:
             if st.parts:                                  # a continuation: do not show the words repeated at the seam
-                seam = _SeamFilter(join_continuations(list(st.parts)), st.on_delta)
+                seam = _SeamFilter(join_continuations(list(st.parts), at_lines=self.line_resume), st.on_delta,
+                                   at_lines=self.line_resume)
                 kw["on_delta"] = seam
             else:
                 kw["on_delta"] = st.on_delta
@@ -737,12 +827,12 @@ class AgentLoop:
             st.msgs[:] = caption_images(self.router, st.msgs, self.vision_fallback_role, on_usage=charge,
                                         on_attempt=hook)
         try:
-            res = self.router.chat(self.role, st.msgs, schemas, **kw)
+            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
         except LLMError as e:
             if e.reason is not Reason.CONTEXT_OVERFLOW:
                 raise
             st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
-            res = self.router.chat(self.role, st.msgs, schemas, **kw)
+            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
         if seam is not None:
             seam.flush()
         st.usage["calls"] += 1
@@ -934,10 +1024,9 @@ class AgentLoop:
         st.fails = 0 if clean else st.fails + 1      # only a fully clean batch resets: one good call cannot mask denials
         return None
 
-    @staticmethod
-    def _finish_parts(st: _Run, last: str, reason: str) -> RunResult:
+    def _finish_parts(self, st: _Run, last: str, reason: str) -> RunResult:
         """An answer written in several pieces: join them, keep ONE assistant message in the history."""
-        text = join_continuations([*st.parts, last] if last else list(st.parts))
+        text = join_continuations([*st.parts, last] if last else list(st.parts), at_lines=self.line_resume)
         if not last:
             text += st.held                  # nothing replaced the line that was taken off: give it back
         AgentLoop._drop_pieces(st)
