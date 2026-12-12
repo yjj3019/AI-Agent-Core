@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -63,6 +64,7 @@ class Job:
         self.cancel = CancelToken()
         self.adaptive: AdaptiveResult | None = None
         self.conv: str | None = None
+        self.failover_mark = 0                         # model failures after this one belong to this run
         self.question: str | None = None               # set when the person asked for the answer to be checked
         self.registry: ToolRegistry | None = None      # the tools this run saw: a resume must use the same ones
         self.lock = threading.Lock()
@@ -122,6 +124,8 @@ class App(ConfigMixin):
         self.accept_report: dict | None = None
         self.probe_report: dict | None = None
         self.lock = threading.RLock()
+        self.failovers: deque[dict] = deque(maxlen=50)
+        self.failover_seq = 0
         self.refresh_vector_tool()
 
     @property
@@ -196,6 +200,7 @@ class App(ConfigMixin):
     def start(self, kind: str, target, *args) -> Job:
         job = Job(kind)
         with self.lock:
+            job.failover_mark = self.failover_seq
             for old in [k for k, j in self.jobs.items() if j.status != "running"][:-30]:
                 del self.jobs[old]                    # keep the last 30 finished jobs
             self.jobs[job.id] = job
@@ -268,7 +273,8 @@ class App(ConfigMixin):
                       "usage": r.usage, "mutated": r.mutated, "tiers": ad.tiers if ad else [],
                       "reasons": ad.reasons if ad else [], "pending": r.pending,
                       "error_reason": r.error_reason.value if r.error_reason else None,
-                      "trace": _trace(r.messages, start), "conv": conv}
+                      "trace": _trace(r.messages, start), "conv": conv,
+                      "failovers": self.failovers_since(job.failover_mark)}
         with job.lock:
             job.status = "needs_approval" if r.stop_reason == "needs_approval" else "done"
 
@@ -500,6 +506,8 @@ def make_handler(app: App):
                                                              "kind": p.kind} for m, p in app.catalog.profiles.items()}})
                 if u.path == "/api/settings":
                     return self._send(200, app.settings_view())
+                if u.path == "/api/failovers":
+                    return self._send(200, {"failovers": app.failovers_since()})
                 if u.path == "/api/job":
                     j = app.jobs.get((q.get("id") or [""])[0])
                     if j is None:

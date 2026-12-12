@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -484,15 +485,23 @@ class Router:
 
     def __init__(self, client: ChatClient, catalog: Catalog | None = None,
                  role_map: dict[str, tuple[str, ...]] | None = None, *, cooldown_base: float = 60.0,
-                 cooldown_max: float = 3600.0, clock: Callable[[], float] = time.monotonic):
-        """cooldown_base / cooldown_max: a model that failed (after the client's own retries) with a rate limit, overload,
+                 cooldown_max: float = 3600.0, clock: Callable[[], float] = time.monotonic,
+                 on_failover: Callable[[dict], None] | None = None):
+        """on_failover: called with one record for every attempt that failed, and once per cooldown for a model that was passed
+        over because it is cooling down (the last 50 are also kept in `failovers`): at, role, kind ("failed"|"skipped"), model, reason,
+        status, retry_after, message (masked, shortened) and next (the model tried after it, None if this was the end).
+        An exception raised by the callback is ignored.
+
+        cooldown_base / cooldown_max: a model that failed (after the client's own retries) with a rate limit, overload,
         network, timeout or server error is skipped for min(base * 2**(strikes-1), max) seconds, or for the server's
         Retry-After when it gave one, as long as another model of the chain is ready. A success clears it. 0 = off.
         Without this every call walks the chain from the top and pays the dead model's full retries first."""
         self.client, self.catalog = client, catalog or Catalog()
         self.role_map = role_map or DEFAULT_ROLE_MAP
         self.cooldown_base, self.cooldown_max, self._clock = float(cooldown_base), float(cooldown_max), clock
-        self._cool: dict[str, list] = {}                     # model -> [ready at, strikes]
+        self._cool: dict[str, list] = {}                     # model -> [ready at, strikes, reason, skip noted]
+        self.failovers: deque[dict] = deque(maxlen=50)
+        self.on_failover = on_failover
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}  # process-wide totals
         self._lock = threading.Lock()
 
@@ -510,16 +519,21 @@ class Router:
         if not chain:
             raise LLMError(Reason.BAD_REQUEST, f"role {role!r} has no model configured")
         last: LLMError | None = None
-        for model in self._order(chain):
+        order = self._order(chain)
+        self._note_skipped(role, chain, order)
+        for i, model in enumerate(order):
+            following = order[i + 1] if i + 1 < len(order) else None
             try:
                 res = self._one(model, messages, tools, **kw)
             except LLMError as e:
                 last = e
                 if getattr(e, "partial", False):
+                    self._note(role, "failed", model, e, None)
                     raise                    # output was already streamed: failing over would duplicate it
                 if getattr(e, "cancelled", False):
                     raise                    # the caller gave up: do not start a request on another model
                 self._arm(model, e)
+                self._note(role, "failed", model, e, following if e.reason in FALLBACK or e.retryable else None)
                 # Overflow is a per-conversation problem: the loop must compress, not switch model.
                 if e.reason in FALLBACK or e.retryable:
                     continue
@@ -550,7 +564,39 @@ class Router:
         with self._lock:
             strikes = self._cool.get(model, (0.0, 0))[1] + 1
             wait = e.retry_after if e.retry_after and e.retry_after > 0 else self.cooldown_base * 2 ** (strikes - 1)
-            self._cool[model] = [self._clock() + min(float(wait), self.cooldown_max), strikes]
+            self._cool[model] = [self._clock() + min(float(wait), self.cooldown_max), strikes, e.reason.value, False]
+
+    def _note(self, role: str, kind: str, model: str, e: LLMError | None, following: str | None,
+              reason: str = "", message: str = "") -> None:
+        entry = {"at": time.time(), "role": role, "kind": kind, "model": model,
+                 "reason": e.reason.value if e else reason, "status": e.status if e else None,
+                 "retry_after": e.retry_after if e else None, "message": redact(str(e) if e else message)[:300],
+                 "next": following}
+        with self._lock:
+            self.failovers.append(entry)
+        if self.on_failover:
+            try:
+                self.on_failover(dict(entry))
+            except Exception:
+                pass                                         # a broken observer must not break the model call
+
+    def _note_skipped(self, role: str, chain: tuple[str, ...], order: tuple[str, ...]) -> None:
+        """Records a cooling model that a later model of the chain goes ahead of: once per cooldown, so that a long run
+        does not push the record of the failure itself out of `failovers`."""
+        if not order or order == chain:
+            return
+        now = self._clock()
+        for pos, model in enumerate(chain):
+            with self._lock:
+                held = self._cool.get(model)
+                if not held or held[0] <= now or held[3]:
+                    continue
+                ahead = [m for m in chain[pos + 1:] if order.index(m) < order.index(model)]
+                if not ahead:
+                    continue
+                held[3] = True
+            self._note(role, "skipped", model, None, order[0] if order[0] != model else None, reason=held[2],
+                       message=f"cooling down for another {held[0] - now:.0f} s after an earlier failure")
 
     def cooling(self) -> dict[str, float]:
         """{model: seconds until it is tried first again} for the models that are cooling down now."""
