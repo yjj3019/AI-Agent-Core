@@ -5,6 +5,8 @@ at either boundary of the compressed span (head or tail).
 """
 from __future__ import annotations
 
+import re
+
 from typing import Callable
 
 from .budget import content_text, messages_tokens, truncate_to_tokens
@@ -59,6 +61,39 @@ def _merge_adjacent_users(msgs: list[dict]) -> list[dict]:
 
 _NOTICES = ("Your answer was cut off", "Your reply wrote a tool call", "The answer ends by announcing", "Your previous tool call", "Iteration limit reached", "A check of your answer", "Why it is not finished")
 _PIN = "Latest request (verbatim): "
+_REFS = "Removed tool results can be read again with recall_result, ids: "
+_REF = re.compile(r"recall_result id=(r[0-9a-f]+)\]$")
+MAX_REFS = 20
+EXCERPT_TOTAL, EXCERPT_MAX, EXCERPT_MIN = 12000, 600, 80     # tokens of tool output handed to the summarizer
+
+
+def _summary_input(originals: list[dict], pruned: list[dict]) -> list[dict]:
+    """What the summarizer reads: the middle as it is, except that a tool result is an excerpt of the ORIGINAL (the
+    pruned copy says nothing, so no fact from a tool could reach the summary)."""
+    n = sum(1 for m in originals if _is_tool_output(m)) or 1
+    share = max(EXCERPT_MIN, min(EXCERPT_MAX, EXCERPT_TOTAL // n))
+    out = []
+    for before, after in zip(originals, pruned):
+        if _is_tool_output(before) and isinstance(before.get("content"), str):
+            after = {**after, "content": truncate_to_tokens(before["content"], share)}
+        out.append(_flat(after))
+    return out
+
+
+def _refs(middle: list[dict]) -> list[str]:
+    """Ids under which removed results are kept: from the placeholders, and from the note of an earlier summary."""
+    found: list[str] = []
+    for m in middle:
+        text = m.get("content")
+        if not isinstance(text, str):
+            continue
+        if _is_tool_output(m):
+            found += [x for line in text.splitlines() if (hit := _REF.search(line)) for x in [hit.group(1)]]
+        elif SUMMARY_LABEL in text:
+            for line in text.splitlines():
+                if line.startswith(_REFS):
+                    found += line[len(_REFS):].split(", ")
+    return list(dict.fromkeys(found))[-MAX_REFS:]
 
 
 def _live_question(middle: list[dict]) -> str | None:
@@ -111,7 +146,7 @@ def compress(messages: list[dict], target_tokens: int, keep_head: int = 2, keep_
         summarizer = lambda msgs: f"[{len(msgs)} earlier messages were dropped to fit the context window]"  # noqa: E731
     if messages_tokens(out) > target_tokens and tail - head >= 2:
         try:
-            summary = summarizer([_flat(m) for m in out[head:tail]])
+            summary = summarizer(_summary_input(messages[head:tail], out[head:tail]))
         except BaseException as e:                       # a broken host summarizer must not crash the run
             from .errors import BudgetExceeded
             if isinstance(e, (BudgetExceeded, KeyboardInterrupt, SystemExit)) or e.__class__.__name__ == "LLMError":
@@ -122,6 +157,9 @@ def compress(messages: list[dict], target_tokens: int, keep_head: int = 2, keep_
         if summary is None:                              # the host summarizer failed: drop the middle instead
             summary = f"[{tail - head} earlier messages were dropped to fit the context window]"
         text = SUMMARY_LABEL + summary
+        refs = _refs(out[head:tail])
+        if refs:                                         # the placeholders that held them are about to be replaced
+            text += "\n\n" + _REFS + ", ".join(refs)
         pinned = None if _live_question(out[tail:]) else _live_question(out[head:tail])   # the kept tail already carries the newest request
         if pinned:
             text += "\n\n" + _PIN + truncate_to_tokens(pinned, 2000)

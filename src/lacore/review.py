@@ -48,7 +48,7 @@ class ToolReviewer:
 
     def __call__(self, spec: ToolSpec, args: dict) -> tuple[bool, str]:
         """(allowed_to_continue, reason). False means the gate denies without asking the human."""
-        from .goal import side_call                      # same accounting as every other side call
+        from .goal import CHECK_TOKENS, side_call         # same accounting as every other side call
         try:
             ask = str(self.request() if self.request else "").strip()[:2000]
             if not ask:                                  # no user request to compare against: nothing can be judged
@@ -62,7 +62,7 @@ class ToolReviewer:
             usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
             res = side_call(self.router, self.role, [{"role": "system", "content": REVIEW_SYSTEM},
                                                       {"role": "user", "content": body}],
-                            self.limits, usage, temperature=0, max_tokens=512)
+                            self.limits, usage, retry_empty=True, temperature=0, max_tokens=CHECK_TOKENS)
         except (LLMError, Exception) as e:               # fail closed: no verdict, no action
             return self._count(False, f"review unavailable ({type(e).__name__})", None)
         try:                                             # the WHOLE reply must be one object (no echoed look-alikes)

@@ -22,8 +22,8 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
-from .jsontext import parse_json_object
-from .budget import ATTACHMENT_BLOCK, RunBudget, content_text, truncate_to_tokens
+from .jsontext import parse_json_object, parse_verdict
+from .budget import ATTACHMENT_BLOCK, ContextBudget, RunBudget, content_text, estimate_tokens, truncate_to_tokens
 from .cancel import CancelToken
 from .client import Router
 from .errors import BudgetExceeded, LLMError, Reason
@@ -90,7 +90,7 @@ def _fence(name: str, text: str) -> str:
 
 def evidence_of(messages: list[dict], max_tokens: int = 6000) -> str:
     """Tool output and attached files seen during the run, newest kept when it has to be cut."""
-    chunks, used = [], 0
+    chunks, used, floor = [], 0, max(256, max_tokens // 4)
     images = False
     for m in reversed(messages):
         c = content_text(m.get("content"))
@@ -100,18 +100,48 @@ def evidence_of(messages: list[dict], max_tokens: int = 6000) -> str:
             c = "\n".join(ATTACHMENT_BLOCK.findall(c)) if m.get("role") == "user" else ""
             if not c:
                 continue
-        c = truncate_to_tokens(c, max(256, max_tokens // 4))
-        used += len(c) // 3
+        used += len(truncate_to_tokens(c, floor)) // 3
         chunks.append(c)
         if used >= max_tokens:
             break
+    # every chunk first gets up to the floor; what the small ones leave over goes to the cut ones, newest first
+    sizes = [estimate_tokens(c) for c in chunks]
+    spare = max(0, max_tokens - sum(min(n, floor) for n in sizes))
+    for i, (c, n) in enumerate(zip(chunks, sizes)):
+        extra = min(spare, max(0, n - floor))
+        spare -= extra
+        chunks[i] = truncate_to_tokens(c, floor + extra)
     if images:
         chunks.insert(0, "(Images were attached that you cannot see. Do not report claims about what they show.)")
     return "\n---\n".join(reversed(chunks))
 
 
-def side_call(router: Router, role: str, messages: list[dict], limits: RunBudget | None, usage: dict, **kw):
-    """A model call outside the agent loop, charged like any other call."""
+CHECK_TOKENS = 4096             # output room of a checking call
+RETRY_TOKENS = 16384            # most it is given when it was cut while thinking (also keeps within request timeouts)
+
+
+def _more_room(router: Router, role: str, current: int) -> int:
+    """A larger output limit for this role's chain, never smaller than `current` and never more than half a window."""
+    try:
+        b = ContextBudget.for_chain([router.catalog.get(m) for m in router.chain(role)])
+    except Exception:
+        return current
+    return max(current, min(b.output_reserve, b.window // 2, RETRY_TOKENS))
+
+
+def side_call(router: Router, role: str, messages: list[dict], limits: RunBudget | None, usage: dict,
+              retry_empty: bool = False, **kw):
+    """A model call outside the agent loop, charged like any other call. retry_empty: a reply without text is asked for
+    once more (with more room when it was cut off: a thinking model can spend the whole limit on reasoning)."""
+    res = _side_call(router, role, messages, limits, usage, **kw)
+    if retry_empty and not (res.content or "").strip():
+        if res.finish_reason == "length" and kw.get("max_tokens"):
+            kw["max_tokens"] = _more_room(router, role, kw["max_tokens"])
+        return _side_call(router, role, messages, limits, usage, **kw)     # budget and server errors reach the caller
+    return res
+
+
+def _side_call(router: Router, role: str, messages: list[dict], limits: RunBudget | None, usage: dict, **kw):
     if limits:
         def attempt() -> None:
             if why := limits.reserve():
@@ -147,8 +177,8 @@ def verify_answer(router: Router, role: str, question: str, answer: str, evidenc
     body = "\n\n".join([_fence("question", question), _fence("evidence", evidence or "(no tool was used)"),
                         _fence("draft", answer)])
     res = side_call(router, role, [{"role": "system", "content": VERIFIER_SYSTEM}, {"role": "user", "content": body}],
-                    limits, usage, temperature=0, max_tokens=4096)
-    obj = parse_json_object(res.content) or {}
+                    limits, usage, retry_empty=True, temperature=0, max_tokens=CHECK_TOKENS)
+    obj = parse_verdict(res.content) or {}
     v = obj.get("verdict")
     issues = [str(i)[:400] for i in obj.get("issues") or [] if isinstance(i, str) and i.strip()][:8] \
         if isinstance(obj.get("issues"), list) else []
@@ -177,7 +207,7 @@ def independent_verify(router: Router, role: str, question: str, answer: str, ev
     so the check is not steered by it. Costs more calls than verify_answer; adopt it only if your bench says so."""
     def call(system: str, body: str):
         return side_call(router, role, [{"role": "system", "content": system}, {"role": "user", "content": body}],
-                         limits, usage, temperature=0, max_tokens=4096)
+                         limits, usage, retry_empty=True, temperature=0, max_tokens=CHECK_TOKENS)
 
     plan = parse_json_object(call(PLAN_SYSTEM, f"{_fence('question', question)}\n\n{_fence('draft', answer)}").content) or {}
     asked = [q.strip()[:400] for q in plan.get("questions") or [] if isinstance(q, str) and q.strip()][:4] \
@@ -189,7 +219,7 @@ def independent_verify(router: Router, role: str, question: str, answer: str, ev
         reply = call(CHECK_SYSTEM, f"{_fence('evidence', evidence or '(none)')}\n\nQuestion: {q}").content
         checks.append(f"Q: {q}\nA: {truncate_to_tokens(reply, 500)}")
     body = "\n\n".join([_fence("question", question), _fence("checks", "\n\n".join(checks)), _fence("draft", answer)])
-    obj = parse_json_object(call(COMPARE_SYSTEM, body).content) or {}
+    obj = parse_verdict(call(COMPARE_SYSTEM, body).content) or {}
     issues = [str(i)[:400] for i in obj.get("issues") or [] if isinstance(i, str) and i.strip()][:8] \
         if isinstance(obj.get("issues"), list) else []
     if obj.get("verdict") == "pass":
@@ -206,6 +236,7 @@ class VerifiedResult:
     issues: list[str] = field(default_factory=list)
     revisions: int = 0
     usage: dict = field(default_factory=dict)
+    why: str = ""                     # for "unverified": what kept the check from giving a verdict
 
     @property
     def note(self) -> str:
@@ -250,7 +281,7 @@ class VerifiedAgent:
             return VerifiedResult(r, "not_run", [], 0, usage)
         revisions, mutated = 0, r.mutated
         while True:
-            issues, unusable = [], False
+            issues, unusable, why = [], False, ""
             for g in self.gates:
                 try:
                     gr = g(r.final, r)
@@ -262,14 +293,15 @@ class VerifiedAgent:
                 try:
                     v = self.verify(self.router, self.verifier_role, question, r.final, evidence_of(r.messages),
                                     limits, usage)
-                except (LLMError, BudgetExceeded):
-                    unusable = True
+                except (LLMError, BudgetExceeded) as e:
+                    unusable, why = True, f"the check call failed ({type(e).__name__})"
                 else:
                     unusable = v.status == "unusable"
+                    why = "the checking model gave no usable verdict" if unusable else ""
                     issues = v.issues
             if not issues:
                 return VerifiedResult(r, "unverified" if unusable else ("revised" if revisions else "verified"),
-                                      [], revisions, usage)
+                                      [], revisions, usage, why)
             if revisions >= self.max_revisions or (cancel and cancel.is_set()):
                 return VerifiedResult(r, "rejected", issues, revisions, usage)
             revisions += 1
@@ -501,7 +533,7 @@ class GoalLoop:
                 try:
                     res = side_call(self.router, self.judge_role,
                                     [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": body}],
-                                    limits, state["usage"], temperature=0, max_tokens=4096)
+                                    limits, state["usage"], retry_empty=True, temperature=0, max_tokens=CHECK_TOKENS)
                 except BudgetExceeded as e:
                     return out("budget", answer, str(e))
                 except LLMError as e:
@@ -509,7 +541,7 @@ class GoalLoop:
                         return out("cancelled", answer)
                     verdict, reason = "unusable", f"judge call failed: {e.reason.name}"
                 else:
-                    obj = parse_json_object(res.content) or {}
+                    obj = parse_verdict(res.content) or {}
                     verdict = obj.get("verdict") if obj.get("verdict") in ("done", "continue", "blocked", "wait") else "unusable"
                     reason = str(obj.get("reason") or "")[:500]
                     w = obj.get("wait_seconds")
