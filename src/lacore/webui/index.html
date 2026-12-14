@@ -271,7 +271,7 @@ async function runChat(startFn) {
       box.append(chips);
       if ((r.attachment_notes || []).length) box.append(h("div", {class: "banner warn"}, r.attachment_notes.join("\n")));
       if (r.verification) { const v = r.verification; const label = {verified: "검증 통과", revised: "검증 후 수정됨", rejected: "검증 실패 - 아래 문제가 남아 있음", unverified: "검증하지 못함", not_run: "검증 미실행"}[v.status] || v.status;
-        box.append(h("div", {class: v.status === "verified" || v.status === "revised" ? "mute" : "banner warn"}, label + (v.issues.length ? ": " + v.issues.join(" / ") : ""))); }
+        box.append(h("div", {class: v.status === "verified" || v.status === "revised" ? "mute" : "banner warn"}, label + (v.why ? " (" + v.why + ")" : "") + (v.issues.length ? ": " + v.issues.join(" / ") : ""))); }
       if ((r.failovers || []).length) box.append(h("details", {}, h("summary", {}, `모델 전환 ${r.failovers.length}건`), h("div", {class: "mono"}, r.failovers.map(f => `${f.role} · ${f.model} · ${f.kind === "skipped" ? "건너뜀" : "실패"} (${f.reason}${f.status ? " " + f.status : ""}) → ${f.next || "대안 없음"}\n  ${f.message}`).join("\n"))));
       if ((r.reasons || []).length) box.append(h("details", {}, h("summary", {}, "등급 판단 근거"), h("div", {class: "mono"}, r.reasons.join("\n"))));
       if ((r.trace || []).length) box.append(h("details", {}, h("summary", {}, `도구 사용 ${r.trace.length}건`), h("div", {class: "mono"}, r.trace.map(t => t.kind === "call" ? "→ " + t.name + " " + t.args : "← " + t.text).join("\n"))));
