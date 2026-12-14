@@ -506,6 +506,15 @@ class HeldDelta:
             self.sink(piece)
 
 
+def held_until_done(sink: Callable[[str], None]) -> Callable[[str], None]:
+    """An on_delta for a host that can wait: the text of each request reaches `sink` when that request has completed, so a
+    cut stream can still be retried or answered by a backup model (at the price of no token-by-token display)."""
+    def deliver(piece: str) -> None:
+        sink(piece)
+    deliver.holds = True
+    return deliver
+
+
 class Router:
     """role -> fallback chain of models; one place for failover and usage accounting."""
 
