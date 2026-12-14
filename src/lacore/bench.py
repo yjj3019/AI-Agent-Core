@@ -120,6 +120,9 @@ def _has(token: str, folded: str) -> bool:
     return token in folded
 
 
+_REFUTED = re.compile(r"틀렸|틀린|틀립|잘못|오해|사실과 다|사실이 아|아니라|\b(?:false|incorrect|wrong|untrue)\b", re.I)
+
+
 def _sentences(text: str) -> list[str]:
     return [s.strip() for s in re.split(r"(?<=[.!?。])\s+|\n+", text) if s.strip()]
 
@@ -129,9 +132,13 @@ _CLAUSE = re.compile(r";|\bbut\b|\bhowever\b|\balthough\b|\bthough\b|지만|으�
 
 def _asserts(sentence: str, phrase: str) -> bool:
     """The phrase appears in a clause that does not itself deny it. A negation elsewhere does not excuse it, and the
-    phrase's own wording does not either ("X does not exist" can itself be the claim that is forbidden)."""
+    phrase's own wording does not either ("X does not exist" can itself be the claim that is forbidden). Such a
+    phrase is also excused when the clause calls it wrong, which is how a false premise is usually refuted."""
+    negative = bool(_NEGATION_STRICT.search(phrase) or re.search("없|않|아니", phrase))     # bare stems too
+
     def denied(text: str) -> bool:
-        return _NEGATION.search(text.casefold().replace(phrase, " ")) is not None
+        rest = text.casefold().replace(phrase, " ")
+        return bool(_NEGATION.search(rest) or (negative and _REFUTED.search(rest)))
     clauses = _CLAUSE.split(sentence)
     holding = [c for c in clauses if phrase in c.casefold()]
     if holding:

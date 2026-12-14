@@ -155,6 +155,14 @@ class Settings(unittest.TestCase):
         self.assertEqual([c.id for c in cases if not c.rule_scorable], ["syn-24", "syn-29"])     # judge only
 
 
+class DefaultCases(unittest.TestCase):
+    def test_the_console_default_set_has_no_broken_keys(self):
+        from lacore.bench import check_graders
+        from lacore.webui.config import cases_path
+        cases = load_cases([cases_path()])
+        self.assertEqual((cases_path().name, len(cases), check_graders(cases)), ("synthetic_ko_v2.jsonl", 30, {}))
+
+
 class Ports(unittest.TestCase):
     def test_a_busy_default_port_moves_on_and_an_explicit_one_is_refused(self):
         from lacore.webui.server import serve_free

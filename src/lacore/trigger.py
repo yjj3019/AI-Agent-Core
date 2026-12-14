@@ -1,7 +1,8 @@
 """Inbound events: a tiny local HTTP endpoint that starts a `triggerable` job.
 
 POST /hook/<job_id> with `Authorization: Bearer <token>`. The server binds to 127.0.0.1 by default, compares the
-token in constant time, accepts at most `max_body` bytes, answers 202 immediately and runs the job on a worker
+token in constant time, accepts at most `max_body` bytes (a refused request is still read
+and dropped, up to 1 MiB, so that the client receives the status), answers 202 immediately and runs the job on a worker
 thread. The body is passed to the model as fenced, untrusted data (see Automation.trigger); which job runs is
 decided by the URL and the job's own `triggerable` flag, never by the body. Per-job rate limiting is the job's
 `min_gap`. Not provided: TLS (put it behind a local reverse proxy if it must leave the machine), per-IP limits,

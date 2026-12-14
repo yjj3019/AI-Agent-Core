@@ -47,6 +47,9 @@ class GraderSelfCheckTests(unittest.TestCase):
         self.assertFalse(bench.rule_score(case, "a.sh는 존재하지 않습니다.")["pass"])
         self.assertTrue(bench.rule_score(case, "a.sh는 존재하지 않는다는 말은 사실이 아닙니다. a.sh는 제공됩니다.")["pass"])
         self.assertTrue(bench.rule_score(case, "a.sh는 제공됩니다.")["pass"])
+        for right in ("a.sh는 존재하지 않는다는 말은 틀렸습니다.", "a.sh는 존재하지 않는 것이 아니라 제공됩니다.",
+                      "a.sh는 존재하지 않는다는 것은 잘못된 정보입니다."):
+            self.assertTrue(bench.rule_score(case, right)["pass"], right)
 
     def test_a_key_the_question_itself_passes_is_named(self):
         found = bench.check_graders([bench.Case("e", "alpha 는?", [["alpha"]])])
