@@ -339,7 +339,12 @@ class App(ConfigMixin):
         stop, mode, plan, workers, team_notes = "cancelled", "", [], [], []
         final, usage = "", {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
         if not job.cancel.is_set():
-            out = team.run(question, context, session=conv, cancel=job.cancel, limits=RunBudget(max_calls=60))
+            names = {"plan": "작업 나누는 중", "synthesis": "결과 종합 중", "review": "종합 검토 중"}
+
+            def on_stage(name: str, done: int = 0, total: int = 0) -> None:
+                job.emit({"t": "stage", "text": "팀: " + names.get(name, f"하위 작업 {done}/{total}")})
+            out = team.run(question, context, session=conv, cancel=job.cancel, limits=RunBudget(max_calls=60),
+                           on_stage=on_stage)
             final, mode, plan, team_notes = out.final, out.mode, out.plan, out.notes
             usage.update(out.usage)
             workers = [f.stop_reason for f in out.findings]
@@ -355,6 +360,7 @@ class App(ConfigMixin):
         checker = VerifiedAgent(self.router(), job.registry, self.gate,
                                 role=tiers[-1], state_key=self.state_key, vision_fallback_role="fast", vault=self.vault,
                                 conversation=True)    # without the earlier turns, correct follow-up answers were rejected
+        job.emit({"t": "stage", "text": "답변 검증 중"})
         v = checker.check(job.question, r, session_id=conv, cancel=job.cancel, limits=limits)
         v.result.usage = v.usage
         return v.result, {"status": v.status, "issues": v.issues, "revisions": v.revisions, "why": v.why}

@@ -125,6 +125,17 @@ class TeamOptInTests(unittest.TestCase):
         f.chat()                                                # without the team the picture still goes
         self.assertIn("image_url", str(f.bodies[0]["messages"]))
 
+    def test_the_page_is_told_which_stage_a_team_run_is_in(self):
+        f = Fake(self)
+        stages = [e["text"] for e in f.chat(team=True).events if e["t"] == "stage"]
+        self.assertEqual(stages, ["팀: 작업 나누는 중", "팀: 하위 작업 0/3", "팀: 하위 작업 1/3", "팀: 하위 작업 2/3",
+                                  "팀: 하위 작업 3/3", "팀: 결과 종합 중", "팀: 종합 검토 중"])
+
+    def test_a_checked_answer_says_it_is_being_checked(self):
+        f = Fake(self)
+        stages = [e["text"] for e in f.chat(verify=True).events if e["t"] == "stage"]
+        self.assertEqual(stages, ["답변 검증 중"])
+
     def test_a_stopped_run_sends_nothing(self):
         from lacore.webui.server import Job
         f = Fake(self)

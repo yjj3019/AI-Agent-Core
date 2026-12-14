@@ -20,6 +20,7 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Callable
 
 from .budget import RunBudget
 from .cancel import RUN_CONTEXT, CancelToken
@@ -215,7 +216,9 @@ class Delegator:
 
     def run_many(self, subtasks: list[SubTask], session: str = "default", depth: int = 0,
                  cancel: "CancelToken | threading.Event | None" = None, allowed: tuple[str, ...] | None = None,
-                 limits: RunBudget | None = None, gate: PolicyGate | None = None) -> list[SubResult]:
+                 limits: RunBudget | None = None, gate: PolicyGate | None = None,
+                 on_result: Callable[[SubResult], None] | None = None) -> list[SubResult]:
+        """on_result: called once per subtask, in order, as its result is collected (for progress display)."""
         subtasks = subtasks[: self.max_subtasks]
         if not subtasks:
             return []
@@ -237,6 +240,8 @@ class Delegator:
                         out.append(f.result())
                     except Exception as e:                       # a crashing child is one failed finding, not a crash
                         out.append(SubResult(st.task, f"subtask crashed: {type(e).__name__}", "error", [], {}, 0.0))
+                    if on_result:
+                        on_result(out[-1])
                 return out
         finally:
             if timer:
