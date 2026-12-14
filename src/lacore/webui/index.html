@@ -268,7 +268,7 @@ async function runChat(startFn) {
     const r = j.result || {}; if (r.error) { box.textContent = r.error; box.className = "msg a"; }
     else {
       conv = r.conv; if (!box.textContent && r.final) box.textContent = r.final; else if (r.final && r.stop_reason !== "done") box.textContent = r.final;
-      chips.append(h("span", {}, "등급: " + (r.tiers || []).join(" → ")), h("span", {}, "종료: " + r.stop_reason + (r.error_reason ? " (" + r.error_reason + ")" : "")), h("span", {}, `토큰 입력 ${r.usage.prompt_tokens || 0} / 출력 ${r.usage.completion_tokens || 0}, 호출 ${r.usage.calls || 0}`));
+      chips.append(h("span", {}, r.team ? "팀 실행" : "등급: " + (r.tiers || []).join(" → ")), h("span", {}, "종료: " + r.stop_reason + (r.error_reason ? " (" + r.error_reason + ")" : "")), h("span", {}, `토큰 입력 ${r.usage.prompt_tokens || 0} / 출력 ${r.usage.completion_tokens || 0}, 호출 ${r.usage.calls || 0}`));
       box.append(chips);
       if ((r.attachment_notes || []).length) box.append(h("div", {class: "banner warn"}, r.attachment_notes.join("\n")));
       if (r.verification) { const v = r.verification; const label = {verified: "검증 통과", revised: "검증 후 수정됨", rejected: "검증 실패 - 아래 문제가 남아 있음", unverified: "검증하지 못함", not_run: "검증 미실행"}[v.status] || v.status;
