@@ -264,12 +264,14 @@ def main(argv: list[str] | None = None) -> int:
     extra: dict = {}
     if a.settings is not None:
         from . import settings as S
-        cfg = S.load(a.settings or S.default_path())
-        client = S.client_for(cfg, "model", max_retries=1, timeout=a.timeout)
+        path = a.settings or S.default_path()
+        cfg = S.load(path)
+        keys = S.saved_keys(cfg, path)
+        client = S.client_for(cfg, "model", keys, max_retries=1, timeout=a.timeout)
         extra = {"catalog": S.catalog(cfg), "role_map": S.role_map(cfg),
                  "embed_model": cfg["embedding"]["model"], "rerank_model": cfg["rerank"]["model"],
-                 "embed_client": S.client_for(cfg, "embedding", max_retries=1, timeout=a.timeout),
-                 "rerank_client": S.client_for(cfg, "rerank", max_retries=1, timeout=a.timeout)}
+                 "embed_client": S.client_for(cfg, "embedding", keys, max_retries=1, timeout=a.timeout),
+                 "rerank_client": S.client_for(cfg, "rerank", keys, max_retries=1, timeout=a.timeout)}
     elif a.base_url:
         key = os.environ.get(a.api_key_env) if a.api_key_env else None
         client = ChatClient(a.base_url, api_key=key, timeout=a.timeout, max_retries=1, ca_file=a.ca_file)
