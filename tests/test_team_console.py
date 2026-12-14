@@ -1,8 +1,10 @@
 import base64
+import struct
 import sys
 import threading
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -108,6 +110,20 @@ class TeamOptInTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             f.chat(team=True, images=["data:image/png;base64,AAAA"])
         self.assertEqual(f.bodies, [])
+
+    def test_a_picture_sent_as_a_file_is_refused_too(self):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(bytes(4))) + chunk(b"IEND", b""))
+        f = Fake(self)
+        files = [{"name": "p.png", "data": "data:image/png;base64," + base64.b64encode(png).decode()}]
+        for body in ({"files": files}, {}):                     # in the same message, and later in that conversation
+            with self.assertRaises(ValueError):
+                f.chat(team=True, **body)
+        self.assertEqual(f.bodies, [])
+        f.chat()                                                # without the team the picture still goes
+        self.assertIn("image_url", str(f.bodies[0]["messages"]))
 
     def test_a_stopped_run_sends_nothing(self):
         from lacore.webui.server import Job

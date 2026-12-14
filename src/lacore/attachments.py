@@ -589,6 +589,10 @@ class AttachmentSet:
         self.notes += notes
         return notes
 
+    def has_new_images(self) -> bool:
+        """Pictures that the next content() call would put into the message."""
+        return bool(self._new_images)
+
     def content(self, question: str, inline_tokens: int = 24000) -> "str | list[dict]":
         """The user message for this turn: the question plus whatever was attached since the last turn."""
         new, self._new = self._new, []

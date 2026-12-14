@@ -295,6 +295,8 @@ class App(ConfigMixin):
         if team and (body.get("verify") or body.get("images")):
             raise ValueError("팀으로 실행할 때는 답변 검증과 그림 첨부를 쓸 수 없습니다. 하나를 끄고 다시 보내세요.")
         notes = self.attach(conv, files) if files else []
+        if team and conv in self.attached and self.attached[conv].has_new_images():       # before content() takes them
+            raise ValueError("팀으로 실행할 때는 그림을 볼 수 없습니다. '팀으로 실행'을 끄고 다시 보내세요(올린 그림은 남아 있습니다).")
         images = [i for i in (body.get("images") or []) if isinstance(i, str)][:4]
         task = self.attached[conv].content(text) if conv in self.attached else text
         if images:
