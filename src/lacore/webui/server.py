@@ -109,6 +109,7 @@ class App(ConfigMixin):
         self.fake_server = False
         self.bench_report: dict | None = None
         self.client: ChatClient | None = None
+        self._router: Router | None = None
         self.catalog = S.catalog(self.settings)
         self.registry = ToolRegistry(allow_mutating=True)
         self.notes: list[str] = []
@@ -314,7 +315,8 @@ class App(ConfigMixin):
         if job.question is None or not r.ok:
             return r, None
         checker = VerifiedAgent(self.router(), job.registry, self.gate,
-                                role=tiers[-1], state_key=self.state_key, vision_fallback_role="fast", vault=self.vault)
+                                role=tiers[-1], state_key=self.state_key, vision_fallback_role="fast", vault=self.vault,
+                                conversation=True)    # without the earlier turns, correct follow-up answers were rejected
         v = checker.check(job.question, r, session_id=conv, cancel=job.cancel, limits=limits)
         v.result.usage = v.usage
         return v.result, {"status": v.status, "issues": v.issues, "revisions": v.revisions, "why": v.why}

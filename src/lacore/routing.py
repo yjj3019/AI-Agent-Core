@@ -241,9 +241,12 @@ class AdaptiveAgent:
         for attempt in range(self.max_escalations + 1):
             tiers.append(tier)
             held: list[str] = []                 # deltas are held back until we know this attempt is the final one
+            def keep(piece: str, _held=held) -> None:
+                _held.append(piece)
+            keep.holds = True                    # not shown yet: a cut stream may be retried or answered by a backup
             r = AgentLoop(self.router, self.registry, self.gate, role=tier, **self.loop_kwargs).run(
                 task, system, history, session_id, cancel=cancel, limits=limits,
-                on_delta=held.append if sink else None, note="\n\n".join(notes) or None)
+                on_delta=keep if sink else None, note="\n\n".join(notes) or None)
             for k in total:
                 total[k] += r.usage.get(k, 0)
             rejected = False

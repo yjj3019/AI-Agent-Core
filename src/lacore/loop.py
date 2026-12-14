@@ -34,7 +34,7 @@ from typing import Callable
 from .budget import ContextBudget, RunBudget, has_images, estimate_tokens, messages_tokens
 from .cancel import RUN_CONTEXT, CancelToken
 from .repetition import is_runaway_repetition, trim_repetition
-from .client import Router
+from .client import Router, HeldDelta
 from .compress import compress
 from .errors import BudgetExceeded, LLMError, Reason
 from .multimodal import caption_images, chain_supports_vision
@@ -664,6 +664,14 @@ class AgentLoop:
                     _append_user(st.msgs, f"{CONTINUE_NOTICE} {where} Do not repeat what you already wrote and do not start over.")
                     continue
                 if st.parts:
+                    # A call written as text and split by the output limit is only whole once the pieces are joined. It is
+                    # not run (a seam may have damaged its arguments), and it must not pass for an answer either.
+                    split = (extract_text_tool_calls(joined, tagged_only=True)
+                             if self._tools_active and not cut and self.text_tool_calls is not False else [])
+                    if split and (use_text or all(self.registry.get(c["function"]["name"]) for c in split)):
+                        out = self._finish_parts(st, content, "truncated")
+                        out.diagnosis = "a tool call written as text was split by the output limit; it was not run"
+                        return out
                     return self._finish_parts(st, content, "truncated" if cut else "done")
                 if not res.content.strip() and not ignored:
                     # Thinking models can spend the whole output budget on reasoning and return nothing.
@@ -816,6 +824,9 @@ class AgentLoop:
                 kw["on_delta"] = seam
             else:
                 kw["on_delta"] = st.on_delta
+        held = None
+        if st.on_delta is not None and getattr(st.on_delta, "holds", False):
+            held = kw["on_delta"] = HeldDelta(kw["on_delta"])   # nobody sees this yet: a cut stream can be redone
         if (self.vision_fallback_role and has_images(st.msgs)
                 and not chain_supports_vision(self.router, self.role)):
             def charge(u: dict) -> None:            # caption calls cost tokens and calls like any other
@@ -827,12 +838,19 @@ class AgentLoop:
             st.msgs[:] = caption_images(self.router, st.msgs, self.vision_fallback_role, on_usage=charge,
                                         on_attempt=hook)
         try:
-            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
-        except LLMError as e:
-            if e.reason is not Reason.CONTEXT_OVERFLOW:
-                raise
-            st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
-            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
+            try:
+                res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
+            except LLMError as e:
+                if e.reason is not Reason.CONTEXT_OVERFLOW:
+                    raise
+                shorter = self._compress(st, self.budget.compress_at // 2, keep_last=4)
+                if messages_tokens(shorter) >= messages_tokens(st.msgs):
+                    raise                                       # nothing could be cut: the same request would fail again
+                st.msgs[:] = shorter
+                res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
+        finally:
+            if held is not None:                                # on failure too: what was written is not thrown away
+                held.release()
         if seam is not None:
             seam.flush()
         st.usage["calls"] += 1

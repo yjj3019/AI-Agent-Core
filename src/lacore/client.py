@@ -244,6 +244,9 @@ class ChatClient:
         def once() -> ChatResult:
             if on_attempt is not None:
                 on_attempt()
+            drop = getattr(on_delta, "drop", None)
+            if drop is not None:                              # held text of an earlier attempt or model
+                drop()
             resp = self._open("/chat/completions", payload, timeout)
             try:
                 with resp:
@@ -252,7 +255,7 @@ class ChatClient:
                         data = json.loads(_read_capped(resp).decode("utf-8"))
                         res = self._parse(data, model)
                         if res.content:
-                            state["emitted"] = True
+                            state["emitted"] = not getattr(on_delta, "holds", False)
                             on_delta(res.content)
                         return res
                     return self._read_stream(resp, model, on_delta, state, cancel, self.repetition_guard_chars,
@@ -272,6 +275,7 @@ class ChatClient:
         watch = RunawayStreamWatch(guard_chars) if guard_chars else None
         looped = False
         content, reasoning, finish, usage, done = [], [], "", {}, False
+        progress = getattr(on_delta, "progress", None)
         calls: dict[int, dict] = {}
         total = 0
         readline = getattr(resp, "readline", None)       # real HTTP responses; plain iterables keep working
@@ -303,6 +307,8 @@ class ChatClient:
                 continue
             if not isinstance(chunk, dict):
                 continue
+            if progress is not None:                     # any chunk (thinking, tool arguments) is a sign of life
+                progress()
             if chunk.get("error"):                       # in-band error: not an empty success
                 err = chunk["error"]
                 msg = err.get("message") if isinstance(err, dict) else err
@@ -321,7 +327,7 @@ class ChatClient:
                 piece = _text_of(d.get("content"))
                 if piece:
                     content.append(piece)
-                    state["emitted"] = True
+                    state["emitted"] = not getattr(on_delta, "holds", False)   # held text was not shown
                     on_delta(piece)
                     if watch is not None and watch.feed(piece):
                         looped = True
@@ -476,6 +482,28 @@ def strip_schema_keywords(tools: list[dict], keys=("pattern", "format")) -> list
             return [walk(v) for v in node]
         return node
     return walk(copy.deepcopy(tools))
+
+
+class HeldDelta:
+    """An on_delta that keeps the text of ONE request until the request is over. Nothing has reached anybody yet, so a
+    cut stream may still be retried or answered by another model: the client clears it at the start of every attempt.
+    `release()` hands the text on."""
+
+    holds = True
+
+    def __init__(self, sink: Callable[[str], None]):
+        self.sink, self.pieces = sink, []
+
+    def __call__(self, piece: str) -> None:
+        self.pieces.append(piece)
+
+    def drop(self) -> None:
+        self.pieces.clear()
+
+    def release(self) -> None:
+        pieces, self.pieces = self.pieces, []
+        for piece in pieces:
+            self.sink(piece)
 
 
 class Router:

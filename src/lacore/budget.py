@@ -168,7 +168,9 @@ class ContextBudget:
     def for_chain(cls, profiles: list[ModelProfile], trigger_ratio: float = 0.6) -> "ContextBudget":
         """A failover may land on any model of the chain, so size for the most constrained one."""
         bs = [cls.for_model(p, trigger_ratio) for p in profiles]
-        return cls(min(b.window for b in bs), max(b.output_reserve for b in bs),
+        window = min(b.window for b in bs)
+        # ...but the reserve may not outgrow that window: a quarter of it at most (what a thinking model gets alone).
+        return cls(window, min(max(b.output_reserve for b in bs), int(window * 0.25)),
                    min(b.compress_at for b in bs), min(b.tool_result_cap for b in bs))
 
 

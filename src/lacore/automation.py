@@ -197,8 +197,9 @@ class Automation:
             counted as failing after all. A person is told once per outage (when a job reaches its third attempt) and once
             when it recovers. A run stopped by the host (run_forever's stop, a cancel token) is "interrupted": not a failure,
             given back, due at the next tick.
-        stream_progress: send the job's model requests as streams so that every piece of generated text is a sign of life;
-            then idle_seconds can be set to a minute or two without cutting off a long but healthy generation. Off by default
+        stream_progress: send the job's model requests as streams so that every streamed chunk (answer text, thinking, tool
+            arguments) is a sign of life; then idle_seconds can be set to a minute or two without cutting off a long but
+            healthy generation (the wait before the first chunk has no sign of life). Off by default
             (the answer is the same either way; streaming changes how the request is made).
         idle_seconds: a run with no sign of life (a model request or a tool call starting or ending) for this long is
             cancelled and counted as a failure. 0 = off. Keep it above the model client's request timeout.
