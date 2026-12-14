@@ -664,6 +664,14 @@ class AgentLoop:
                     _append_user(st.msgs, f"{CONTINUE_NOTICE} {where} Do not repeat what you already wrote and do not start over.")
                     continue
                 if st.parts:
+                    # A call written as text and split by the output limit is only whole once the pieces are joined. It is
+                    # not run (a seam may have damaged its arguments), and it must not pass for an answer either.
+                    split = (extract_text_tool_calls(joined, tagged_only=True)
+                             if schemas and not cut and self.text_tool_calls is not False else [])
+                    if split and (use_text or all(self.registry.get(c["function"]["name"]) for c in split)):
+                        out = self._finish_parts(st, content, "truncated")
+                        out.diagnosis = "a tool call written as text was split by the output limit; it was not run"
+                        return out
                     return self._finish_parts(st, content, "truncated" if cut else "done")
                 if not res.content.strip() and not ignored:
                     # Thinking models can spend the whole output budget on reasoning and return nothing.
@@ -835,7 +843,10 @@ class AgentLoop:
             except LLMError as e:
                 if e.reason is not Reason.CONTEXT_OVERFLOW:
                     raise
-                st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
+                shorter = self._compress(st, self.budget.compress_at // 2, keep_last=4)
+                if messages_tokens(shorter) >= messages_tokens(st.msgs):
+                    raise                                       # nothing could be cut: the same request would fail again
+                st.msgs[:] = shorter
                 res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
         finally:
             if held is not None:                                # on failure too: what was written is not thrown away
