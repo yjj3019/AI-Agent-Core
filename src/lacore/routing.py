@@ -37,6 +37,11 @@ _WORK = re.compile(                      # ordinary single-task work -> general 
 _EASY = re.compile(
     r"번역|요약|목록|나열|조회|뭐야|무엇|정의|형식 변환|정렬|맞춤법|"
     r"translate|summari[sz]e|list |what is|what does|define|lookup|look up|reformat|sort", re.I)
+# "Give me just the value": without tools the small model answers such a request with no working at all.
+_ANSWER_ONLY = re.compile(
+    r"(답|숫자|이름|결과|값|판정)만\s*(알려|적어|말해|말하|출력|답해|답하|써\s*줘|[.!]?\s*$)|"
+    r"(으로|로)만\s*(답|적|말|출력)|만\s*답(해|하)|설명\s*없이|answer only|answer with only|no explanation|"
+    r"(name|number|value|result) only|only the (final )?(answer|number|name|value|result)|just the (number|name|answer|value)", re.I)
 _HARD = _DEEP                              # kept for callers that imported the old name
 _STEP = re.compile(r"(^|\n)\s*(\d+[.)]|[-*•])\s|그리고|그런 다음|이후에|\bthen\b|and then|after that", re.I)
 
@@ -91,6 +96,9 @@ def assess(task: str, *, history_tokens: int = 0, has_tools: bool = False, hint:
     if history_tokens > 20000:
         score += 0.1
         reasons.append("long history")
+    if not has_tools and score < 0.22 and _ANSWER_ONLY.search(task):
+        score = 0.22                     # measured: 12/34 on the fast model, 34/34 on the general one (answer-only reasoning)
+        reasons.append("answer-only")
     score = max(0.0, min(1.0, score))
     return Difficulty(score, tier_for_score(score), tuple(reasons))
 
