@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import http.client
 import tempfile
 import threading
 import time
@@ -1344,6 +1345,24 @@ class HardeningTests(unittest.TestCase):
 
 
 class HttpTriggerTests(unittest.TestCase):
+    def test_a_refused_request_with_a_large_body_still_gets_its_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            auto, _, _ = build(d, ["NO_REPLY"], time.time)
+            srv = make_server(auto, "t" * 20, max_body=100)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                for path, token, want in (("/hook/x", "w" * 20, 401), ("/elsewhere", "t" * 20, 404)):
+                    for _ in range(40):
+                        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+                        try:
+                            conn.request("POST", path, b"x" * 200_000, {"Authorization": "Bearer " + token})
+                            self.assertEqual(conn.getresponse().status, want)
+                        finally:
+                            conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
     def test_token_size_and_job_flag(self):
         with tempfile.TemporaryDirectory() as d:
             auto, router, _ = build(d, ["NO_REPLY"], time.time)

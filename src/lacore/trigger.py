@@ -38,26 +38,34 @@ def make_server(auto: Automation, token: str, host: str = "127.0.0.1", port: int
             self.end_headers()
             self.wfile.write(body)
 
+        def _refuse(self, code: int) -> None:
+            """Read (and drop) a bounded amount first: closing on unread data resets the connection, and the client
+            then sees an error instead of the status."""
+            try:
+                left = min(max(int(self.headers.get("Content-Length") or 0), 0), 1 << 20)
+            except ValueError:
+                left = 0
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+            self.close_connection = True
+            self._reply(code)
+
         def do_POST(self):
             m = _PATH.match(self.path.split("?", 1)[0])
             given = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip().encode()
             if not hmac.compare_digest(given, tok):         # check the token first: do not reveal which jobs exist
-                return self._reply(401)
+                return self._refuse(401)
             if not m:
-                return self._reply(404)
+                return self._refuse(404)
             try:
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 return self._reply(400)
             if n < 0 or n > max_body:
-                left = min(max(n, 0), 1 << 20)           # read (and drop) a bounded amount so the client sees the 413, not a reset
-                while left > 0:
-                    chunk = self.rfile.read(min(left, 65536))
-                    if not chunk:
-                        break
-                    left -= len(chunk)
-                self.close_connection = True
-                return self._reply(413)
+                return self._refuse(413)
             payload = self.rfile.read(n).decode("utf-8", "replace") if n else ""
             idem = (self.headers.get("Idempotency-Key") or "").strip()
             if not idem.isascii() or not idem.isprintable():
