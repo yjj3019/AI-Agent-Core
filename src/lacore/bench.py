@@ -291,6 +291,8 @@ def run_bench(cases: list[Case], runner: Runner, *, label: str, judge=None, repe
                 on_record(row)
     rep = {"schema": 1, "label": label, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cases_digest": digest(cases),
            "repeats": max(1, repeats), "summary": summarize(records), "records": records}
+    rates = _rates(rep)                                  # a case is reliable only when every repeat of it passed
+    rep["summary"].update(cases=len(rates), cases_all_passed=sum(v == 1 for v in rates.values()))
     if meta:
         rep["meta"] = meta
     return rep
@@ -324,6 +326,30 @@ def outcome_of(row: dict) -> str:
     if row.get("pass") is None:
         return "unscored"
     return "resolved" if row["pass"] else "unresolved"
+
+
+def check_graders(cases: list[Case]) -> dict[str, list[str]]:
+    """Problems in the keys themselves, found without a model: {case id: what is wrong}. A key that cannot tell a right
+    answer from a wrong one makes every number measured with it meaningless."""
+    out: dict[str, list[str]] = {}
+    for c in cases:
+        if not c.rule_scorable:
+            continue
+        found = []
+        if not c.groups:
+            found.append("only forbidden terms: any answer that avoids them passes")
+        else:
+            perfect = ". ".join(g[0] for g in c.groups)
+            if not rule_score(c, perfect)["pass"]:
+                found.append("an answer made of the required terms does not pass")
+            if any(_has(t, c.query.casefold()) for g in c.groups for t in g):
+                found.append("a required term is already in the question: repeating it counts")
+            for term in c.forbidden:
+                if rule_score(c, f"{perfect}. {term}")["pass"]:
+                    found.append(f"stating a forbidden term still passes: {term[:40]}")
+        if found:
+            out[c.id] = found
+    return out
 
 
 def answer_class(passed: bool | None, text: str) -> str:
@@ -496,6 +522,7 @@ def compare(base: dict, cand: dict, alpha: float = 0.05) -> dict:
             "base_rate": round(sum(a[k] for k in shared) / len(shared), 3) if shared else None,
             "candidate_rate": round(sum(b[k] for k in shared) / len(shared), 3) if shared else None,
             "dropped": dropped, "unscored": unscored, "warnings": warnings,
+            "base_all_passed": sum(a[k] == 1 for k in shared), "candidate_all_passed": sum(b[k] == 1 for k in shared),
             "p_value": round(p, 4), "adopt": len(wins) > len(losses) and p < alpha and not unfair,
             "token_ratio": ratio(sa.get("tokens"), sb.get("tokens")), "time_ratio": ratio(sa.get("seconds"), sb.get("seconds"))}
 
@@ -570,7 +597,8 @@ def main(argv=None) -> int:
     if args.validate:
         tiers = {t: sum(c.tier == t for c in cases) for t in sorted({c.tier for c in cases})}
         print(json.dumps({"cases": len(cases), "tiers": tiers, "rule_scorable": sum(c.rule_scorable for c in cases),
-                          "need_judge": sum(not c.rule_scorable for c in cases), "digest": digest(cases)}))
+                          "need_judge": sum(not c.rule_scorable for c in cases), "digest": digest(cases),
+                          "grader_warnings": check_graders(cases)}, ensure_ascii=False))
         return 0
     if (not args.base_url and args.settings is None) or not cases:
         ap.error("--base-url or --settings, and at least one case, are required")
