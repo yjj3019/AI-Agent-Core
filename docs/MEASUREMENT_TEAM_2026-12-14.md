@@ -23,4 +23,4 @@
 - 시간은 동시 작업 1개일 때 값이다. 동시에 돌리면 줄지만 모델 서버 부하가 는다.
 - 팀의 오답 1개(t14): 하위 작업끼리 결과가 어긋나 종합이 "확인 불가"로 끝났다.
 
-원문 과제·결과·스크립트: `%LOCALAPPDATA%\\lacore\\agentcore\\measurements\\2026-12-14-team\\`
+원문 과제·결과·스크립트: `%LOCALAPPDATA%\lacore\agentcore\measurements\2026-12-14-team\`
