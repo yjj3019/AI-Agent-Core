@@ -34,7 +34,7 @@ from typing import Callable
 from .budget import ContextBudget, RunBudget, has_images, estimate_tokens, messages_tokens
 from .cancel import RUN_CONTEXT, CancelToken
 from .repetition import is_runaway_repetition, trim_repetition
-from .client import Router
+from .client import Router, HeldDelta
 from .compress import compress
 from .errors import BudgetExceeded, LLMError, Reason
 from .multimodal import caption_images, chain_supports_vision
@@ -816,6 +816,9 @@ class AgentLoop:
                 kw["on_delta"] = seam
             else:
                 kw["on_delta"] = st.on_delta
+        held = None
+        if st.on_delta is not None and getattr(st.on_delta, "holds", False):
+            held = kw["on_delta"] = HeldDelta(kw["on_delta"])   # nobody sees this yet: a cut stream can be redone
         if (self.vision_fallback_role and has_images(st.msgs)
                 and not chain_supports_vision(self.router, self.role)):
             def charge(u: dict) -> None:            # caption calls cost tokens and calls like any other
@@ -827,12 +830,16 @@ class AgentLoop:
             st.msgs[:] = caption_images(self.router, st.msgs, self.vision_fallback_role, on_usage=charge,
                                         on_attempt=hook)
         try:
-            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
-        except LLMError as e:
-            if e.reason is not Reason.CONTEXT_OVERFLOW:
-                raise
-            st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
-            res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
+            try:
+                res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
+            except LLMError as e:
+                if e.reason is not Reason.CONTEXT_OVERFLOW:
+                    raise
+                st.msgs[:] = self._compress(st, self.budget.compress_at // 2, keep_last=4)
+                res = self.router.chat(self.role, _with_note(st.msgs, st.note), schemas, **kw)
+        finally:
+            if held is not None:                                # on failure too: what was written is not thrown away
+                held.release()
         if seam is not None:
             seam.flush()
         st.usage["calls"] += 1

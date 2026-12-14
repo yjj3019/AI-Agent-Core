@@ -2,7 +2,7 @@
 
 `RunBudget.max_seconds` is wall time: a job that keeps working for an hour and a job that hung after one minute look
 the same to it. An idle watchdog measures the time since the last sign of life instead. A sign of life is a model
-request starting or finishing, or a tool call starting or finishing. When nothing happens for `idle_seconds` the run's
+request starting or finishing, a streamed chunk arriving, or a tool call starting or finishing. When nothing happens for `idle_seconds` the run's
 cancel token is set; the loop then stops at its next step with stop reason "cancelled" and `tripped` is True.
 
 Limit, stated plainly: this only sets a token. A model request or a tool call that is blocked inside the operating
@@ -71,13 +71,17 @@ class IdleWatchdog:
             def chat(self, *a, **kw):
                 wd.touch()
                 inner = kw.get("on_delta")
-                if inner is not None:
+                if inner is not None or stream_progress:
                     def delta(piece, _inner=inner):
                         wd.touch()
-                        _inner(piece)
+                        if _inner is not None:
+                            _inner(piece)
+                    # A listener nobody reads, or one that holds its text, must not stop a retry or a failover.
+                    delta.holds = inner is None or getattr(inner, "holds", False)
+                    if getattr(inner, "drop", None) is not None:
+                        delta.drop = inner.drop
+                    delta.progress = wd.touch          # thinking and tool arguments count, not only answer text
                     kw["on_delta"] = delta
-                elif stream_progress:
-                    kw["on_delta"] = lambda piece: wd.touch()
                 try:
                     return router.chat(*a, **kw)
                 finally:
