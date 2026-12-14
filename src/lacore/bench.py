@@ -128,10 +128,15 @@ _CLAUSE = re.compile(r";|\bbut\b|\bhowever\b|\balthough\b|\bthough\b|지만|으�
 
 
 def _asserts(sentence: str, phrase: str) -> bool:
-    """The phrase appears in a clause that does not itself deny it. A negation elsewhere does not excuse it."""
-    return any(phrase in c.casefold() and not _NEGATION.search(c) for c in _CLAUSE.split(sentence)) \
-        or (phrase in sentence.casefold() and not any(phrase in c.casefold() for c in _CLAUSE.split(sentence))
-            and not _NEGATION.search(sentence))
+    """The phrase appears in a clause that does not itself deny it. A negation elsewhere does not excuse it, and the
+    phrase's own wording does not either ("X does not exist" can itself be the claim that is forbidden)."""
+    def denied(text: str) -> bool:
+        return _NEGATION.search(text.casefold().replace(phrase, " ")) is not None
+    clauses = _CLAUSE.split(sentence)
+    holding = [c for c in clauses if phrase in c.casefold()]
+    if holding:
+        return any(not denied(c) for c in holding)
+    return phrase in sentence.casefold() and not denied(sentence)
 
 
 def _named(token: str, answer: str) -> bool:
@@ -342,7 +347,9 @@ def check_graders(cases: list[Case]) -> dict[str, list[str]]:
             perfect = ". ".join(g[0] for g in c.groups)
             if not rule_score(c, perfect)["pass"]:
                 found.append("an answer made of the required terms does not pass")
-            if any(_has(t, c.query.casefold()) for g in c.groups for t in g):
+            if rule_score(c, c.query)["pass"]:
+                found.append("the question itself passes: repeating it counts as right")
+            elif any(_has(t, c.query.casefold()) for g in c.groups for t in g):
                 found.append("a required term is already in the question: repeating it counts")
             for term in c.forbidden:
                 if rule_score(c, f"{perfect}. {term}")["pass"]:

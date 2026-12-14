@@ -42,6 +42,16 @@ class GraderSelfCheckTests(unittest.TestCase):
         self.assertNotIn("judged", found)
         self.assertEqual(sorted(found), ["clash", "echo", "onlyban"])
 
+    def test_a_forbidden_phrase_that_is_itself_a_denial_is_caught(self):
+        case = bench.Case("d", "q", [["a.sh"]], ["a.sh는 존재하지 않"])
+        self.assertFalse(bench.rule_score(case, "a.sh는 존재하지 않습니다.")["pass"])
+        self.assertTrue(bench.rule_score(case, "a.sh는 존재하지 않는다는 말은 사실이 아닙니다. a.sh는 제공됩니다.")["pass"])
+        self.assertTrue(bench.rule_score(case, "a.sh는 제공됩니다.")["pass"])
+
+    def test_a_key_the_question_itself_passes_is_named(self):
+        found = bench.check_graders([bench.Case("e", "alpha 는?", [["alpha"]])])
+        self.assertIn("the question itself passes: repeating it counts as right", found["e"])
+
     def test_validate_prints_what_it_found(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "c.jsonl"

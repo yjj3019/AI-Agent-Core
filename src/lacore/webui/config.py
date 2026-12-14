@@ -19,11 +19,11 @@ SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb")
 
 
 def cases_path() -> Path:
-    for p in (Path.cwd() / "evals" / "synthetic_ko.jsonl",
-              Path(__file__).resolve().parents[3] / "evals" / "synthetic_ko.jsonl"):
+    for p in (Path.cwd() / "evals" / "synthetic_ko_v2.jsonl",
+              Path(__file__).resolve().parents[3] / "evals" / "synthetic_ko_v2.jsonl"):
         if p.exists():
             return p
-    return Path("evals/synthetic_ko.jsonl")
+    return Path("evals/synthetic_ko_v2.jsonl")
 
 
 class _LazyStore:
