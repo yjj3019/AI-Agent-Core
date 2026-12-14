@@ -13,7 +13,7 @@ from lacore.delegate import AdaptiveLimiter                  # noqa: E402
 from lacore.errors import LLMError, Reason                   # noqa: E402
 from lacore.goal import VerifiedAgent                        # noqa: E402
 from lacore.loop import AgentLoop                            # noqa: E402
-from lacore.models import ModelProfile                       # noqa: E402
+from lacore.models import Catalog, ModelProfile              # noqa: E402
 from lacore.team import AgentTeam                            # noqa: E402
 from lacore.tools import ToolRegistry, ToolSpec              # noqa: E402
 
@@ -90,34 +90,6 @@ class ConsoleVerifierTests(unittest.TestCase):
         self.assertIs(made.get("conversation"), True)
 
 
-class RecallFloorTests(unittest.TestCase):
-    def store(self, **kw):
-        import tempfile
-        from lacore.memory import MemoryStore
-        from lacore.semantic import SemanticRanker
-        vectors = {"near": [1.0, 0.0], "far": [0.3, 1.0], "shared word far": [0.3, 1.0]}
-
-        def embed(texts):
-            return [vectors.get(t.strip(), [1.0, 0.0]) for t in texts]
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        s = MemoryStore(Path(d.name) / "m.json", ranker=SemanticRanker(embed), **kw)
-        for text in ("near", "shared word far"):
-            s.add(text)
-        return s
-
-    def test_without_a_floor_a_shared_word_is_enough(self):
-        self.assertIn("shared word far", self.store().recall("shared question"))
-
-    def test_with_a_floor_an_unrelated_note_stays_out_of_the_prompt(self):
-        text = self.store(recall_floor=0.48).recall("shared question")
-        self.assertIn("near", text)
-        self.assertNotIn("shared word far", text)
-
-    def test_search_is_not_changed_by_the_floor(self):
-        self.assertEqual(len(self.store(recall_floor=0.48).search("shared question")), 2)
-
-
 class TeamBlankAnswerTests(unittest.TestCase):
     def team(self, synth, critic='{"ok":true}', **kw):
         answers = list(synth)
@@ -189,7 +161,13 @@ class OverflowResendTests(unittest.TestCase):
 
 
 class CutTextToolCallTests(unittest.TestCase):
+    def test_a_model_without_native_tools_is_covered_too(self):
+        self.split_call(ModelProfile("a", 262144, native_tools=False), None)
+
     def test_a_text_tool_call_split_by_the_output_limit_is_not_reported_as_done(self):
+        self.split_call(None, True)
+
+    def split_call(self, profile, text_tool_calls):
         parts = [reply('<tool_call>\n{"name": "ping",\n', finish="length"), reply(' "arguments": {}}\n</tool_call>')]
         ran = []
 
@@ -198,7 +176,11 @@ class CutTextToolCallTests(unittest.TestCase):
         reg = ToolRegistry()
         reg.register(ToolSpec("ping", "p", {"type": "object", "properties": {}},
                               lambda: ran.append(1) or "pong", readonly=True))
-        loop = AgentLoop(Router(Scripted(script), role_map=ROLES), reg, text_tool_calls=True)
+        catalog = Catalog()
+        if profile is not None:
+            for name in ("a", "b"):
+                catalog.register(dataclasses.replace(profile, id=name))
+        loop = AgentLoop(Router(Scripted(script), catalog, role_map=ROLES), reg, text_tool_calls=text_tool_calls)
         r = loop.run("hi")
         self.assertNotEqual(r.stop_reason, "done")
         self.assertEqual(ran, [])

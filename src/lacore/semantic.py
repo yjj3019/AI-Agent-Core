@@ -109,7 +109,7 @@ class SemanticRanker:
             pass                                                   # the in-memory cache still works
 
     def rank(self, query: str, items: Sequence[tuple[str, str]], lexical: dict[str, float] | None = None,
-             limit: int = 10, floor: float = 0.0) -> list[tuple[str, float]] | None:
+             limit: int = 10) -> list[tuple[str, float]] | None:
         """items: (key, text). lexical: key -> word-match score (any scale). Returns [(key, blended score)] best
         first, or None when the semantic side is unavailable."""
         if not items or not (query or "").strip():
@@ -124,7 +124,7 @@ class SemanticRanker:
         for (key, _), v in zip(items, rest):
             cos = max(0.0, cosine(q, v))
             lx = (lex.get(key, 0.0) / top) if top else 0.0
-            if cos < floor or (lx <= 0 and cos < self.min_cosine):
+            if lx <= 0 and cos < self.min_cosine:
                 continue                                           # neither a word match nor close in meaning
             scored.append((key, self.weight * cos + (1 - self.weight) * lx))
         scored.sort(key=lambda kv: -kv[1])

@@ -667,7 +667,7 @@ class AgentLoop:
                     # A call written as text and split by the output limit is only whole once the pieces are joined. It is
                     # not run (a seam may have damaged its arguments), and it must not pass for an answer either.
                     split = (extract_text_tool_calls(joined, tagged_only=True)
-                             if schemas and not cut and self.text_tool_calls is not False else [])
+                             if self._tools_active and not cut and self.text_tool_calls is not False else [])
                     if split and (use_text or all(self.registry.get(c["function"]["name"]) for c in split)):
                         out = self._finish_parts(st, content, "truncated")
                         out.diagnosis = "a tool call written as text was split by the output limit; it was not run"
