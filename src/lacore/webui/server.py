@@ -37,7 +37,7 @@ from ..calib import evaluate as calib_evaluate
 from ..calib import load as calib_load
 from ..cancel import CancelToken
 from ..context import ResultVault
-from ..client import ChatClient, Router
+from ..client import ChatClient, Router, held_until_done
 from ..errors import LLMError
 from ..goal import VerifiedAgent
 from ..mcp import MCPManager, ServerConfig
@@ -308,8 +308,9 @@ class App(ConfigMixin):
 
     @staticmethod
     def _stream(job: Job):
-        """A draft that is still to be checked is not shown: the person sees only the checked answer."""
-        return None if job.question is not None else (lambda t: job.emit({"t": "delta", "text": t}))
+        """A draft that is still to be checked is not shown: the person sees only the checked answer. Text arrives per
+        completed request, which keeps the backup model usable when a stream is cut (also on a resumed run)."""
+        return None if job.question is not None else held_until_done(lambda t: job.emit({"t": "delta", "text": t}))
 
     def _checked(self, job: Job, r, tiers: list, limits, conv: str):
         if job.question is None or not r.ok:

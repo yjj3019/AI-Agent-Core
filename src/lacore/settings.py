@@ -212,6 +212,29 @@ def api_key(section: str, entry: dict, keys: dict | None = None) -> str | None:
                      "환경변수의 이름을 넣는 곳입니다. 칸을 비우고 '키 직접 입력'을 쓰거나, 환경변수를 만든 뒤 다시 시작하세요")
 
 
+def key_address(data: dict, section: str) -> str:
+    """The address a key of this section is for (embedding/rerank without their own address use the model server)."""
+    s = data[section]
+    return str(s.get("url") if section == "vectordb" else s.get("base_url") or data["model"]["base_url"])
+
+
+def saved_keys(data: dict, settings_path) -> dict[str, str]:
+    """The keys the console saved beside this settings file (secretstore.py), for command-line tools. Only for a section
+    whose address is the one the key was saved for; a named environment variable that exists wins. Creates nothing."""
+    from .secretstore import SecretStore
+    path = Path(settings_path).with_name("secrets.json")
+    if not path.exists():
+        return {}
+    store, out = SecretStore(path), {}
+    for section in ("model", "embedding", "rerank", "vectordb"):
+        env = data[section].get("api_key_env")
+        if env and os.environ.get(env):
+            continue
+        if value := store.get(section, key_address(data, section)):
+            out[section] = value
+    return out
+
+
 def client_for(data: dict, section: str = "model", keys: dict | None = None, **kw) -> ChatClient:
     """The client of one endpoint. embedding/rerank without their own base_url use the model server and its key;
     with their own base_url they only ever get their own key."""

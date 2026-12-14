@@ -24,7 +24,7 @@ corpus = {}
 for p in a.corpus:
     corpus.update(json.load(open(p, encoding="utf-8")))
 cfg = S.load(a.settings)
-router = S.router_for(cfg, timeout=a.timeout)
+router = S.router_for(cfg, S.saved_keys(cfg, a.settings), timeout=a.timeout)
 run = bench.baseline_runner(router, role=a.role)
 
 os.makedirs(a.out, exist_ok=True)

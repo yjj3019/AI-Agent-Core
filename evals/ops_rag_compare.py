@@ -97,7 +97,8 @@ if a.dry:
         print(f"arm {arm}: facts reach the sources for {sum(ok)} / {len(ok)}  " + "".join("Y" if o else "." for o in ok))
     sys.exit(0)
 
-router = S.router_for(S.load(a.settings), timeout=a.timeout)
+cfg = S.load(a.settings)
+router = S.router_for(cfg, S.saved_keys(cfg, a.settings), timeout=a.timeout)
 run = bench.baseline_runner(router, role=a.role)
 rows, answers = [], []
 for case in cases:

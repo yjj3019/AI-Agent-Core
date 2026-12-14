@@ -72,7 +72,8 @@ if a.settings:
     from lacore import settings as S
     from lacore.knowledge import llm_rewriter
     cache = json.load(open(a.rewrites, encoding="utf-8")) if a.rewrites and os.path.exists(a.rewrites) else {}
-    rw = llm_rewriter(S.router_for(S.load(a.settings), timeout=120))
+    cfg = S.load(a.settings)
+    rw = llm_rewriter(S.router_for(cfg, S.saved_keys(cfg, a.settings), timeout=120))
     for cid, case in cases.items():
         if cid not in cache:
             cache[cid] = rw(bench.prompt_for(case))

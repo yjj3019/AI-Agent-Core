@@ -42,9 +42,7 @@ class ConfigMixin:
     # -- API keys kept encrypted on disk (secretstore.py) ---------------------------------------------------
     @staticmethod
     def key_address(settings: dict, section: str) -> str:
-        """The address a key of this section is for (embedding/rerank without their own address use the model server)."""
-        s = settings[section]
-        return str(s.get("url") if section == "vectordb" else s.get("base_url") or settings["model"]["base_url"])
+        return S.key_address(settings, section)
 
     def load_saved_keys(self) -> None:
         """Use the saved key of every section whose address is exactly the one the key was saved for."""

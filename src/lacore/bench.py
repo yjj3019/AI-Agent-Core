@@ -579,8 +579,9 @@ def main(argv=None) -> int:
     role_map = {r: (args.model,) for r in DEFAULT_ROLE_MAP} if args.model else None
     if args.settings is not None and not args.base_url:
         from . import settings as S
-        cfg = S.load(args.settings or S.default_path())
-        router = Router(S.client_for(cfg, "model", timeout=args.timeout), S.catalog(cfg),
+        path = args.settings or S.default_path()
+        cfg = S.load(path)
+        router = Router(S.client_for(cfg, "model", S.saved_keys(cfg, path), timeout=args.timeout), S.catalog(cfg),
                         role_map=role_map or S.role_map(cfg))
     else:
         client = ChatClient(args.base_url, os.environ.get(args.api_key_env), timeout=args.timeout, ca_file=args.ca_file)

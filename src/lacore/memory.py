@@ -12,6 +12,7 @@ import time
 import hashlib
 import uuid
 from pathlib import Path
+from typing import Callable
 
 from .budget import estimate_tokens
 from .redact import _SECRET_KEY, _STRICT_KEY, redact, redact_json_text
@@ -95,6 +96,19 @@ def _tokens(s: str) -> set[str]:
         if w[-1] in _PARTICLES:
             grams.pop()                                   # "업은" in "백업은" is a stem + particle, not a word
         out.update(grams)
+    return out
+
+
+_STOP_WORDS = frozenset(
+    "a an and are as at be by can do does for from how i in is it my of on or our should that the there this to was "
+    "we what when where which who why will with you your".split())
+
+
+def _recall_tokens(s: str) -> set[str]:
+    """Stricter than _tokens, for what goes into a prompt unasked: no function words or single Latin letters, and a Hangul
+    word matches by its first two syllables only, never by its middle (리스트 is not 레지스트리)."""
+    out = {w for w in re.findall(r"\w+", s.lower()) if w not in _STOP_WORDS and not (len(w) == 1 and w.isascii())}
+    out.update(w[:2] for w in re.findall(r"[가-힣]{3,}", s))
     return out
 
 
@@ -206,8 +220,8 @@ class MemoryStore:
             ok = any(n.get("id") == nid for n in self._read())
         return {"id": nid, "outcome": "written" if ok else "unknown"}
 
-    def search(self, query: str, limit: int = 5) -> list[dict]:
-        q = _tokens(query)
+    def search(self, query: str, limit: int = 5, _words: Callable[[str], set[str]] = _tokens) -> list[dict]:
+        q = _words(query)
         scored = []
         try:
             with self._lock:
@@ -215,7 +229,7 @@ class MemoryStore:
         except MemoryCorruptError:
             return []
         for n in notes:
-            hay = _tokens(n["text"] + " " + " ".join(n.get("tags", [])))
+            hay = _words(n["text"] + " " + " ".join(n.get("tags", [])))
             s = len(q & hay)
             if s:
                 scored.append((s, n.get("ts", 0), n))
@@ -235,7 +249,9 @@ class MemoryStore:
     def recall(self, query: str, max_tokens: int = 600, limit: int = 3) -> str:
         """The notes most relevant to `query`, fenced as untrusted data, ready to put in a system prompt. "" when
         nothing is relevant. Unlike snapshot() (everything, newest first) this is chosen by the question."""
-        hits = self.search(query, limit) if (query or "").strip() else []
+        # with a ranker the matching is by meaning and stays as it was; word matching alone is made stricter here
+        words = _tokens if self.ranker is not None else _recall_tokens
+        hits = self.search(query, limit, words) if (query or "").strip() else []
         lines, used = [], estimate_tokens(_SNAPSHOT_HEADER) + 1
         for n in hits:
             line = "- " + n["text"].replace("\n", " ")
