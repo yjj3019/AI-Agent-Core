@@ -136,11 +136,17 @@ class AgentTeam:
         try:
             draft = self._chat(limited, self.synth_role, SYNTH_PROMPT,
                                f"Question:\n{question}{ctx_note}\n\nFindings:\n{block}", usage)
+            if not draft.strip():                            # a thinking model may spend it all and write nothing
+                draft = self._chat(limited, self.synth_role, SYNTH_PROMPT,
+                                   f"Question:\n{question}{ctx_note}\n\nFindings:\n{block}", usage)
         except BudgetExceeded as e:
             notes.append(f"{e}; returning raw findings")
             return TeamResult(block, "degraded", plan, findings, usage=usage, notes=notes)
         except LLMError as e:
             notes.append(f"synthesis failed ({e.reason.value}); returning raw findings")
+            return TeamResult(block, "degraded", plan, findings, usage=usage, notes=notes)
+        if not draft.strip():
+            notes.append("synthesis returned no text; returning raw findings")
             return TeamResult(block, "degraded", plan, findings, usage=usage, notes=notes)
 
         crit, revised = None, False
@@ -158,11 +164,14 @@ class AgentTeam:
                                                list(raw_issues.values()) if isinstance(raw_issues, dict) else
                                                [raw_issues] if raw_issues else [])][:6]
                     if crit.get("ok") is False and issues:
-                        draft = self._chat(
+                        better = self._chat(
                             limited, self.synth_role, SYNTH_PROMPT,
                             f"Question:\n{question}{ctx_note}\n\nFindings:\n{block}\n\nPrevious draft:\n{draft}\n\n"
                             "Fix these problems, using only the findings:\n" + "\n".join(f"- {x}" for x in issues), usage)
-                        revised = True
+                        if better.strip():
+                            draft, revised = better, True
+                        else:
+                            notes.append("revision returned no text; draft kept")
             except BudgetExceeded as e:
                 notes.append(f"critique skipped ({e})")
             except LLMError as e:
