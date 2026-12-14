@@ -109,6 +109,7 @@ class App(ConfigMixin):
         self.fake_server = False
         self.bench_report: dict | None = None
         self.client: ChatClient | None = None
+        self._router: Router | None = None
         self.catalog = S.catalog(self.settings)
         self.registry = ToolRegistry(allow_mutating=True)
         self.notes: list[str] = []

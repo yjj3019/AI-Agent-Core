@@ -94,6 +94,17 @@ class ConfigMixin:
             self.settings = S.validate(self.settings)
 
     def router(self) -> Router:
+        """One router for the console, so that a cooldown outlives the run that caused it. A new one only when the
+        server connection, the model catalog or the role chains change."""
+        client, roles = self.need_client(), S.role_map(self.settings)
+        with self.lock:
+            kept = self._router
+            if kept is None or kept.client is not client or kept.catalog is not self.catalog or kept.role_map != roles:
+                kept = self._router = self.new_router()
+            return kept
+
+    def new_router(self) -> Router:
+        """A router of its own, for work whose usage totals must not mix with other runs (the benchmark)."""
         return Router(self.need_client(), self.catalog, role_map=S.role_map(self.settings),
                       on_failover=self.note_failover)
 
@@ -197,7 +208,7 @@ class ConfigMixin:
 
     # -- benchmark ----------------------------------------------------------------------------------------
     def do_bench(self, job, body: dict) -> None:
-        router = self.router()
+        router = self.new_router()
         runners = [r for r in body.get("runners") or [] if r in RUNNERS] or ["baseline"]
         path = str(body.get("cases") or "").strip() or str(cases_path())
         cases = load_cases([path])
