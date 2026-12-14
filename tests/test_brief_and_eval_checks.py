@@ -7,30 +7,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _review_fakes import ROLES, Scripted, reply            # noqa: E402
 from lacore import bench                                     # noqa: E402
-from lacore.client import Router                             # noqa: E402
-from lacore.delegate import Delegator                        # noqa: E402
-from lacore.routing import ModelSelector                     # noqa: E402
-from lacore.team import AgentTeam                            # noqa: E402
-
-
-class TeamBriefTests(unittest.TestCase):
-    def test_workers_are_told_to_give_evidence_and_the_synthesis_to_weigh_it(self):
-        seen = []
-
-        def script(model, messages, tools, **kw):
-            system = messages[0]["content"]
-            seen.append(system)
-            return reply('["a","b"]') if system.startswith("Split") else reply('{"ok": true}' if system.startswith("Review") else "x")
-        router = Router(Scripted(script), role_map=ROLES)
-        AgentTeam(Delegator(router, max_concurrent=1), router, selector=ModelSelector(min_tier="team")).run("점검해줘")
-        workers = [s for s in seen if s.startswith("You are one of several workers")]
-        self.assertEqual(len(workers), 2)
-        self.assertIn("evidence", workers[0])
-        self.assertIn("without evidence", [s for s in seen if s.startswith("Answer the question")][0])
 
 
 class AllRepeatsPassTests(unittest.TestCase):
