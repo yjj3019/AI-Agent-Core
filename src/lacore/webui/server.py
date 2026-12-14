@@ -39,10 +39,15 @@ from ..cancel import CancelToken
 from ..context import ResultVault
 from ..client import ChatClient, Router, held_until_done
 from ..errors import LLMError
-from ..goal import VerifiedAgent
+from ..budget import RunBudget, content_text
+from ..delegate import Delegator
+from ..goal import VerifiedAgent, conversation_of
 from ..mcp import MCPManager, ServerConfig
 from ..models import Catalog
 from ..multimodal import user_content
+from ..loop import RunResult
+from ..routing import ModelSelector
+from ..team import AgentTeam
 from ..policy import PolicyGate
 from ..secretstore import SecretStore
 from ..probe import probe_catalog
@@ -286,6 +291,9 @@ class App(ConfigMixin):
             raise ValueError("empty message")
         text = text or "첨부한 파일을 분석해 주세요."
         conv = str(body.get("conv") or secrets.token_hex(4))
+        team = bool(body.get("team"))
+        if team and (body.get("verify") or body.get("images")):
+            raise ValueError("팀으로 실행할 때는 답변 검증과 그림 첨부를 쓸 수 없습니다. 하나를 끄고 다시 보내세요.")
         notes = self.attach(conv, files) if files else []
         images = [i for i in (body.get("images") or []) if isinstance(i, str)][:4]
         task = self.attached[conv].content(text) if conv in self.attached else text
@@ -298,6 +306,10 @@ class App(ConfigMixin):
         start = len(history or [])
         job.registry = self.registry_for(conv)
         job.question = text if body.get("verify") else None
+        if team:
+            self._team(job, text, task, str(body.get("system") or ""), conv)
+            job.result["attachment_notes"] = notes
+            return
         agent = self._agent(job.registry)
         res = agent.run(task, system=str(body.get("system") or "") or None, history=history, session_id=conv,
                         hint=hint, cancel=job.cancel, on_delta=self._stream(job))
@@ -311,6 +323,29 @@ class App(ConfigMixin):
         """A draft that is still to be checked is not shown: the person sees only the checked answer. Text arrives per
         completed request, which keeps the backup model usable when a stream is cut (also on a resumed run)."""
         return None if job.question is not None else held_until_done(lambda t: job.emit({"t": "delta", "text": t}))
+
+    def _team(self, job: Job, text: str, task, system: str, conv: str) -> None:
+        """Opt-in: the question is split among read-only workers, one request at a time (about 4x the requests)."""
+        history = list(self.convs.get(conv) or [])
+        earlier = conversation_of(history + [{"role": "user", "content": text}], text)
+        attached = content_text(task) if task != text else ""
+        context = "\n\n".join(p for p in ((f"Earlier turns:\n{earlier}" if earlier else ""), attached) if p)
+        question = f"{text}\n\n(Instructions from the person: {system})" if system else text
+        router = self.router()
+        team = AgentTeam(Delegator(router, job.registry, self.gate, max_concurrent=1), router,
+                         selector=ModelSelector(min_tier="team"))       # asked for a team: never the solo shortcut
+        stop, mode, plan, workers, team_notes = "cancelled", "", [], [], []
+        final, usage = "", {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
+        if not job.cancel.is_set():
+            out = team.run(question, context, session=conv, cancel=job.cancel, limits=RunBudget(max_calls=60))
+            final, mode, plan, team_notes = out.final, out.mode, out.plan, out.notes
+            usage.update(out.usage)
+            workers = [f.stop_reason for f in out.findings]
+            stop = "cancelled" if job.cancel.is_set() else "degraded" if mode == "degraded" or not final.strip() else "done"
+        messages = history + [{"role": "user", "content": task}, {"role": "assistant", "content": final or "(no answer)"}]
+        r = RunResult(final, messages, len(plan), stop, usage)
+        self._finish_run(job, None, r, conv, len(history))
+        job.result.update(verification=None, team={"mode": mode, "plan": plan, "workers": workers, "notes": team_notes})
 
     def _checked(self, job: Job, r, tiers: list, limits, conv: str):
         if job.question is None or not r.ok:

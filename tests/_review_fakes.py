@@ -24,14 +24,28 @@ class Scripted:
 
 
 def server(handle):
-    """handle(body, send) writes one streamed reply; send(delta, finish=None). Returns (client, server)."""
+    """handle(body, send) writes one reply; send(delta, finish=None). Streamed when asked to, else one JSON body (the
+    deltas' text joined). Returns (client, server)."""
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
+        def plain(self, body):
+            text, done = [], []
+            handle(body, lambda delta, finish=None: (text.append(delta.get("content") or ""), done.append(finish)))
+            data = json.dumps({"choices": [{"message": {"role": "assistant", "content": "".join(text)},
+                                            "finish_reason": next((f for f in reversed(done) if f), "stop")}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.close_connection = True
+            if not body.get("stream"):
+                return self.plain(body)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
