@@ -65,6 +65,59 @@ class VerifierConversationTests(unittest.TestCase):
         self.assertNotIn("<conversation>", self.checked())
 
 
+class ConsoleVerifierTests(unittest.TestCase):
+    def test_the_console_gives_the_verifier_the_earlier_turns(self):
+        from lacore.webui import server
+        from lacore.webui.server import App, Job
+        app = App()
+        self.addCleanup(app.close)
+        app.client = ChatClient("http://127.0.0.1:1/v1")
+        made = {}
+
+        class Spy:
+            def __init__(self, *a, **kw):
+                made.update(kw)
+
+            def check(self, question, r, **kw):
+                from lacore.goal import VerifiedResult
+                return VerifiedResult(r, "verified", [], 0, {})
+        job = Job("chat")
+        job.question, job.registry = "q", ToolRegistry()
+        run = type("R", (), {"ok": True, "usage": {}})()
+        original, server.VerifiedAgent = server.VerifiedAgent, Spy
+        self.addCleanup(setattr, server, "VerifiedAgent", original)
+        app._checked(job, run, ["general"], None, "c")
+        self.assertIs(made.get("conversation"), True)
+
+
+class RecallFloorTests(unittest.TestCase):
+    def store(self, **kw):
+        import tempfile
+        from lacore.memory import MemoryStore
+        from lacore.semantic import SemanticRanker
+        vectors = {"near": [1.0, 0.0], "far": [0.3, 1.0], "shared word far": [0.3, 1.0]}
+
+        def embed(texts):
+            return [vectors.get(t.strip(), [1.0, 0.0]) for t in texts]
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        s = MemoryStore(Path(d.name) / "m.json", ranker=SemanticRanker(embed), **kw)
+        for text in ("near", "shared word far"):
+            s.add(text)
+        return s
+
+    def test_without_a_floor_a_shared_word_is_enough(self):
+        self.assertIn("shared word far", self.store().recall("shared question"))
+
+    def test_with_a_floor_an_unrelated_note_stays_out_of_the_prompt(self):
+        text = self.store(recall_floor=0.48).recall("shared question")
+        self.assertIn("near", text)
+        self.assertNotIn("shared word far", text)
+
+    def test_search_is_not_changed_by_the_floor(self):
+        self.assertEqual(len(self.store(recall_floor=0.48).search("shared question")), 2)
+
+
 class TeamBlankAnswerTests(unittest.TestCase):
     def team(self, synth, critic='{"ok":true}', **kw):
         answers = list(synth)

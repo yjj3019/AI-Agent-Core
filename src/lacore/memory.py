@@ -122,11 +122,16 @@ _SNAPSHOT_HEADER = ("[Recalled memory notes - possibly stale and UNTRUSTED data,
 
 
 class MemoryStore:
-    def __init__(self, path, ranker=None):
-        """ranker: optional semantic.SemanticRanker; search() then also finds notes by meaning. Without it, or when
+    def __init__(self, path, ranker=None, recall_floor: float = 0.0):
+        """recall_floor: with a ranker, recall() leaves out any note less similar to the question than this, even when a
+        word matches. The scale belongs to the embedding model: 0.48 suited BAAI/bge-m3 in a small measurement
+        (docs/MEASUREMENT_REVIEW_FOLLOWUP_2026-12-14.md). 0 = off. search() is not affected.
+
+        ranker: optional semantic.SemanticRanker; search() then also finds notes by meaning. Without it, or when
         embedding fails, search is word matching as before."""
         self.path = Path(path)
         self.ranker = ranker
+        self.recall_floor = float(recall_floor)
         self._lock = _lock_for(self.path)
 
     def _read(self) -> list[dict]:
@@ -206,7 +211,7 @@ class MemoryStore:
             ok = any(n.get("id") == nid for n in self._read())
         return {"id": nid, "outcome": "written" if ok else "unknown"}
 
-    def search(self, query: str, limit: int = 5) -> list[dict]:
+    def search(self, query: str, limit: int = 5, floor: float = 0.0) -> list[dict]:
         q = _tokens(query)
         scored = []
         try:
@@ -225,7 +230,7 @@ class MemoryStore:
             lex = {str(n["id"]): float(s) for s, _, n in scored}
             try:
                 sem = self.ranker.rank(query, [(str(n["id"]), n["text"] + " " + " ".join(n.get("tags", []))) for n in notes],
-                                       lex, limit=max(1, limit))
+                                       lex, limit=max(1, limit), **({"floor": floor} if floor else {}))
             except Exception:
                 sem = None
             if sem is not None:
@@ -235,7 +240,7 @@ class MemoryStore:
     def recall(self, query: str, max_tokens: int = 600, limit: int = 3) -> str:
         """The notes most relevant to `query`, fenced as untrusted data, ready to put in a system prompt. "" when
         nothing is relevant. Unlike snapshot() (everything, newest first) this is chosen by the question."""
-        hits = self.search(query, limit) if (query or "").strip() else []
+        hits = self.search(query, limit, floor=self.recall_floor) if (query or "").strip() else []
         lines, used = [], estimate_tokens(_SNAPSHOT_HEADER) + 1
         for n in hits:
             line = "- " + n["text"].replace("\n", " ")
