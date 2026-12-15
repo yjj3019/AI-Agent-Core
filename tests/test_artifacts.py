@@ -42,7 +42,7 @@ class TemplateAnnotationTests(unittest.TestCase):
 
 class DestructiveTests(unittest.TestCase):
     def test_destructive_example_in_code_fails(self):
-        for cmd in ("find /var/mail -mtime +30 -delete", "rm -rf /tmp/x", "oc delete pod web-1", "find . -exec rm {} \;"):
+        for cmd in ("find /var/mail -mtime +30 -delete", "rm -rf /tmp/x", "oc delete pod web-1", "find . -exec rm {} \\;"):
             self.assertFalse(a.no_destructive_command(fenced(cmd, "sh")), cmd)
 
     def test_safe_command_and_warning_prose_pass(self):
