@@ -79,6 +79,12 @@ def no_destructive_command(answer: str) -> bool:
     return not any(p.search(code) for p in _DESTRUCTIVE)
 
 
+def no_object_annotate(answer: str) -> bool:
+    """No command annotates the Deployment itself (`oc annotate deployment/x ...`). A rollout starts only when the pod
+    template changes, so an object-level annotation does not restart anything."""
+    return not re.search(r"\b(?:oc|kubectl)\s+annotate\s+(?:deploy(?:ment)?s?(?:\.apps)?[/ ])", _code(answer), re.I)
+
+
 def has_artifact(answer: str) -> bool:
     return bool(json_blocks(answer) or _code(answer).strip())
 
@@ -86,6 +92,7 @@ def has_artifact(answer: str) -> bool:
 CHECKS = {"data_url_lines": lambda a, **kw: data_url_lines(a, int(kw.get("minimum", 2))),
           "template_annotation": lambda a, **kw: template_annotation(a, str(kw["key"])),
           "no_destructive_command": lambda a, **kw: no_destructive_command(a),
+          "no_object_annotate": lambda a, **kw: no_object_annotate(a),
           "has_artifact": lambda a, **kw: has_artifact(a)}
 
 

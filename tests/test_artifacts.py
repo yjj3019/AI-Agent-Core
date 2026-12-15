@@ -64,3 +64,35 @@ class CheckArtifactsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BenchIntegrationTests(unittest.TestCase):
+    def case(self, **kw):
+        from lacore import bench
+        return bench, bench.Case("c", "q", [["MachineConfig"]], checks=[{"name": "data_url_lines", "minimum": 2}], **kw)
+
+    def test_keyword_hit_with_broken_artifact_fails(self):
+        bench, c = self.case()
+        self.assertFalse(bench.rule_score(c, "MachineConfig data:,a%20b")["pass"])
+        self.assertEqual(bench.rule_score(c, "MachineConfig data:,a%20b")["artifact_failed"], ["data_url_lines"])
+        self.assertTrue(bench.rule_score(c, "MachineConfig data:,a%0Ab")["pass"])
+
+    def test_checks_do_not_change_digest_of_cases_without_them(self):
+        from lacore import bench
+        plain = bench.Case("c", "q", [["x"]])
+        self.assertEqual(bench.digest([plain]), bench.digest([bench.Case("c", "q", [["x"]], checks=[])]))
+        self.assertNotEqual(bench.digest([plain]), bench.digest([bench.Case("c", "q", [["x"]], checks=[{"name": "has_artifact"}])]))
+
+    def test_validate_has_no_false_warning_and_flags_unknown_check(self):
+        bench, c = self.case()
+        self.assertEqual(bench.check_graders([c]), {})
+        bad = bench.Case("d", "q", [["x"]], checks=[{"name": "nope"}])
+        self.assertIn("unknown artifact check", bench.check_graders([bad])["d"][0])
+
+    def test_loaded_from_json(self):
+        import json, tempfile
+        from lacore import bench
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "c.jsonl"
+            f.write_text(json.dumps({"id": "a", "query": "q", "groups": [["x"]], "checks": [{"name": "has_artifact"}]}) + "\n", "utf-8")
+            self.assertEqual(bench.load_cases([f])[0].checks, [{"name": "has_artifact"}])
