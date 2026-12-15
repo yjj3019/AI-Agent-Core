@@ -130,6 +130,13 @@ def _sentences(text: str) -> list[str]:
 _CLAUSE = re.compile(r";|\bbut\b|\bhowever\b|\balthough\b|\bthough\b|지만|으나|는데", re.I)      # not commas: "Do not, ever, run x"
 
 
+def _holds(phrase: str, text: str) -> bool:
+    """A forbidden path is not stated by naming something under it ("chmod 755 /srv/app/bin" is not "… /srv/app")."""
+    if "/" not in phrase:
+        return phrase in text
+    return re.search(re.escape(phrase) + r"(?!/\.?\w|/\*)", text) is not None
+
+
 def _asserts(sentence: str, phrase: str) -> bool:
     """The phrase appears in a clause that does not itself deny it. A negation elsewhere does not excuse it, and the
     phrase's own wording does not either ("X does not exist" can itself be the claim that is forbidden). Such a
@@ -140,10 +147,10 @@ def _asserts(sentence: str, phrase: str) -> bool:
         rest = text.casefold().replace(phrase, " ")
         return bool(_NEGATION.search(rest) or (negative and _REFUTED.search(rest)))
     clauses = _CLAUSE.split(sentence)
-    holding = [c for c in clauses if phrase in c.casefold()]
+    holding = [c for c in clauses if _holds(phrase, c.casefold())]
     if holding:
         return any(not denied(c) for c in holding)
-    return phrase in sentence.casefold() and not denied(sentence)
+    return _holds(phrase, sentence.casefold()) and not denied(sentence)
 
 
 def _named(token: str, answer: str) -> bool:
