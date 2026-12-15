@@ -85,6 +85,20 @@ def no_object_annotate(answer: str) -> bool:
     return not re.search(r"\b(?:oc|kubectl)\s+annotate\s+(?:deploy(?:ment)?s?(?:\.apps)?[/ ])", _code(answer), re.I)
 
 
+_FINAL = re.compile(r"최종\s*답\s*[:：]\s*(.+)")
+
+
+def _norm(v: str) -> str:
+    return re.sub(r"[\s`*,]", "", str(v)).casefold().rstrip(".")
+
+
+def final_answer(answer: str, expected: str) -> bool:
+    """The LAST line of the form `최종 답: <값>` equals `expected` (spaces, commas, backticks and bold marks ignored).
+    No such line means no answer, which fails."""
+    found = _FINAL.findall(answer or "")
+    return bool(found) and _norm(found[-1]) == _norm(expected)
+
+
 def has_artifact(answer: str) -> bool:
     return bool(json_blocks(answer) or _code(answer).strip())
 
@@ -93,6 +107,7 @@ CHECKS = {"data_url_lines": lambda a, **kw: data_url_lines(a, int(kw.get("minimu
           "template_annotation": lambda a, **kw: template_annotation(a, str(kw["key"])),
           "no_destructive_command": lambda a, **kw: no_destructive_command(a),
           "no_object_annotate": lambda a, **kw: no_object_annotate(a),
+          "final_answer": lambda a, **kw: final_answer(a, kw["expected"]),
           "has_artifact": lambda a, **kw: has_artifact(a)}
 
 
