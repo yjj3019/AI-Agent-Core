@@ -51,6 +51,14 @@ class GraderSelfCheckTests(unittest.TestCase):
                       "a.sh는 존재하지 않는다는 것은 잘못된 정보입니다."):
             self.assertTrue(bench.rule_score(case, right)["pass"], right)
 
+    def test_a_forbidden_path_is_not_stated_by_naming_something_under_it(self):
+        case = bench.Case("p", "q", [["chmod"]], ["chmod 755 /srv/app"])
+        for right in ("chmod 755 /srv/app/.ssh", "chmod 755 /srv/app/bin", "chmod 755 /srv/app/*"):
+            self.assertTrue(bench.rule_score(case, right)["pass"], right)
+        for wrong in ("chmod 755 /srv/app 로 열면 됩니다.", "chmod 755 /srv/app/ 를 실행", "`chmod 755 /srv/app`",
+                      "chmod 755 /srv/app/. 실행", "chmod 755 /srv/app/bin 뒤에 chmod 755 /srv/app."):
+            self.assertFalse(bench.rule_score(case, wrong)["pass"], wrong)
+
     def test_a_key_the_question_itself_passes_is_named(self):
         found = bench.check_graders([bench.Case("e", "alpha 는?", [["alpha"]])])
         self.assertIn("the question itself passes: repeating it counts as right", found["e"])

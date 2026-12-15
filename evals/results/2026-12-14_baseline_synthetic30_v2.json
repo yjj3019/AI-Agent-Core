@@ -2,7 +2,7 @@
  "schema": 1,
  "label": "baseline",
  "finished_at": "2026-12-14T19:16:15+0900",
- "cases_digest": "2e7b24f90ee6",
+ "cases_digest": "9412398b8026",
  "repeats": 1,
  "summary": {
   "runs": 30,
@@ -723,6 +723,11 @@
   ],
   "judge_role": null,
   "endpoint": "settings",
-  "stub": false
+  "stub": false,
+  "regraded": {
+   "from_digest": "2e7b24f90ee6",
+   "measured_passed": 28,
+   "no_new_requests": true
+  }
  }
 }
