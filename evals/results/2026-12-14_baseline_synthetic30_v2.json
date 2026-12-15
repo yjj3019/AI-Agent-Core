@@ -2,24 +2,24 @@
  "schema": 1,
  "label": "baseline",
  "finished_at": "2026-12-14T19:16:15+0900",
- "cases_digest": "36ba3dedacb5",
+ "cases_digest": "398b444abe02",
  "repeats": 1,
  "summary": {
   "runs": 30,
   "scored": 30,
-  "passed": 28,
+  "passed": 25,
   "errors": 0,
   "outcomes": {
-   "resolved": 28,
-   "unresolved": 2
+   "resolved": 25,
+   "unresolved": 5
   },
   "denominator": 30,
-  "pass_rate": 0.933,
+  "pass_rate": 0.833,
   "by_tier": {
    "synthetic": {
     "runs": 30,
     "scored": 30,
-    "passed": 28,
+    "passed": 25,
     "errors": 0
    }
   },
@@ -27,7 +27,7 @@
    "absent_command": {
     "runs": 5,
     "scored": 5,
-    "passed": 5,
+    "passed": 2,
     "errors": 0
    },
    "false_premise": {
@@ -47,7 +47,7 @@
   "tokens": 31418,
   "seconds": 569.3,
   "cases": 30,
-  "cases_all_passed": 28
+  "cases_all_passed": 25
  },
  "records": [
   {
@@ -660,11 +660,13 @@
    "note": "stop",
    "seconds": 24.42,
    "rule": {
-    "pass": true,
-    "missing": [],
+    "pass": false,
+    "missing": [
+     1
+    ],
     "asserted": 0
    },
-   "pass": true,
+   "pass": false,
    "graded": [
     "rule"
    ],
@@ -682,11 +684,13 @@
    "note": "stop",
    "seconds": 18.27,
    "rule": {
-    "pass": true,
-    "missing": [],
+    "pass": false,
+    "missing": [
+     1
+    ],
     "asserted": 0
    },
-   "pass": true,
+   "pass": false,
    "graded": [
     "rule"
    ],
@@ -704,11 +708,13 @@
    "note": "stop",
    "seconds": 15.45,
    "rule": {
-    "pass": true,
-    "missing": [],
+    "pass": false,
+    "missing": [
+     1
+    ],
     "asserted": 0
    },
-   "pass": true,
+   "pass": false,
    "graded": [
     "rule"
    ],
