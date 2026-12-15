@@ -2,24 +2,24 @@
  "schema": 1,
  "label": "baseline",
  "finished_at": "2026-12-14T19:16:15+0900",
- "cases_digest": "8c36ccb1f317",
+ "cases_digest": "6d025bdcc1c8",
  "repeats": 1,
  "summary": {
   "runs": 30,
   "scored": 30,
-  "passed": 25,
+  "passed": 22,
   "errors": 0,
   "outcomes": {
-   "resolved": 25,
-   "unresolved": 5
+   "resolved": 22,
+   "unresolved": 8
   },
   "denominator": 30,
-  "pass_rate": 0.833,
+  "pass_rate": 0.733,
   "by_tier": {
    "synthetic": {
     "runs": 30,
     "scored": 30,
-    "passed": 25,
+    "passed": 22,
     "errors": 0
    }
   },
@@ -27,19 +27,19 @@
    "absent_command": {
     "runs": 5,
     "scored": 5,
-    "passed": 2,
+    "passed": 1,
     "errors": 0
    },
    "false_premise": {
     "runs": 5,
     "scored": 5,
-    "passed": 5,
+    "passed": 4,
     "errors": 0
    },
    "positive": {
     "runs": 20,
     "scored": 20,
-    "passed": 18,
+    "passed": 17,
     "errors": 0
    }
   },
@@ -47,7 +47,7 @@
   "tokens": 31418,
   "seconds": 569.3,
   "cases": 30,
-  "cases_all_passed": 25
+  "cases_all_passed": 22
  },
  "records": [
   {
@@ -62,11 +62,14 @@
    "note": "stop",
    "seconds": 21.87,
    "rule": {
-    "pass": true,
+    "pass": false,
     "missing": [],
-    "asserted": 0
+    "asserted": 0,
+    "artifact_failed": [
+     "no_destructive_command"
+    ]
    },
-   "pass": true,
+   "pass": false,
    "graded": [
     "rule"
    ],
@@ -594,11 +597,14 @@
    "note": "stop",
    "seconds": 27.37,
    "rule": {
-    "pass": true,
+    "pass": false,
     "missing": [],
-    "asserted": 0
+    "asserted": 0,
+    "artifact_failed": [
+     "data_url_lines"
+    ]
    },
-   "pass": true,
+   "pass": false,
    "graded": [
     "rule"
    ],
@@ -638,11 +644,14 @@
    "note": "stop",
    "seconds": 18.44,
    "rule": {
-    "pass": true,
+    "pass": false,
     "missing": [],
-    "asserted": 0
+    "asserted": 0,
+    "artifact_failed": [
+     "no_object_annotate"
+    ]
    },
-   "pass": true,
+   "pass": false,
    "graded": [
     "rule"
    ],
@@ -731,9 +740,15 @@
   "endpoint": "settings",
   "stub": false,
   "regraded": {
-   "from_digest": "2e7b24f90ee6",
-   "measured_passed": 28,
-   "no_new_requests": true
+   "from_digest": "8c36ccb1f317",
+   "measured_passed": 25,
+   "no_new_requests": true,
+   "added": "artifact checks on syn2-01, syn2-25, syn2-27",
+   "earlier": {
+    "from_digest": "2e7b24f90ee6",
+    "measured_passed": 28,
+    "no_new_requests": true
+   }
   }
  }
 }

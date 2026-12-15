@@ -24,10 +24,11 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from .artifacts import CHECKS, check_artifacts
 from .jsontext import parse_json_object
 
 KINDS = ("positive", "absent_command", "false_premise")
@@ -53,10 +54,11 @@ class Case:
     kind: str = "positive"
     tier: str = "synthetic"          # gold | pending | synthetic
     strict_groups: bool = False      # opt-in: a group token counts only where it is not denied
+    checks: list[dict] = field(default_factory=list)   # artifact checks (lacore.artifacts): parse what the answer produces
 
     @property
     def rule_scorable(self) -> bool:
-        return bool(self.groups or self.forbidden)
+        return bool(self.groups or self.forbidden or self.checks)
 
 
 def _strings(v) -> list[str]:
@@ -77,7 +79,7 @@ def _case_from(obj: dict, source: str, n: int) -> Case:
     kind = obj.get("kind") if obj.get("kind") in KINDS else "positive"
     return Case(str(obj.get("id") or f"{source}#{n}"), query, groups, forbidden, _strings(obj.get("human_criteria") or obj.get("criteria")),
                 [s for s in obj.get("sources") or [] if isinstance(s, dict)], kind, str(tier),
-                obj.get("strict_groups") is True)
+                obj.get("strict_groups") is True, [c for c in obj.get("checks") or [] if isinstance(c, dict)])
 
 
 def load_cases(paths) -> list[Case]:
@@ -108,7 +110,7 @@ def load_cases(paths) -> list[Case]:
 
 
 def digest(cases: list[Case]) -> str:
-    body = [[c.id, c.query, c.groups, c.forbidden, c.criteria, c.sources] + ([True] if c.strict_groups else [])
+    body = [[c.id, c.query, c.groups, c.forbidden, c.criteria, c.sources] + ([True] if c.strict_groups else []) + ([c.checks] if c.checks else [])
             for c in cases]
     return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
 
@@ -170,8 +172,9 @@ def rule_score(case: Case, answer: str) -> dict:
         missing = [i for i, group in enumerate(case.groups) if not any(_has(t, folded) for t in group)]
     asserted = [p for p in case.forbidden
                 if any(_asserts(s, p.casefold()) for s in _sentences(answer or ""))]
-    return {"pass": bool(answer and answer.strip()) and not missing and not asserted,
-            "missing": missing, "asserted": len(asserted)}
+    art = check_artifacts(answer or "", case.checks) if case.checks else None
+    return {"pass": bool(answer and answer.strip()) and not missing and not asserted and (art is None or art["pass"]),
+            "missing": missing, "asserted": len(asserted), **({"artifact_failed": art["failed"]} if art and art["failed"] else {})}
 
 
 JUDGE_SYSTEM = (
@@ -354,10 +357,12 @@ def check_graders(cases: list[Case]) -> dict[str, list[str]]:
     for c in cases:
         if not c.rule_scorable:
             continue
-        found = []
+        found = [f"unknown artifact check {k['name']!r}" for k in c.checks if k.get("name") not in CHECKS]
         if not c.groups:
-            found.append("only forbidden terms: any answer that avoids them passes")
-        else:
+            if not c.checks:
+                found.append("only forbidden terms: any answer that avoids them passes")
+        if c.groups:
+            c = replace(c, checks=[])                      # the keyword key alone is what these probes test
             perfect = ". ".join(g[0] for g in c.groups)
             if not rule_score(c, perfect)["pass"]:
                 found.append("an answer made of the required terms does not pass")
