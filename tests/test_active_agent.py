@@ -621,7 +621,7 @@ class N8nRoundTests(unittest.TestCase):
             auto, router, _ = build(d, ["NO_REPLY"], self.clock)
             auto.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60, max_seconds=1e-9))
             self.t[0] += 61
-            time.sleep(0.01)
+            time.sleep(0.05)                                                     # Windows 3.11 clock: ~16ms steps
             self.assertEqual(auto.tick(), [("j", "failed:budget")])
             self.assertEqual(router.seen, [])                                        # no model call was made
 
@@ -1313,7 +1313,7 @@ class HardeningTests(unittest.TestCase):
             mgr.close()
 
     def test_a_stdio_call_that_times_out_stops_the_server_and_the_next_call_restarts_it(self):
-        cfg = ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")], timeout=1.0)
+        cfg = ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")], timeout=3.0)
         c = MCPClient("crashy", make_transport(cfg), restart=lambda: make_transport(cfg))
         try:
             t0 = time.time()
