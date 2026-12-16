@@ -1,11 +1,17 @@
 """Tool registry: read-only by default, schema-guided argument repair and validation."""
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import http.client
 import json
+import os
 import re
+import signal
+import subprocess
 import threading
 import time
+import urllib.error
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -46,6 +52,20 @@ def _norm(name: str) -> str:
 
 
 _CHANGES_STATE = {"write", "delete", "send", "pay", "publish", "share"}   # not "exec": a command can be read-only
+
+
+def _may_have_happened(e: BaseException) -> bool:
+    """Errors after which the request may have reached the other side. A refused connection or a failed name lookup
+    sent nothing, and an HTTP error is an answer: those stay failures."""
+    if getattr(e, "outcome_unknown", False) or not isinstance(e, Exception):
+        return True
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    if isinstance(e, urllib.error.URLError) and isinstance(e.reason, BaseException):
+        e = e.reason
+    if isinstance(e, ConnectionRefusedError):
+        return False
+    return isinstance(e, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, http.client.IncompleteRead))
 
 
 class ToolRegistry:
@@ -182,7 +202,7 @@ class ToolRegistry:
         except Exception as e:  # tool failure is data for the model, not a crash
             from .redact import redact
             if entry is not None:
-                unsure = isinstance(e, TimeoutError) or bool(getattr(e, "outcome_unknown", False))
+                unsure = _may_have_happened(e)
                 self._ledger_end(entry, "unknown" if unsure else "failed")
             return ToolResult(False, redact(f"{type(e).__name__}: {e}")[:1000])
         except BaseException:        # interrupted mid-call: it may have happened
@@ -208,15 +228,58 @@ class ToolRegistry:
         return ToolResult(True, truncate_to_tokens(text, max_tokens))
 
 
+class _ProcessTree:
+    """An isolated call and whatever it started, so that stopping the call stops those too. A process that moves
+    itself out (its own session on POSIX, job breakaway on Windows) is not reached."""
+
+    def __init__(self, pid: int):
+        self.pid, self.job = pid, None
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CreateJobObjectW.restype = k.OpenProcess.restype = wintypes.HANDLE
+            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            self.k = k
+            job = k.CreateJobObjectW(None, None)
+            process = k.OpenProcess(0x0101, False, pid)          # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            if job and process and k.AssignProcessToJobObject(job, process):
+                self.job = job
+            elif job:
+                k.CloseHandle(job)
+            if process:
+                k.CloseHandle(process)
+
+    def kill(self) -> None:
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.killpg(self.pid, signal.SIGKILL)
+        elif self.job:
+            self.k.TerminateJobObject(self.job, 1)
+
+    def close(self) -> None:
+        if self.job:                                  # not kill-on-close: what a finished tool started keeps running
+            self.k.CloseHandle(self.job)
+            self.job = None
+
+
 def _isolated_child(conn, fn, args) -> None:
     try:
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.setsid()                           # a group of its own, so it can be stopped with its children
+        conn.recv()                                   # not before the parent can reach whatever this starts
         result = fn(**args)
         try:
             conn.send(("ok", result))
         except BaseException:                        # noqa: BLE001 - the work is done, only the answer is lost
             conn.send(("err", "RuntimeError", "the result could not be sent back", True))
     except BaseException as e:                       # noqa: BLE001 - everything must reach the parent
-        unsure = isinstance(e, TimeoutError) or bool(getattr(e, "outcome_unknown", False)) or not isinstance(e, Exception)
+        unsure = _may_have_happened(e)
         try:
             conn.send(("err", type(e).__name__, str(e), unsure))
         except Exception:
@@ -229,21 +292,30 @@ def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
     """Run the call in a fresh process and kill it when the time is up: unlike a thread, it really stops."""
     import multiprocessing
     ctx = multiprocessing.get_context("spawn")
-    parent, child = ctx.Pipe(duplex=False)
+    parent, child = ctx.Pipe()
     proc = ctx.Process(target=_isolated_child, args=(child, spec.fn, args), daemon=True)
     proc.start()
     child.close()
+    tree, answered = None, False
     try:
+        tree = _ProcessTree(proc.pid)
+        with contextlib.suppress(OSError):
+            parent.send("go")
         if not parent.poll(limit):
             raise TimeoutError(f"{spec.name} did not finish within {limit:g}s and was stopped (its process was killed)")
         try:
             msg = parent.recv()
+            answered = True
         except Exception:                            # EOF: it died; anything else: the answer cannot be read
             raise _unsure(RuntimeError(f"{spec.name}: the isolated process gave no readable answer")) from None
     finally:
+        if tree and not answered and proc.is_alive():     # stopped by us: timeout or interrupt
+            tree.kill()
         if proc.is_alive():
             proc.kill()
         proc.join(5)
+        if tree:
+            tree.close()
         parent.close()
     if msg[0] == "ok":
         return msg[1]

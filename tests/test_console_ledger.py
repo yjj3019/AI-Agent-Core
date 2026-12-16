@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from lacore import sidefx                                # noqa: E402
 from lacore.sidefx import SideEffectLedger                    # noqa: E402
 from lacore.tools import RegistryError, ToolRegistry, ToolSpec  # noqa: E402
 from lacore.webui.server import App                           # noqa: E402
@@ -27,6 +28,7 @@ class ConsoleLedgerTests(unittest.TestCase):
     def app(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
+        self.addCleanup(sidefx._drop_markers)                 # calls a test leaves running hold a file open
         app = App(settings_path=Path(d.name, "settings.json"))
         self.addCleanup(app.close)
         return app, Path(d.name)

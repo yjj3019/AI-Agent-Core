@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_goal_bench import Script
 
 from lacore import ToolRegistry, ToolSpec
-from lacore import cron
+from lacore import cron, sidefx
 from lacore.automation import Automation, JobSpec
 from lacore.mcp import MCPClient, MCPError, MCPManager, ServerConfig, StdioTransport, make_transport
 from lacore.notify import FileSink, Notifier, WebhookSink
@@ -110,6 +110,7 @@ class SideEffectTests(unittest.TestCase):
             self.assertEqual(first.unknown(), [])                        # still in flight for its own process
             second = SideEffectLedger(p)
             second._proc = "after-restart"                               # a new process
+            sidefx._drop_marker(second._marker(first._proc))             # the old one is gone
             self.assertEqual([e["id"] for e in second.unknown()], [eid])
             again, why = second.begin("s", "pay", {"amount": 5})
             self.assertIsNone(again)

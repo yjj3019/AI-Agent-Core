@@ -856,7 +856,7 @@ class RoundFourSmallFixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             led = SideEffectLedger(Path(d, "l.jsonl"))
             eid, _ = led.begin("s", "tool", {"a": 1})
-            led.done(eid, "ok") if hasattr(led, "done") else None
+            led.end(eid, "done")                              # a finished call holds no file open
             a = led._state()
             sig = led._cache[0]
             b = led._state()

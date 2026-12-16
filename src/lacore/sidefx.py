@@ -10,17 +10,23 @@ Reads are never recorded. The model cannot clear an entry: only `reconcile()` ca
 A call is also refused while an identical one is still running, and every write is refused while the file holds a
 line that cannot be read (it might be the record that blocks the next call): see damaged() and accept_damage().
 
+Several processes may share one file: every write is made under a lock on "<file>.lock", and a process holds a lock on
+"<file>.<id>.alive" while it has calls running, so they are not mistaken for dead ones.
+
 Honest limits: the guard key is tool + canonical arguments, so a call with slightly different arguments is a
-different call, and two identical calls that are meant to run at the same time cannot both run; an IN_FLIGHT line
-left by an older process is treated as UNKNOWN (it cannot be proven finished); the file is append-only (only a half-written last line is cut off) JSON lines,
-fsynced per record, and is not safe for several writer processes at once.
+different call, and two identical calls that are meant to run at the same time cannot both run. The locks are the
+operating system's local file locks: do not share a ledger over a network drive, or with an older version of this
+module (it takes no lock and reads another process's running call as unknown). The file is JSON lines, appended and
+fsynced per record; only a half-written last line is ever cut off.
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -29,9 +35,66 @@ from pathlib import Path
 from .memory import _lock_for
 from .redact import redact
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 IN_FLIGHT, DONE, FAILED, UNKNOWN, CLEARED = "in_flight", "done", "failed", "unknown", "cleared"
 _PROC = uuid.uuid4().hex[:8]        # one per process, so a second ledger object does not mistake a running call for a dead one
 _LOST: dict[str, dict[str, str]] = {}   # per file: outcomes whose record could not be written, shared by every object
+
+
+LOCK_WAIT = 10.0                     # seconds to wait for another writer before refusing
+_DEPTH: set[str] = set()             # files whose write lock this process holds (guarded by the per-file thread lock)
+_ALIVE: dict[str, int] = {}          # marker path -> open, locked descriptor: "this process has calls running"
+_CALLS: dict[str, set[str]] = {}     # marker path -> the entry ids running under it
+
+
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _drop_marker(marker: str) -> None:
+    _CALLS.pop(marker, None)
+    fd = _ALIVE.pop(marker, None)
+    if fd is not None:
+        os.close(fd)                                   # closing releases the lock
+
+
+@atexit.register
+def _drop_markers() -> None:
+    for marker in list(_ALIVE):
+        with contextlib.suppress(OSError):
+            _drop_marker(marker)
+            os.remove(marker)
+
+
+def _running(marker: str) -> bool:
+    """Whether the process that owns this marker still holds it. When that cannot be told, say yes: nothing is
+    cleared then."""
+    try:
+        fd = os.open(marker, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        free = _try_lock(fd)
+    finally:
+        os.close(fd)
+    if free:
+        with contextlib.suppress(OSError):
+            os.remove(marker)
+    return not free
 
 
 def _digest(text: str) -> str:
@@ -59,6 +122,54 @@ class SideEffectLedger:
         self._lost = _LOST.setdefault(os.path.abspath(self.path), {})   # entry id -> real outcome
 
     # -- storage ------------------------------------------------------------
+    @contextlib.contextmanager
+    def _exclusive(self):
+        """One writer at a time, across threads, ledger objects and processes."""
+        name = os.path.abspath(self.path)
+        with self._lock:
+            if name in _DEPTH:
+                yield
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(name + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                deadline = time.monotonic() + LOCK_WAIT
+                while not _try_lock(fd):
+                    if time.monotonic() > deadline:
+                        raise OSError(f"the ledger {self.path} stayed locked by another process")
+                    time.sleep(0.02)
+                _DEPTH.add(name)
+                try:
+                    yield
+                finally:
+                    _DEPTH.discard(name)
+            finally:
+                os.close(fd)
+
+    def _marker(self, proc: str) -> str:
+        return f"{os.path.abspath(self.path)}.{proc}.alive"
+
+    def _call_over(self, entry_id: str) -> None:
+        """Let go of the marker once nothing runs under it (under the thread lock)."""
+        marker = self._marker(self._proc)
+        calls = _CALLS.get(marker)
+        if calls is None:
+            return
+        calls.discard(entry_id)
+        if not calls:
+            _drop_marker(marker)
+            with contextlib.suppress(OSError):         # someone is looking at it right now: it is harmless
+                os.remove(marker)
+
+    def _show_alive(self) -> None:
+        marker = self._marker(self._proc)
+        if marker not in _ALIVE:
+            fd = os.open(marker, os.O_RDWR | os.O_CREAT, 0o600)
+            if not _try_lock(fd):
+                os.close(fd)
+                raise OSError(f"cannot lock {marker}")
+            _ALIVE[marker] = fd
+
     def _drop_torn_tail(self) -> str:
         """Cut off the unterminated last piece a write that never finished has left (such a record never took effect),
         in one step, so that a crash here leaves nothing new behind. Returns what to write before the next record."""
@@ -129,7 +240,8 @@ class SideEffectLedger:
         for eid, r in out.items():
             if eid in self._lost:
                 r["state"] = self._lost[eid]
-            elif r.get("state") == IN_FLIGHT and r.get("proc") != self._proc:   # another process: cannot be known
+            elif r.get("state") == IN_FLIGHT and r.get("proc") != self._proc and not (
+                    re.fullmatch(r"[0-9a-f]{8}", str(r.get("proc"))) and _running(self._marker(r["proc"]))):
                 r["state"] = UNKNOWN
         return out, bad
 
@@ -140,7 +252,8 @@ class SideEffectLedger:
     def begin(self, session: str, tool: str, args: dict) -> tuple[str | None, str]:
         """Returns (entry_id, "") to go ahead, or (None, reason) to refuse the call."""
         key = guard_key(tool, args)
-        with self._lock:
+        with self._exclusive():
+            self._cache = None                        # another process may have written: decide on what is there now
             state, bad = self._read()
             if bad:
                 return None, (f"refused: the side-effect ledger {self.path} has unreadable line(s) {bad[:10]}, which may "
@@ -153,6 +266,8 @@ class SideEffectLedger:
                                   "it may already have happened. Ask the user to check and reconcile it; do not retry.")
             eid = uuid.uuid4().hex[:12]
             try:
+                self._show_alive()
+                _CALLS.setdefault(self._marker(self._proc), set()).add(eid)
                 self._append({"id": eid, "key": key, "tool": tool, "session": session, "state": IN_FLIGHT,
                               "proc": self._proc, "t": time.time(),
                               "args": _printable(redact(json.dumps(args, ensure_ascii=False, default=str))[:300])})
@@ -160,6 +275,7 @@ class SideEffectLedger:
                 self._lost[eid] = CLEARED             # the call is not made, so a half-written record must not block it
                 with contextlib.suppress(OSError):
                     self._append({"id": eid, "state": CLEARED})
+                self._call_over(eid)
                 raise
             return eid, ""
 
@@ -168,19 +284,23 @@ class SideEffectLedger:
             raise ValueError("outcome must be done, failed or unknown")
         with self._lock:
             try:
-                self._append({"id": entry_id, "state": outcome, "t_end": time.time()})
+                with self._exclusive():
+                    self._append({"id": entry_id, "state": outcome, "t_end": time.time()})
             except OSError:
                 self._lost[entry_id] = outcome        # this process still knows; a later one reads "unknown"
                 raise
+            finally:
+                self._call_over(entry_id)
 
     # -- operator side --------------------------------------------------------
     def unknown(self) -> list[dict]:
-        with self._lock:
+        with self._exclusive():
             return [r for r in self._state().values() if r.get("state") == UNKNOWN]
 
     def reconcile(self, entry_id: str, happened: bool, note: str = "") -> None:
         """A person looked at the outside world. happened=True records DONE, False records CLEARED (safe to retry)."""
-        with self._lock:
+        with self._exclusive():
+            self._cache = None
             cur = self._state().get(entry_id)
             if cur is None or cur.get("state") != UNKNOWN:
                 raise KeyError(f"no unknown entry {entry_id}")
@@ -190,12 +310,12 @@ class SideEffectLedger:
 
     def damaged(self) -> list[int]:
         """Numbers of the lines that cannot be read. While there are any, every write is refused."""
-        with self._lock:
+        with self._exclusive():
             return self._read()[1]
 
     def accept_damage(self, note: str = "", lines: list[int] | None = None) -> int:
         """A person has read the damaged lines and checked the outside world. The lines stay in the file."""
-        with self._lock:
+        with self._exclusive():
             bad = set(self.damaged())
             if lines is not None:
                 bad &= set(lines)                     # only what the person was shown

@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from lacore import sidefx
 from lacore.sidefx import SideEffectLedger                    # noqa: E402
 from lacore.tools import ToolRegistry, ToolSpec               # noqa: E402
 
@@ -27,6 +28,7 @@ def registry(led, fn):
 
 def restarted(path):
     led = SideEffectLedger(path)
+    sidefx._drop_marker(led._marker(led._proc))            # the old process is gone
     led._proc, led._lost = "after-restart", {}              # as a new process would see the file
     return led
 
@@ -35,6 +37,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
+        self.addCleanup(sidefx._drop_markers)                 # calls a test leaves running hold a file open
         self.path = Path(d.name, "l.jsonl")
 
 
