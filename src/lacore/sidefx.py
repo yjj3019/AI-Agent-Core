@@ -12,7 +12,7 @@ line that cannot be read (it might be the record that blocks the next call): see
 
 Honest limits: the guard key is tool + canonical arguments, so a call with slightly different arguments is a
 different call, and two identical calls that are meant to run at the same time cannot both run; an IN_FLIGHT line
-left by an older process is treated as UNKNOWN (it cannot be proven finished); the file is append-only JSON lines,
+left by an older process is treated as UNKNOWN (it cannot be proven finished); the file is append-only (only a half-written last line is cut off) JSON lines,
 fsynced per record, and is not safe for several writer processes at once.
 """
 from __future__ import annotations
