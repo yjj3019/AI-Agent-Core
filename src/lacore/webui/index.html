@@ -150,6 +150,7 @@ details{margin:4px 0}summary{cursor:pointer;color:var(--mute);font-size:12px}
 </section>
 
 <section id="t-audit" hidden>
+  <div class="card"><h2>결과를 모르는 쓰기 작업</h2><p id="l_info"></p><div id="l_rows"></div></div>
   <div class="card"><h2>정책 감사 기록</h2><p><button class="b sec" id="u_ref">새로고침</button></p>
     <table><thead><tr><th>시각</th><th>세션</th><th>도구</th><th>종류</th><th>결정</th><th>사유</th><th>인자</th></tr></thead><tbody id="u_rows"></tbody></table></div>
 </section>
@@ -191,7 +192,7 @@ async function pollJob(id, onEvents, onState) {
 }
 let S = {models: [], fake: false, profiles: {}};
 const TABS = [["connect", "연결·probe"], ["setup", "모델·검색 설정"], ["bench", "평가"], ["accept", "수용 테스트"], ["chat", "채팅"], ["diff", "난이도·보정"], ["mcp", "도구·MCP"], ["audit", "감사"], ["report", "보고서"]];
-function showTab(k) { for (const [id] of TABS) { $("t-" + id).hidden = id !== k; } [...$("nav").children].forEach((b, i) => b.classList.toggle("on", TABS[i][0] === k)); if (k === "mcp") { loadTools(); loadSettings(); } if (k === "setup") loadSettings(); if (k === "audit") loadAudit(); }
+function showTab(k) { for (const [id] of TABS) { $("t-" + id).hidden = id !== k; } [...$("nav").children].forEach((b, i) => b.classList.toggle("on", TABS[i][0] === k)); if (k === "mcp") { loadTools(); loadSettings(); } if (k === "setup") loadSettings(); if (k === "audit") { loadAudit(); loadLedger(); } }
 TABS.forEach(([k, t]) => $("nav").append(h("button", {onclick: () => showTab(k)}, t)));
 function checks(container, items, name, checked) { container.replaceChildren(...items.map(v => h("label", {class: "chk"}, h("input", {type: "checkbox", value: v, name, ...(checked(v) ? {checked: ""} : {})}), v))); }
 const picked = name => [...document.querySelectorAll(`input[name=${name}]:checked`)].map(i => i.value);
@@ -288,7 +289,7 @@ function showApproval(job, pending) {
   const sel = {};
   const card = h("div", {class: "banner warn"}, h("b", {}, "사람의 승인이 필요합니다. 각 호출에 대해 선택하세요."));
   pending.forEach(p => { sel[p.call_id] = "deny";
-    const s = h("select", {onchange: ev => sel[p.call_id] = ev.target.value}, h("option", {value: "deny"}, "거부"), h("option", {value: "once"}, "한 번 허용"), h("option", {value: "session"}, "이 대화에서 계속 허용"));
+    const s = h("select", {onchange: ev => sel[p.call_id] = ev.target.value}, h("option", {value: "deny"}, "거부"), h("option", {value: "once"}, "한 번 허용"), h("option", {value: "session"}, "이 대화에서 이 도구를 계속 허용(인자 무관)"));
     card.append(h("div", {class: "mono", style: "margin:6px 0"}, `${p.tool} [${p.kind}]  ${JSON.stringify(p.args)}`), s); });
   card.append(h("p", {}, h("button", {class: "b", onclick: () => runChat(() => api("/api/approve", {job, decisions: sel}))}, "결정 전달")));
   $("approval").replaceChildren(card);
@@ -333,6 +334,14 @@ async function loadTools() {
   } catch (e) {}
 }
 $("x_ref").onclick = loadTools;
+async function loadLedger() { try { showLedger(await api("/api/ledger")); } catch (e) { $("l_info").textContent = e.message; } }
+function showLedger(r) {
+  const act = body => async () => { try { showLedger(await api("/api/ledger", body)); } catch (e) { $("l_info").textContent = e.message; } };
+  $("l_info").textContent = !r.path ? "메모리 전용 실행이라 기록하지 않습니다." : r.unknown.length + r.damaged.length ? "아래 항목이 해결될 때까지 같은 작업은 거부됩니다. 대상 시스템을 직접 확인한 뒤 선택하세요." : "해결할 항목이 없습니다.";
+  const rows = r.unknown.map(e => h("p", {}, `${e.ts} ${e.tool} `, h("span", {class: "mono"}, e.args), " ", h("button", {class: "b sec", onclick: act({id: e.id, happened: true})}, "실행됨"), h("button", {class: "b sec", onclick: act({id: e.id, happened: false})}, "실행 안 됨")));
+  if (r.damaged.length) rows.push(h("p", {}, `${r.path} 의 ${r.damaged.join(", ")}번 줄을 읽을 수 없습니다. 모든 쓰기가 거부됩니다. `, h("button", {class: "b sec", onclick: act({accept_damage: true})}, "파일을 확인했고 계속 진행")));
+  $("l_rows").replaceChildren(...rows);
+}
 async function loadAudit() { try { const r = await api("/api/audit"); $("u_rows").replaceChildren(...r.events.reverse().map(e => h("tr", {}, ...["ts", "session", "tool", "kind", "decision", "reason", "args"].map(k => h("td", {class: k === "args" ? "mono" : ""}, e[k]))))); } catch (e) {} }
 $("u_ref").onclick = loadAudit;
 $("r_go").onclick = async () => { const r = await api("/api/report"); const a = h("a", {href: URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], {type: "application/json"})), download: "lacore-report.json"}); document.body.append(a); a.click(); a.remove(); };

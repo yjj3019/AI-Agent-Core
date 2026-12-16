@@ -50,6 +50,7 @@ from ..routing import ModelSelector
 from ..team import AgentTeam
 from ..policy import PolicyGate
 from ..secretstore import SecretStore
+from ..sidefx import SideEffectLedger
 from ..probe import probe_catalog
 from ..redact import redact
 from ..routing import AdaptiveAgent, AdaptiveResult, assess
@@ -116,12 +117,15 @@ class App(ConfigMixin):
         self.client: ChatClient | None = None
         self._router: Router | None = None
         self.catalog = S.catalog(self.settings)
-        self.registry = ToolRegistry(allow_mutating=True)
+        beside = self.settings_path.with_name if self.settings_path else None
+        self.ledger = SideEffectLedger(beside("ledger.jsonl")) if beside else None   # memory only: nothing to remember
+        self.registry = ToolRegistry(allow_mutating=True, ledger=self.ledger)
         self.notes: list[str] = []
         self._demo_tools()
         self.vault = ResultVault()               # tool output too long for the conversation stays readable
         self.registry.register(self.vault.tool())
-        self.gate = PolicyGate(approver=lambda spec, args: "pending")
+        self.gate = PolicyGate(approver=lambda spec, args: "pending",
+                               audit_path=str(beside("audit.jsonl")) if beside else None)
         self.mcp = MCPManager(self.registry)
         self.state_key = secrets.token_bytes(32)
         self.jobs: dict[str, Job] = {}
@@ -252,7 +256,7 @@ class App(ConfigMixin):
         store = self.attached.get(conv)
         if store is None or not store.documents:
             return self.registry
-        reg = ToolRegistry(allow_mutating=True)
+        reg = ToolRegistry(allow_mutating=True, ledger=self.ledger)
         for n in self.registry.names():
             reg.register(self.registry.get(n))
         for spec in store.tools(self.router()):
@@ -459,6 +463,26 @@ class App(ConfigMixin):
         res = self.registry.call(spec, args, 4000)
         return {"ok": res.ok, "content": res.content}
 
+    def ledger_view(self) -> dict:
+        """Writes whose outcome is not known, and ledger lines that cannot be read. Both block writes until resolved."""
+        if self.ledger is None:
+            return {"path": None, "unknown": [], "damaged": []}
+        return {"path": str(self.ledger.path), "damaged": self.ledger.damaged(),
+                "unknown": [{"id": e["id"], "tool": e.get("tool"), "args": str(e.get("args", ""))[:200],
+                             "ts": time.strftime("%m-%d %H:%M:%S", time.localtime(e.get("t", 0)))}
+                            for e in self.ledger.unknown()]}
+
+    def ledger_resolve(self, body: dict) -> dict:
+        if self.ledger is None:
+            raise ValueError("this console keeps no ledger (memory only)")
+        if body.get("accept_damage") is True:
+            self.ledger.accept_damage("accepted in the console")
+        elif isinstance(body.get("happened"), bool):
+            self.ledger.reconcile(str(body.get("id") or ""), body["happened"], "resolved in the console")
+        else:
+            raise ValueError("send happened=true/false with an id, or accept_damage=true")
+        return self.ledger_view()
+
     def audit(self) -> list[dict]:
         return [{"ts": time.strftime("%H:%M:%S", time.localtime(e.ts)), "session": e.session, "tool": e.tool,
                  "kind": e.kind, "decision": e.decision, "reason": e.reason, "args": e.args[:200]}
@@ -563,6 +587,8 @@ def make_handler(app: App):
                     return self._send(200, {"tools": app.tools(), "report": app.mcp.report[-40:]})
                 if u.path == "/api/audit":
                     return self._send(200, {"events": app.audit()})
+                if u.path == "/api/ledger":
+                    return self._send(200, app.ledger_view())
                 if u.path == "/api/report":
                     return self._send(200, app.report())
             except Exception as e:
@@ -633,6 +659,8 @@ def make_handler(app: App):
                 if p == "/api/bench":
                     app.need_client()
                     return self._send(200, {"job": app.start("bench", app.do_bench, b).id})
+                if p == "/api/ledger":
+                    return self._send(200, app.ledger_resolve(b))
                 if p == "/api/mcp/call":
                     return self._send(200, app.mcp_call(b))
                 if p == "/api/reset":

@@ -45,6 +45,9 @@ def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
+_CHANGES_STATE = {"write", "delete", "send", "pay", "publish", "share"}   # not "exec": a command can be read-only
+
+
 class ToolRegistry:
     def __init__(self, allow_mutating: bool = False, sanitize_output: bool = True, ledger=None,
                  default_timeout: float | None = None):
@@ -59,6 +62,8 @@ class ToolRegistry:
         self.sanitize_output = sanitize_output
 
     def register(self, spec: ToolSpec) -> None:
+        if spec.readonly and spec.kind in _CHANGES_STATE:   # it would skip allow_mutating and the side-effect ledger
+            raise RegistryError(f"{spec.name}: kind {spec.kind!r} changes state, so it needs readonly=False")
         if not spec.readonly and not self.allow_mutating:
             raise RegistryError(f"{spec.name}: mutating tools need ToolRegistry(allow_mutating=True)")
         with self._rlock:
