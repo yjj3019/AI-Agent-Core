@@ -7,6 +7,8 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -621,8 +623,10 @@ class N8nRoundTests(unittest.TestCase):
             auto, router, _ = build(d, ["NO_REPLY"], self.clock)
             auto.add_job(JobSpec("j", "p", tools=["look"], every_seconds=60, max_seconds=1e-9))
             self.t[0] += 61
-            time.sleep(0.05)                                                     # Windows 3.11 clock: ~16ms steps
-            self.assertEqual(auto.tick(), [("j", "failed:budget")])
+            # the run's clock starts inside tick(), and Windows 3.11 moves it in ~16 ms steps: make time pass for the check
+            later = SimpleNamespace(monotonic=lambda: time.monotonic() + 1)
+            with mock.patch("lacore.budget.time", later):
+                self.assertEqual(auto.tick(), [("j", "failed:budget")])
             self.assertEqual(router.seen, [])                                        # no model call was made
 
     def test_pii_is_masked_for_outside_sinks_but_not_for_the_local_outbox(self):
