@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from lacore.mcp import HttpTransport, MCPError
+from lacore.mcp import HttpTransport, MCPError, _result
 from lacore.sidefx import SideEffectLedger
 from lacore.tools import ToolRegistry, ToolSpec, _may_have_happened
 
@@ -95,6 +95,12 @@ class LedgerLowFindings(unittest.TestCase):
                 self.assertTrue(_may_have_happened(got.exception))
                 self.assertTrue(_may_have_happened(e))
         self.assertFalse(_may_have_happened(http.client.InvalidURL("bad")))     # refused before anything was sent
+
+    def test_an_odd_error_member_does_not_make_a_call_that_ran_retryable(self):
+        self.assertEqual(_result({"result": {"ok": 1}, "error": None}), {"ok": 1})
+        with self.assertRaises(MCPError) as got:
+            _result({"error": "boom"})
+        self.assertTrue(_may_have_happened(got.exception))
 
 
 if __name__ == "__main__":

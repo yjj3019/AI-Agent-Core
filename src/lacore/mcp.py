@@ -298,8 +298,10 @@ class StdioTransport:
 
 
 def _result(msg: dict) -> Any:
-    if "error" in msg:
-        e = msg["error"] or {}
+    if msg.get("error") is not None:                 # some servers send "error": null beside a result
+        e = msg["error"]
+        if not isinstance(e, dict):                  # not JSON-RPC: nothing says the call did not run
+            raise MCPError(str(e)[:1000] or "error", outcome_unknown=True)
         raise MCPError(str(e.get("message", "error")), e.get("code"),
                        outcome_unknown=(e.get("code") == -1 and e.get("message") == "server process exited"))
     return msg.get("result")
