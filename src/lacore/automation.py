@@ -827,8 +827,14 @@ class Automation:
         for led in {id(l): l for l in (self.registry.ledger, self._ledger) if l is not None}.values():
             try:
                 unknown = led.unknown()
+                bad = led.damaged()
             except Exception:
                 continue
+            if bad and str(led.path) not in self._told_unknown:
+                self._told_unknown.add(str(led.path))
+                self.notifier.send(["outbox"], "the side-effect ledger is damaged",
+                                   f"{led.path}: line(s) {bad[:10]} cannot be read, so every write is refused until a person "
+                                   "checks them and runs accept_damage().", {})
             for e in unknown:
                 eid = str(e.get("id"))
                 if eid in self._told_unknown:

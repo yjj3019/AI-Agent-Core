@@ -57,7 +57,7 @@ def _mean(xs: list[float]) -> float:
 def _subset(registry: ToolRegistry, names: list[str] | None) -> ToolRegistry:
     if names is None:
         return registry
-    sub = ToolRegistry(allow_mutating=registry.allow_mutating)
+    sub = ToolRegistry(allow_mutating=registry.allow_mutating, ledger=registry.ledger)
     for n in names:
         spec = registry.get(n)
         if spec is not None:

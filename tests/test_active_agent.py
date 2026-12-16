@@ -109,6 +109,7 @@ class SideEffectTests(unittest.TestCase):
             eid, _ = first.begin("s", "pay", {"amount": 5})              # ... and the process dies here
             self.assertEqual(first.unknown(), [])                        # still in flight for its own process
             second = SideEffectLedger(p)
+            second._proc = "after-restart"                               # a new process
             self.assertEqual([e["id"] for e in second.unknown()], [eid])
             again, why = second.begin("s", "pay", {"amount": 5})
             self.assertIsNone(again)

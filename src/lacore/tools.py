@@ -152,7 +152,7 @@ class ToolRegistry:
     def _ledger_end(self, entry: str, outcome: str) -> None:
         try:
             self.ledger.end(entry, outcome)
-        except Exception:        # the entry stays in flight, which a later process reads as UNKNOWN (the safe side);
+        except Exception:        # the ledger keeps the outcome in memory and a later process reads UNKNOWN (the safe side);
             pass                 # the result of a write that already happened must not be thrown away
 
     def call(self, spec: ToolSpec, args: dict, max_tokens: int, spill=None) -> ToolResult:
@@ -180,6 +180,10 @@ class ToolRegistry:
                 unsure = isinstance(e, TimeoutError) or bool(getattr(e, "outcome_unknown", False))
                 self._ledger_end(entry, "unknown" if unsure else "failed")
             return ToolResult(False, redact(f"{type(e).__name__}: {e}")[:1000])
+        except BaseException:        # interrupted mid-call: it may have happened
+            if entry is not None:
+                self._ledger_end(entry, "unknown")
+            raise
         if entry is not None:
             self._ledger_end(entry, "done")
         try:
@@ -203,10 +207,11 @@ def _isolated_child(conn, fn, args) -> None:
     try:
         conn.send(("ok", fn(**args)))
     except BaseException as e:                       # noqa: BLE001 - everything must reach the parent
+        unsure = isinstance(e, TimeoutError) or bool(getattr(e, "outcome_unknown", False)) or not isinstance(e, Exception)
         try:
-            conn.send(("err", type(e).__name__, str(e)))
+            conn.send(("err", type(e).__name__, str(e), unsure))
         except Exception:
-            conn.send(("err", "RuntimeError", "the isolated call failed and its error could not be sent"))
+            conn.send(("err", "RuntimeError", "the isolated call failed and its error could not be sent", unsure))
     finally:
         conn.close()
 
@@ -225,7 +230,7 @@ def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
         try:
             msg = parent.recv()
         except EOFError:
-            raise RuntimeError(f"{spec.name}: the isolated process died without an answer") from None
+            raise _unsure(RuntimeError(f"{spec.name}: the isolated process died without an answer")) from None
     finally:
         if proc.is_alive():
             proc.kill()
@@ -233,7 +238,13 @@ def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
         parent.close()
     if msg[0] == "ok":
         return msg[1]
-    raise RuntimeError(f"{msg[1]}: {msg[2]}")
+    error = RuntimeError(f"{msg[1]}: {msg[2]}")
+    raise _unsure(error) if msg[3] else error
+
+
+def _unsure(error: Exception) -> Exception:
+    error.outcome_unknown = True                     # the ledger records "unknown": the effect may have happened
+    return error
 
 
 _FENCE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\r?\n?(.*?)\r?\n?```$", re.S)
