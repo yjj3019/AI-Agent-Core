@@ -205,7 +205,11 @@ class ToolRegistry:
 
 def _isolated_child(conn, fn, args) -> None:
     try:
-        conn.send(("ok", fn(**args)))
+        result = fn(**args)
+        try:
+            conn.send(("ok", result))
+        except BaseException:                        # noqa: BLE001 - the work is done, only the answer is lost
+            conn.send(("err", "RuntimeError", "the result could not be sent back", True))
     except BaseException as e:                       # noqa: BLE001 - everything must reach the parent
         unsure = isinstance(e, TimeoutError) or bool(getattr(e, "outcome_unknown", False)) or not isinstance(e, Exception)
         try:
@@ -229,8 +233,8 @@ def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
             raise TimeoutError(f"{spec.name} did not finish within {limit:g}s and was stopped (its process was killed)")
         try:
             msg = parent.recv()
-        except EOFError:
-            raise _unsure(RuntimeError(f"{spec.name}: the isolated process died without an answer")) from None
+        except Exception:                            # EOF: it died; anything else: the answer cannot be read
+            raise _unsure(RuntimeError(f"{spec.name}: the isolated process gave no readable answer")) from None
     finally:
         if proc.is_alive():
             proc.kill()

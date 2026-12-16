@@ -31,6 +31,7 @@ from .redact import redact
 
 IN_FLIGHT, DONE, FAILED, UNKNOWN, CLEARED = "in_flight", "done", "failed", "unknown", "cleared"
 _PROC = uuid.uuid4().hex[:8]        # one per process, so a second ledger object does not mistake a running call for a dead one
+_LOST: dict[str, dict[str, str]] = {}   # per file: outcomes whose record could not be written, shared by every object
 
 
 def _digest(text: str) -> str:
@@ -55,7 +56,7 @@ class SideEffectLedger:
         self._lock = _lock_for(self.path)
         self._proc = _PROC                            # tells this process's in-flight entries from an older one's
         self._cached_bad: list[int] = []               # damaged lines of the cached parse
-        self._lost: dict[str, str] = {}               # entry id -> real outcome whose record could not be written
+        self._lost = _LOST.setdefault(os.path.abspath(self.path), {})   # entry id -> real outcome
 
     # -- storage ------------------------------------------------------------
     def _drop_torn_tail(self) -> str:
@@ -155,7 +156,7 @@ class SideEffectLedger:
                 self._append({"id": eid, "key": key, "tool": tool, "session": session, "state": IN_FLIGHT,
                               "proc": self._proc, "t": time.time(),
                               "args": _printable(redact(json.dumps(args, ensure_ascii=False, default=str))[:300])})
-            except OSError:
+            except BaseException:                     # an interrupt too: the tool will not run
                 self._lost[eid] = CLEARED             # the call is not made, so a half-written record must not block it
                 with contextlib.suppress(OSError):
                     self._append({"id": eid, "state": CLEARED})
@@ -192,10 +193,12 @@ class SideEffectLedger:
         with self._lock:
             return self._read()[1]
 
-    def accept_damage(self, note: str = "") -> int:
+    def accept_damage(self, note: str = "", lines: list[int] | None = None) -> int:
         """A person has read the damaged lines and checked the outside world. The lines stay in the file."""
         with self._lock:
             bad = set(self.damaged())
+            if lines is not None:
+                bad &= set(lines)                     # only what the person was shown
             if not bad:
                 return 0
             parts = self.path.read_bytes().decode("utf-8", errors="replace").split("\n")

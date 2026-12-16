@@ -27,7 +27,7 @@ def registry(led, fn):
 
 def restarted(path):
     led = SideEffectLedger(path)
-    led._proc = "after-restart"                            # as a new process would see the file
+    led._proc, led._lost = "after-restart", {}              # as a new process would see the file
     return led
 
 
@@ -204,6 +204,62 @@ class ReviewFindingTests(Base):
         eid, _ = led.begin("", "send", {"body": "\udcff"})
         led.end(eid, "unknown")
         led.unknown()[0]["args"].encode("utf-8")              # an alert written from it must not fail to encode
+
+
+def _returns_a_lock(flag):
+    Path(flag).write_text("effect", "utf-8")
+    return threading.Lock()                                  # cannot be sent back to the parent
+
+
+def _refuse_to_load():
+    raise ValueError("no")
+
+
+class _Unloadable:
+    def __reduce__(self):
+        return (_refuse_to_load, ())
+
+
+def _returns_unloadable(flag):
+    Path(flag).write_text("effect", "utf-8")
+    return _Unloadable()
+
+
+class SecondReviewTests(Base):
+    def test_an_isolated_result_that_cannot_come_back_is_unknown(self):
+        for fn in (_returns_a_lock, _returns_unloadable):
+            path = self.path.with_name(fn.__name__ + ".jsonl")
+            led = SideEffectLedger(path)
+            reg = ToolRegistry(allow_mutating=True, ledger=led)
+            spec = ToolSpec("send", "d", {"type": "object", "properties": {"flag": {"type": "string"}}}, fn,
+                            readonly=False, kind="send", isolate=True, timeout=60)
+            reg.register(spec)
+            reg.call(spec, {"flag": str(path) + ".flag"}, 100)
+            self.assertEqual(len(led.unknown()), 1, fn.__name__)
+
+    def test_an_interrupt_while_recording_does_not_leave_the_call_running(self):
+        led = SideEffectLedger(self.path)
+        with mock.patch("lacore.sidefx.os.fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                led.begin("", "send", ARGS)
+        self.assertIsNotNone(led.begin("", "send", ARGS)[0])     # the tool never ran
+
+    def test_a_second_object_knows_an_outcome_that_could_not_be_written(self):
+        first = SideEffectLedger(self.path)
+        eid, _ = first.begin("", "send", ARGS)
+        with mock.patch.object(first, "_append", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                first.end(eid, "unknown")
+        self.assertEqual([e["id"] for e in SideEffectLedger(self.path).unknown()], [eid])
+
+    def test_accepting_damage_covers_only_the_lines_that_were_shown(self):
+        self.path.write_text("bad one\n", "utf-8")
+        led = SideEffectLedger(self.path)
+        shown = led.damaged()
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write("bad two\n")
+        led.accept_damage("seen", shown)
+        self.assertEqual(led.damaged(), [2])
 
 
 class RepeatStillAllowedTests(Base):
