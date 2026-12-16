@@ -135,7 +135,7 @@ class SideEffectLedger:
                 yield
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(name + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fd = os.open(os.path.realpath(self.path) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
             try:
                 deadline = time.monotonic() + LOCK_WAIT
                 while not _try_lock(fd):
@@ -151,7 +151,7 @@ class SideEffectLedger:
                 os.close(fd)
 
     def _marker(self, proc: str) -> str:
-        return f"{_name(self.path)}.{proc}.alive"
+        return f"{os.path.realpath(self.path)}.{proc}.alive"
 
     def _call_over(self, entry_id: str) -> None:
         """Let go of the marker once nothing runs under it (under the thread lock)."""

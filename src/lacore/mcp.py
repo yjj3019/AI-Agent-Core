@@ -100,6 +100,9 @@ class HttpTransport:
             # the server already did the work, so it is "unknown" like a timeout.
             before_send = isinstance(why, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError))
             raise MCPError(f"connection failed: {why}", outcome_unknown=not before_send) from None
+        except http.client.HTTPException as e:       # an answer that cannot be parsed: the request had left
+            raise MCPError(f"connection failed: {type(e).__name__}",
+                           outcome_unknown=not isinstance(e, http.client.InvalidURL)) from None
 
     def request(self, rid: int, method: str, params: dict | None) -> Any:
         with self._open({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}) as r:
@@ -113,16 +116,16 @@ class HttpTransport:
                 else:
                     body = r.read(MAX_MCP_BODY + 1)
                     if len(body) > MAX_MCP_BODY:
-                        raise MCPError(f"response larger than {MAX_MCP_BODY} bytes")
+                        raise MCPError(f"response larger than {MAX_MCP_BODY} bytes", outcome_unknown=True)
                     msg = json.loads(body.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 raise MCPError("invalid JSON response", outcome_unknown=True) from None
             except (OSError, http.client.HTTPException) as e:      # timeouts / resets / short reads mid-body
                 raise MCPError(f"connection lost while reading response: {type(e).__name__}", outcome_unknown=True) from None
         if not isinstance(msg, dict):
-            raise MCPError("response is not a JSON-RPC object")
+            raise MCPError("response is not a JSON-RPC object", outcome_unknown=True)
         if "id" in msg and msg.get("id") != rid:             # another request's answer must not be taken as ours
-            raise MCPError("response id does not match the request")
+            raise MCPError("response id does not match the request", outcome_unknown=True)
         return _result(msg)
 
     def notify(self, method: str, params: dict | None = None) -> None:
@@ -155,7 +158,7 @@ class HttpTransport:
                 break
             total += len(raw)
             if total > MAX_MCP_BODY:
-                raise MCPError(f"event stream larger than {MAX_MCP_BODY} bytes")
+                raise MCPError(f"event stream larger than {MAX_MCP_BODY} bytes", outcome_unknown=True)
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("data:"):
                 v = line[5:]
@@ -169,7 +172,7 @@ class HttpTransport:
             msg = event()
             if msg is not None:
                 return msg
-        raise MCPError("event stream ended without a response")
+        raise MCPError("event stream ended without a response", outcome_unknown=True)
 
     def reset_session(self) -> None:
         self.session_id = None
@@ -391,7 +394,7 @@ class MCPClient:
         """Returns (text, is_error)."""
         res = self._rpc("tools/call", {"name": tool, "arguments": arguments}) or {}
         if not isinstance(res, dict):
-            raise MCPError("tools/call result is not an object")
+            raise MCPError("tools/call result is not an object", outcome_unknown=True)
         parts = []
         content = res.get("content")
         for c in content if isinstance(content, list) else []:

@@ -64,10 +64,10 @@ def _may_have_happened(e: BaseException) -> bool:
         return False
     if isinstance(e, urllib.error.URLError) and isinstance(e.reason, BaseException):
         e = e.reason
-    if isinstance(e, ConnectionRefusedError):
+    if isinstance(e, (ConnectionRefusedError, http.client.InvalidURL)):
         return False
-    return isinstance(e, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, http.client.IncompleteRead,
-                          http.client.BadStatusLine, ssl.SSLEOFError))
+    return isinstance(e, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, http.client.HTTPException,
+                          ssl.SSLEOFError))
 
 
 class ToolRegistry:

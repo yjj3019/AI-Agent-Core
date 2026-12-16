@@ -1,11 +1,15 @@
+import http.client
+import io
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from lacore.mcp import HttpTransport, MCPError
 from lacore.sidefx import SideEffectLedger
-from lacore.tools import ToolRegistry, ToolSpec
+from lacore.tools import ToolRegistry, ToolSpec, _may_have_happened
 
 SCHEMA = {"type": "object", "properties": {}}
 
@@ -55,6 +59,42 @@ class LedgerLowFindings(unittest.TestCase):
                 again = first.begin("", "send", {})[0]
                 self.assertIsNotNone(again)
                 first.end(again, "done")
+
+    @unittest.skipUnless(os.name == "nt", "per-directory case sensitivity is a Windows setting")
+    def test_a_ledger_in_a_case_sensitive_directory_works(self):
+        d = self.path.parent / "Case"
+        d.mkdir()
+        done = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(d), "enable"], capture_output=True)
+        if done.returncode:
+            self.skipTest("cannot make a case-sensitive directory here")
+        sub = d / "Sub"
+        sub.mkdir()
+        led = SideEffectLedger(sub / "ledger.jsonl")
+        eid, why = led.begin("", "send", {})
+        self.assertIsNotNone(eid, why)
+        led.end(eid, "done")
+
+    def test_an_answer_that_arrived_broken_leaves_the_mcp_call_unknown(self):
+        sse = {"Content-Type": "text/event-stream"}
+        cases = {"no response in the stream": (sse, b""),
+                 "not an object": ({}, b"[1]"),
+                 "another id": ({}, b'{"id": 99, "result": {}}')}
+        for what, (headers, body) in cases.items():
+            with self.subTest(what):
+                t = HttpTransport("http://127.0.0.1:1/mcp")
+                reply = io.BytesIO(body)
+                reply.headers = headers
+                with mock.patch.object(t._opener, "open", return_value=reply), self.assertRaises(MCPError) as got:
+                    t.request(1, "tools/call", {})
+                self.assertTrue(_may_have_happened(got.exception))
+        for e in (http.client.LineTooLong("header line"), http.client.UnknownProtocol("HTTP/9")):
+            with self.subTest(type(e).__name__):
+                t = HttpTransport("http://127.0.0.1:1/mcp")
+                with mock.patch.object(t._opener, "open", side_effect=e), self.assertRaises(MCPError) as got:
+                    t.request(1, "tools/call", {})
+                self.assertTrue(_may_have_happened(got.exception))
+                self.assertTrue(_may_have_happened(e))
+        self.assertFalse(_may_have_happened(http.client.InvalidURL("bad")))     # refused before anything was sent
 
 
 if __name__ == "__main__":
