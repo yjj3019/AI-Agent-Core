@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import ssl
 import subprocess
 import threading
 import time
@@ -65,7 +66,8 @@ def _may_have_happened(e: BaseException) -> bool:
         e = e.reason
     if isinstance(e, ConnectionRefusedError):
         return False
-    return isinstance(e, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, http.client.IncompleteRead))
+    return isinstance(e, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, http.client.IncompleteRead,
+                          http.client.BadStatusLine, ssl.SSLEOFError))
 
 
 class ToolRegistry:

@@ -1,10 +1,13 @@
 import http.client
+import os
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import urllib.error
+from unittest import mock
 from pathlib import Path
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -127,7 +130,7 @@ class ConnectionErrorTests(Base):
 
     def test_errors_after_which_the_request_may_have_arrived_are_unknown(self):
         for e in (ConnectionResetError(), ConnectionAbortedError(), BrokenPipeError(), http.client.RemoteDisconnected(),
-                  http.client.IncompleteRead(b""), subprocess.TimeoutExpired("x", 1),
+                  http.client.IncompleteRead(b""), ssl.SSLEOFError(), http.client.BadStatusLine("x"), subprocess.TimeoutExpired("x", 1),
                   urllib.error.URLError(TimeoutError()), urllib.error.URLError(ConnectionResetError())):
             self.assertEqual(self.outcome(e), "unknown", repr(e))
         self.assertEqual(self.outcome(None, isolate=True), "unknown")
@@ -137,6 +140,24 @@ class ConnectionErrorTests(Base):
                   urllib.error.URLError(OSError("name not known")), urllib.error.HTTPError("u", 400, "no", {}, None),
                   ValueError("bad")):
             self.assertEqual(self.outcome(e), "failed", repr(e))
+
+
+class FinalReviewTests(Base):
+    def test_an_interrupt_while_ending_does_not_leave_the_call_running(self):
+        led = SideEffectLedger(self.path)
+        eid, _ = led.begin("", "send", ARGS)
+        with mock.patch.object(led, "_append", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                led.end(eid, "unknown")
+        self.assertEqual([e["id"] for e in led.unknown()], [eid])
+
+    @unittest.skipUnless(os.name == "nt", "paths differ only in case")
+    def test_the_same_file_under_another_spelling_works(self):
+        first = SideEffectLedger(self.path)
+        first.begin("", "send", ARGS)
+        second = SideEffectLedger(str(self.path).upper())
+        self.assertIsNotNone(second.begin("", "other", {})[0])
+        self.assertIsNone(second.begin("", "send", ARGS)[0])
 
 
 class ProcessTreeTests(Base):

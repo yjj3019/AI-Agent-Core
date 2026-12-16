@@ -1,9 +1,9 @@
 """Side-effect ledger: never run a possibly-already-done write twice.
 
 A tool that changes the outside world (send, write, delete, pay ...) is recorded as IN_FLIGHT *before* it is
-called and as DONE or FAILED after. If the process dies, or the tool raises TimeoutError or an error marked
-outcome_unknown (any other exception counts as FAILED, so a tool that loses its connection must mark it) while the
-request may already have reached the other side, the entry is UNKNOWN. While an UNKNOWN entry exists, the same
+called and as DONE or FAILED after. If the process dies, or the tool raises while the request may already have
+reached the other side (a timeout, a broken connection, or an error marked outcome_unknown: see
+tools._may_have_happened; any other exception counts as FAILED), the entry is UNKNOWN. While an UNKNOWN entry exists, the same
 call (same tool, same arguments) is refused until a person reconciles it ("it happened" / "it did not").
 Reads are never recorded. The model cannot clear an entry: only `reconcile()` can, and that is host code.
 
@@ -97,6 +97,10 @@ def _running(marker: str) -> bool:
     return not free
 
 
+def _name(path) -> str:
+    return os.path.normcase(os.path.realpath(path))    # one key for every spelling of the same file
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
 
@@ -119,13 +123,13 @@ class SideEffectLedger:
         self._lock = _lock_for(self.path)
         self._proc = _PROC                            # tells this process's in-flight entries from an older one's
         self._cached_bad: list[int] = []               # damaged lines of the cached parse
-        self._lost = _LOST.setdefault(os.path.abspath(self.path), {})   # entry id -> real outcome
+        self._lost = _LOST.setdefault(_name(self.path), {})   # entry id -> real outcome
 
     # -- storage ------------------------------------------------------------
     @contextlib.contextmanager
     def _exclusive(self):
         """One writer at a time, across threads, ledger objects and processes."""
-        name = os.path.abspath(self.path)
+        name = _name(self.path)
         with self._lock:
             if name in _DEPTH:
                 yield
@@ -147,7 +151,7 @@ class SideEffectLedger:
                 os.close(fd)
 
     def _marker(self, proc: str) -> str:
-        return f"{os.path.abspath(self.path)}.{proc}.alive"
+        return f"{_name(self.path)}.{proc}.alive"
 
     def _call_over(self, entry_id: str) -> None:
         """Let go of the marker once nothing runs under it (under the thread lock)."""
@@ -286,7 +290,7 @@ class SideEffectLedger:
             try:
                 with self._exclusive():
                     self._append({"id": entry_id, "state": outcome, "t_end": time.time()})
-            except OSError:
+            except BaseException:                     # an interrupt too: the call is over either way
                 self._lost[entry_id] = outcome        # this process still knows; a later one reads "unknown"
                 raise
             finally:
