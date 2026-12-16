@@ -33,8 +33,8 @@ class ConsoleLedgerTests(unittest.TestCase):
 
     def test_writes_are_recorded_beside_the_settings_file(self):
         app, d = self.app()
-        self.assertEqual(app.registry.ledger.path, d / "ledger.jsonl")
-        self.assertEqual(app.gate.audit_path, str(d / "audit.jsonl"))
+        self.assertEqual(app.registry.ledger.path, d / "settings.ledger.jsonl")
+        self.assertEqual(app.gate.audit_path, str(d / "settings.audit.jsonl"))
 
     def test_a_person_can_see_and_resolve_unknown_entries_and_damage(self):
         app, d = self.app()
@@ -45,11 +45,20 @@ class ConsoleLedgerTests(unittest.TestCase):
             app.ledger_resolve({"id": eid, "happened": "no"})          # only a real true / false
         app.ledger_resolve({"id": eid, "happened": False})
         self.assertEqual(app.ledger_view()["unknown"], [])
-        with open(d / "ledger.jsonl", "a", encoding="utf-8") as f:
+        with open(d / "settings.ledger.jsonl", "a", encoding="utf-8") as f:
             f.write("garbage\n")
         self.assertEqual(len(app.ledger_view()["damaged"]), 1)
-        app.ledger_resolve({"accept_damage": True})
+        with self.assertRaises(ValueError):
+            app.ledger_resolve({"accept_damage": True})              # which lines the person saw is required
+        app.ledger_resolve({"accept_damage": True, "lines": app.ledger_view()["damaged"]})
         self.assertEqual(app.ledger_view()["damaged"], [])
+
+    def test_an_unreadable_timestamp_does_not_break_the_view(self):
+        app, d = self.app()
+        for n, t in enumerate(('"abc"', "1e20")):
+            with open(d / "settings.ledger.jsonl", "a", encoding="utf-8") as f:
+                f.write('{"id": "i%d", "key": "k%d", "tool": "send", "state": "unknown", "t": %s}\n' % (n, n, t))
+        self.assertEqual([e["ts"] for e in app.ledger_view()["unknown"]], ["?", "?"])
 
     def test_memory_only_console_has_no_ledger_and_says_so(self):
         app = App()

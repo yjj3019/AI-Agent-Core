@@ -97,6 +97,13 @@ def _trace(messages: list[dict], start: int) -> list[dict]:
     return out
 
 
+def _when(t) -> str:
+    try:
+        return time.strftime("%m-%d %H:%M:%S", time.localtime(t))
+    except (TypeError, ValueError, OverflowError, OSError):   # a hand-edited record must not hide the whole list
+        return "?"
+
+
 class App(ConfigMixin):
     def __init__(self, base_url: str = "", api_key_env: str = "", ca_file: str = "", settings_path=None):
         """settings_path: where the page's settings are kept; None keeps them in memory only."""
@@ -117,7 +124,8 @@ class App(ConfigMixin):
         self.client: ChatClient | None = None
         self._router: Router | None = None
         self.catalog = S.catalog(self.settings)
-        beside = self.settings_path.with_name if self.settings_path else None
+        p = self.settings_path                       # one ledger per settings file, so two set-ups do not share it
+        beside = (lambda name: p.with_name(f"{p.stem}.{name}")) if p else None
         self.ledger = SideEffectLedger(beside("ledger.jsonl")) if beside else None   # memory only: nothing to remember
         self.registry = ToolRegistry(allow_mutating=True, ledger=self.ledger)
         self.notes: list[str] = []
@@ -469,14 +477,17 @@ class App(ConfigMixin):
             return {"path": None, "unknown": [], "damaged": []}
         return {"path": str(self.ledger.path), "damaged": self.ledger.damaged(),
                 "unknown": [{"id": e["id"], "tool": e.get("tool"), "args": str(e.get("args", ""))[:200],
-                             "ts": time.strftime("%m-%d %H:%M:%S", time.localtime(e.get("t", 0)))}
+                             "ts": _when(e.get("t"))}
                             for e in self.ledger.unknown()]}
 
     def ledger_resolve(self, body: dict) -> dict:
         if self.ledger is None:
             raise ValueError("this console keeps no ledger (memory only)")
         if body.get("accept_damage") is True:
-            self.ledger.accept_damage("accepted in the console")
+            lines = body.get("lines")
+            if not isinstance(lines, list):
+                raise ValueError("send the line numbers that were shown")
+            self.ledger.accept_damage("accepted in the console", lines)
         elif isinstance(body.get("happened"), bool):
             self.ledger.reconcile(str(body.get("id") or ""), body["happened"], "resolved in the console")
         else:
