@@ -275,6 +275,7 @@ def _isolated_child(conn, fn, args) -> None:
             with contextlib.suppress(OSError):
                 os.setsid()                           # a group of its own, so it can be stopped with its children
         conn.recv()                                   # not before the parent can reach whatever this starts
+        conn.send(("started",))                       # sent before the call: without it the tool was never called
         result = fn(**args)
         try:
             conn.send(("ok", result))
@@ -303,13 +304,21 @@ def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
         tree = _ProcessTree(proc.pid)
         with contextlib.suppress(OSError):
             parent.send("go")
-        if not parent.poll(limit):
-            raise TimeoutError(f"{spec.name} did not finish within {limit:g}s and was stopped (its process was killed)")
-        try:
-            msg = parent.recv()
-            answered = True
-        except Exception:                            # EOF: it died; anything else: the answer cannot be read
-            raise _unsure(RuntimeError(f"{spec.name}: the isolated process gave no readable answer")) from None
+        deadline = None if limit is None else time.monotonic() + limit
+        started = False
+        while True:
+            try:                                     # poll too: on Windows it raises on a pipe the child has closed
+                msg = parent.recv() if parent.poll(None if deadline is None else max(0.0, deadline - time.monotonic())) else None
+            except Exception as e:                   # EOF: it died; anything else: the answer cannot be read
+                if not started and isinstance(e, (EOFError, ConnectionError)):
+                    raise RuntimeError(f"{spec.name}: the isolated process stopped before the tool was called") from None
+                raise _unsure(RuntimeError(f"{spec.name}: the isolated process gave no readable answer")) from None
+            if msg is None:
+                raise TimeoutError(f"{spec.name} did not finish within {limit:g}s and was stopped (its process was killed)")
+            if msg[0] != "started":
+                break
+            started = True
+        answered = True
     finally:
         if tree and not answered and proc.is_alive():     # stopped by us: timeout or interrupt
             tree.kill()

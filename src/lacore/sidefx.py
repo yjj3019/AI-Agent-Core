@@ -242,6 +242,8 @@ class SideEffectLedger:
                 if sig is not None:
                     self._cache, self._cached_bad = (sig, {k: dict(v) for k, v in out.items()}), list(bad)
         for eid, r in out.items():
+            if eid in self._lost and "t_reconciled" in r:     # a person decided since, maybe in another process
+                del self._lost[eid]
             if eid in self._lost:
                 r["state"] = self._lost[eid]
             elif r.get("state") == IN_FLIGHT and r.get("proc") != self._proc and not (
