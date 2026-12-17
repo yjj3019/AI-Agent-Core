@@ -95,6 +95,41 @@ class Resume(Base):
         self.assertEqual(self.writes, ["disk is 41%"])               # and the write was not done a second time
         self.assertIn(NOTES["restart"], str(sent_to_model[-1].get("content")))
 
+    def test_the_report_after_a_crash_still_says_something_was_changed(self):
+        self.crash_after_the_write()                                  # the write was done in the cut-short first turn
+        agent2, gw2 = self.restarted(Model([lambda m: reply("the note is there")], [verdict("done", "shown")]))
+        self.assertEqual(gw2.tick(), ["started"])
+        self.assertTrue(self.last().startswith("[완료]"), self.last())
+        self.assertIn("변경 작업 실행됨", self.last())                   # the flag came back with the checkpoint, not as False
+
+    def test_the_turn_that_runs_an_approved_write_is_checkpointed_too(self):
+        approvals = []
+        reg = ToolRegistry(allow_mutating=True)
+        reg.register(ToolSpec("write_note", "Write a note.", {"type": "object", "properties": {"text": {"type": "string"}}},
+                              lambda text="": (self.writes.append(text), f"wrote {text}")[1], readonly=False, kind="write"))
+        step = []
+
+        def ask(messages):
+            self.seen.append([dict(m) for m in messages])
+            if messages[-1].get("role") == "tool":
+                raise Crash()                                          # dies right after the approved write ran
+            return reply(None, [call("write_note", text="approved text")], "tool_calls")
+        m = Model([ask], [verdict("done", "x")])
+        agent, gw = self.build(m, registry=reg, gate=PolicyGate(approver=lambda s, a: "pending"), checkpoint=CheckpointStore(self.db))
+        gw.handle(dm("write it"))
+        self.assertIn("/approve", self.last())
+        with self.assertRaises(Crash):
+            gw.handle(dm("/approve"))
+        self.assertEqual(self.writes, ["approved text"])
+        store = CheckpointStore(self.db)
+        tid = agent.store.all()[0]["id"]
+        rows = [r for r in store.runs() if r.startswith(f"task:{tid}:")]
+        self.assertEqual(len(rows), 2, rows)                           # the turn that asked and the turn that ran the write
+        last = store.latest(sorted(rows)[-1])
+        self.assertFalse(last["done"])
+        self.assertTrue(any(str(x.get("content")) == "wrote approved text" for x in last["state"]["messages"] if x.get("role") == "tool"))
+        self.assertTrue(last["state"]["mutated"])
+
     def statuses(self):
         from lacore.taskbot import TaskStore
         return [r["status"] for r in TaskStore(self.d.name).all()]
@@ -146,6 +181,26 @@ class Resume(Base):
         self.assertIn("wrote first", texts)
         self.assertIn("wrote second", texts)                         # the second round's result was not lost
         self.assertEqual(self.writes, ["first", "second"])
+
+    def test_a_change_made_only_in_the_cut_short_later_round_is_still_reported(self):
+        steps = []
+
+        def work(messages):
+            steps.append(len(steps))
+            if len(steps) == 1:
+                return reply("round one: nothing changed yet")        # the saved round changed nothing
+            if len(steps) == 2:
+                return reply(None, [call("write_note", text="late")], "tool_calls")
+            raise Crash()
+        m = Model([work], [verdict("continue", "write it now"), verdict("done", "x")])
+        agent, gw = self.agent(m, self.registry(), max_turns=1, max_rounds=3)
+        with self.assertRaises(Crash):
+            gw.handle(dm("write the note"))
+        self.assertEqual(self.writes, ["late"])
+        self.assertFalse(agent.store.all()[0]["outcome"]["mutated"])
+        agent2, gw2 = self.restarted(Model([lambda m_: reply("the note is written")], [verdict("done", "result in history")]))
+        self.assertEqual(gw2.tick(), ["started"])
+        self.assertIn("변경 작업 실행됨", self.last())
 
     def test_a_round_that_ended_normally_is_not_replaced_by_an_old_checkpoint(self):
         m = Model(["waiting for the nightly job"], [verdict("wait", "later", wait=600)])

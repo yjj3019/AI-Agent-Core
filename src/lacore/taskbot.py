@@ -263,7 +263,7 @@ class TaskAgent:
         for rec in self.store.all():
             parked = rec.get("status") in ("waiting", "retry") and rec.get("next_at") is not None
             by_job = bool(parked and rec["status"] == "waiting" and self.jobs is not None
-                          and self.jobs.pop_finished(rec["key"]))          # a job of this task ended: no need to wait on
+                          and self.jobs.pop_finished(rec["id"]))           # a job of this task ended: no need to wait on
             if parked and (rec["next_at"] <= now or by_job):
                 if by_job:
                     rec["note"] = "job"
@@ -318,16 +318,17 @@ class TaskAgent:
                 system = rec.get("system", self.system)
                 cut = self._interrupted(rec, 0)             # ...but keep what the cut-short first turn already did
                 if cut is not None:
-                    msgs, n = cut
+                    msgs, n, did = cut
                     return self._run(rec, lambda goals, lim: goals.run(
                         contract, system, session_id=f"task:{rec['id']}", cancel=cancel, limits=lim, history=msgs,
-                        note=NOTES["restart"], runs=n), cancel)
+                        note=NOTES["restart"], runs=n, mutated=did), cancel)
                 return self._run(rec, lambda goals, lim: goals.run(contract, system, session_id=f"task:{rec['id']}",
                                                                    cancel=cancel, limits=lim), cancel)
             outcome = GoalOutcome.load(rec["outcome"])
             cut = self._interrupted(rec, int(outcome.state.get("runs", 0)))
             if cut is not None:                             # a turn after the saved round was cut short: continue from it
-                outcome.state["messages"], outcome.state["runs"] = cut
+                outcome.state["messages"], outcome.state["runs"] = cut[0], cut[1]
+                outcome.state["mutated"] = bool(outcome.state.get("mutated")) or cut[2]     # the cut turn may have changed something
             note = NOTES.get(rec.get("note") or "", NOTES["wait"] if rec["status"] == "waiting" else NOTES["retry"])
             return self._run(rec, lambda goals, lim: goals.continue_(outcome, note, cancel=cancel, limits=lim), cancel)
         if rec is not None and rec["status"] == "needs_approval":
@@ -365,8 +366,8 @@ class TaskAgent:
         block = f"{CARRY_HEADER}\n<earlier_task>\n{safe}\n</earlier_task>"
         return f"{self.system}\n\n{block}" if self.system else block
 
-    def _interrupted(self, rec: dict, saved_runs: int) -> tuple[list[dict], int] | None:
-        """(messages, turn number) of the newest checkpointed turn of this task that started after the saved round, with
+    def _interrupted(self, rec: dict, saved_runs: int) -> tuple[list[dict], int, bool] | None:
+        """(messages, turn number, whether it changed anything) of the newest checkpointed turn of this task that started after the saved round, with
         calls that have no result filled in as "may have been applied"; None when there is none or the store cannot be
         read (the task then continues from its saved state, as it always did)."""
         if self.checkpoint is None:
@@ -384,7 +385,7 @@ class TaskAgent:
             if not isinstance(msgs, list) or not msgs:
                 return None
             from .resume import repair_history
-            return repair_history(msgs, "interrupted")[0], best[0]
+            return repair_history(msgs, "interrupted")[0], best[0], bool(row["state"].get("mutated"))
         except Exception:
             return None
 
@@ -491,7 +492,7 @@ class TaskAgent:
         extra = []
         if self.jobs is not None:                            # job tools bound to this task: it sees only its own jobs
             from .jobs import job_tools
-            extra += job_tools(self.jobs, rec["key"])
+            extra += job_tools(self.jobs, rec["id"])
         if self.skills is not None and "load_skill" not in self.goals.registry.names():
             def opened(name: str, task=rec["id"]) -> None:
                 with self._lock:

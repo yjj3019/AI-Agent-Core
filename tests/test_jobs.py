@@ -1,5 +1,6 @@
 """Background jobs (lacore.jobs): real short processes, a restarted manager, and a waiting task woken by a job."""
 import os
+import subprocess
 import re
 import shutil
 import sys
@@ -177,6 +178,25 @@ class Restart(JobBase):
         self.assertEqual((rec["status"], rec["exit_code"]), ("done", 0))
         self.assertIn("released", second.output(jid))
 
+    def test_a_job_started_by_a_host_process_that_has_exited_is_followed_by_a_new_one(self):
+        src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        host = os.path.join(self.d, "host.py")
+        with open(host, "w") as f:
+            f.write("import re, sys\nfrom lacore.commands import CommandPolicy, CommandRule\nfrom lacore.jobs import JobManager\n"
+                    "py, hold, flag, d = sys.argv[1:5]\n"
+                    "jm = JobManager(d, CommandPolicy([CommandRule(py, (re.escape(hold), re.escape(flag)), readonly=True)]))\n"
+                    "print(jm.start([py, hold, flag], 'k'))\n")
+        env = {**os.environ, "PYTHONPATH": os.path.join(src, "src")}
+        done = subprocess.run([PY, host, PY, self.scripts["hold"], self.flag(), self.d], capture_output=True, text=True,
+                              env=env, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        jid = done.stdout.strip()
+        second = self.manager()                                            # a different process, the first host is gone
+        self.assertEqual(second.status(jid)["status"], "running")          # the job outlived the process that started it
+        open(self.flag(), "w").close()
+        rec = wait_for(lambda: (r := second.status(jid))["status"] != "running" and r)
+        self.assertEqual((rec["status"], rec["exit_code"]), ("done", 0))
+
     def test_a_job_that_vanished_without_an_exit_code_is_lost_and_never_rerun(self):
         first = self.manager()
         jid = first.start([PY, self.scripts["long"]], "k")
@@ -278,21 +298,58 @@ class WakesTheTask(Base):
         ok = JobManager(d, CommandPolicy([CommandRule(PY, (r"x",), readonly=True)]))
         self.build(Model(["x"], []), jobs=ok)                               # read-only commands need nothing special
 
-    def test_a_job_the_task_already_read_does_not_wake_a_later_wait(self):
+    def test_a_job_of_an_earlier_task_does_not_wake_a_later_one_in_the_same_chat(self):
         d = tempfile.mkdtemp(prefix="lacore-jobtask-")
         self.addCleanup(shutil.rmtree, d, True)
         script = os.path.join(d, "ok.py")
         with open(script, "w") as f:
             f.write("print('ok')\n")
         jm = JobManager(d, CommandPolicy([CommandRule(PY, (re.escape(script),), readonly=False)]))
-        jid = jm.start([PY, script], "telegram:dm:100")
+        jid = jm.start([PY, script], "1000-oldtask")                       # started by a task that has since ended, never read
         wait_for(lambda: jm.status(jid)["status"] != "running")
-        jm.status(jid, "telegram:dm:100", mark_seen=True)
         m = Model(["waiting"], [verdict("wait", "something else", wait=3600)])
         agent, gw = self.build(m, registry=ToolRegistry(allow_mutating=True), jobs=jm)
         gw.handle(dm("wait for it"))
         self.assertEqual(agent.store.all()[0]["status"], "waiting")
+        self.assertEqual(gw.tick(), [])                                    # the old job is not this task's
+        self.assertEqual([r["id"] for r in jm.pop_finished("1000-oldtask")], [jid])     # and is still there for its own task
+
+    def test_a_job_read_by_its_task_does_not_wake_a_later_wait(self):
+        d = tempfile.mkdtemp(prefix="lacore-jobtask-")
+        self.addCleanup(shutil.rmtree, d, True)
+        script = os.path.join(d, "ok.py")
+        with open(script, "w") as f:
+            f.write("print('ok')\n")
+        jm = JobManager(d, CommandPolicy([CommandRule(PY, (re.escape(script),), readonly=False)]))
+        m = Model(["waiting"], [verdict("wait", "something else", wait=3600)])
+        agent, gw = self.build(m, registry=ToolRegistry(allow_mutating=True), jobs=jm)
+        gw.handle(dm("wait for it"))
+        tid = agent.store.all()[0]["id"]
+        jid = jm.start([PY, script], tid)
+        wait_for(lambda: jm.status(jid)["status"] != "running")
+        jm.status(jid, tid, mark_seen=True)
         self.assertEqual(gw.tick(), [])
+
+    def test_a_job_does_not_wake_a_task_that_is_not_waiting(self):
+        d = tempfile.mkdtemp(prefix="lacore-jobtask-")
+        self.addCleanup(shutil.rmtree, d, True)
+        script = os.path.join(d, "ok.py")
+        with open(script, "w") as f:
+            f.write("print('ok')\n")
+        jm = JobManager(d, CommandPolicy([CommandRule(PY, (re.escape(script),), readonly=False)]))
+        m = Model([lambda msgs: reply("I need to know which host")], [verdict("blocked", "needs the user")])
+        agent, gw = self.build(m, registry=ToolRegistry(allow_mutating=True), jobs=jm)
+        gw.handle(dm("do it"))
+        rec = agent.store.all()[0]
+        self.assertEqual(rec["status"], "blocked")
+        jid = jm.start([PY, script], rec["id"])
+        wait_for(lambda: jm.status(jid)["status"] != "running")
+        self.assertEqual(gw.tick(), [])                                    # only a waiting task is woken by a job
+        self.assertEqual(agent.store.all()[0]["status"], "blocked")
+        rec = agent.store.all()[0]                                         # a task that is backing off after a model error
+        rec["status"], rec["next_at"] = "retry", agent.clock() + 3600
+        agent.store.save(rec)
+        self.assertEqual(gw.tick(), [])                                    # keeps its back-off: a job is no reason to hurry it
 
 
 if __name__ == "__main__":

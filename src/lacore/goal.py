@@ -510,15 +510,15 @@ class GoalLoop:
 
     def run(self, contract: Contract, system: str | None = None, session_id: str = "goal", cancel=None,
             limits: RunBudget | None = None, history: list[dict] | None = None, note: str = "",
-            runs: int = 0) -> GoalOutcome:
-        """history / note / runs: start from the messages of an interrupted first turn (see TaskAgent), with `note` ahead
-        of the request and `runs` turns already counted so checkpoint ids do not repeat."""
+            runs: int = 0, mutated: bool = False) -> GoalOutcome:
+        """history / note / runs / mutated: start from the messages of an interrupted first turn (see TaskAgent), with `note` ahead
+        of the request, `runs` turns already counted so checkpoint ids do not repeat, and `mutated` if that turn changed something."""
         usage = {k: 0 for k in _ZERO}
         if self.extract_requirements and not contract.requirements:
             contract = self._split(contract, limits or RunBudget(max_calls=200), usage)
         state = {"contract": contract, "system": system, "session": session_id, "messages": list(history or []), "turns": 0,
                  "runs": int(runs),
-                 "mutated": False, "gate_fails": {}, "judge_bad": 0, "same": 0, "last": "", "history": [],
+                 "mutated": bool(mutated), "gate_fails": {}, "judge_bad": 0, "same": 0, "last": "", "history": [],
                  "usage": usage,
                  "next": (f"{note}\n\n" if note else "")
                          + f"Work towards this goal and report what you did and what proves it.\n\n{contract.text()}"}
@@ -560,7 +560,9 @@ class GoalLoop:
         for k in _ZERO:                              # resume() re-seeds the pending run's usage; do not count it twice
             state["usage"][k] -= ((outcome.pending.resume_state or {}).get("usage") or outcome.pending.usage).get(k, 0)
         limits = limits or RunBudget(max_calls=200)
-        r = self._loop().resume(outcome.pending, decisions, state["session"], cancel=cancel, limits=limits)
+        state["runs"] = int(state.get("runs", 0)) + 1
+        run_id = f"{self.run_prefix or state['session']}:{state['runs']}" if self.checkpoint is not None else None
+        r = self._loop().resume(outcome.pending, decisions, state["session"], cancel=cancel, limits=limits, run_id=run_id)
         return self._drive(state, cancel, limits, first=r)
 
     @staticmethod

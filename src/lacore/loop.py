@@ -463,8 +463,9 @@ class AgentLoop:
 
     def resume(self, result: RunResult, decisions: dict[str, str], session_id: str | None = None,
                cancel=None, limits: RunBudget | None = None,
-               on_delta: Callable[[str], None] | None = None, note: str | None = None) -> RunResult:
-        """Continue a run that stopped with `needs_approval`. decisions: call_id -> once|session|deny
+               on_delta: Callable[[str], None] | None = None, note: str | None = None,
+               run_id: str | None = None) -> RunResult:
+        """Continue a run that stopped with `needs_approval`. run_id: with a checkpoint store, the continuation is saved under this id. decisions: call_id -> once|session|deny
         (missing ids are denied). Single use; bound to the original session (a different `session_id`
         is refused); the saved calls must match their signature."""
         rs = result.resume_state
@@ -494,13 +495,19 @@ class AgentLoop:
                   on_delta or self.on_delta, usage={**_NEW_USAGE(), **rs["usage"]}, it=int(rs["iterations"]),
                   mutated=bool(rs["mutated"]))
         st.note = note
+        st.run_id = run_id if self.checkpoint is not None else None
         if st.cancel.is_set():                      # cancelled while waiting for the human: run nothing
             return self._done(st, "", "cancelled")
         outcome = self._exec_batch(rs["calls"], rs["content"], rs["from_text"], st, decisions,
                                    set(rs["pending_ids"]), set(rs["pre_ok"]), rs["pending_targets"])
-        if outcome is not None:                     # approvals asked again for a *new* pending call
-            return outcome
-        return self._drive(st)
+        if outcome is None:
+            self._save_checkpoint(st)               # the approved calls ran: a crash from here keeps their results
+        res = outcome if outcome is not None else self._drive(st)      # a *new* pending call returns its outcome as is
+        try:
+            self._save_checkpoint(st, done=True, stop=res.stop_reason)
+        except Exception:
+            pass
+        return res
 
     def resume_from_state(self, state: dict, decisions: dict[str, str], session_id: str | None = None, **kw) -> RunResult:
         try:
