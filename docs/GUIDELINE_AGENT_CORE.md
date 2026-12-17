@@ -78,6 +78,7 @@
 | 메모·스킬 학습·사후 검토 | `learn.py` (`Notes`, `SkillStore`, `Reviewer`) | 옵트인으로 연결: `TaskAgent(skills=SkillStore, reviewer=Reviewer)` — 새 작업의 시스템 글에 스킬 색인, `load_skill` 점수 기록, 끝난 작업의 사후 검토는 백그라운드 한 번에 하나, 제안은 사람 승인 대기(`allow_auto=False`) |
 | 위임·팀 | `delegate.py`, `team.py` | **연결 안 됨** |
 | 일정·감시·제안 | `proactive.py`, `automation.py` | **연결 안 됨**(게이트웨이와 분리) |
+| 외부 도구 호출 보호(캐시·요청 합치기·차단기) | `toolguard.py` (`guard`, `ToolBlocked`) | 옵트인: 읽기 도구에만, `kbfinder_tools(guarded=)`·MCP `guard` 설정 |
 | 사람에게 묻는 도구, 승인 보조 판정 | `assist.py` (`ask_tool`, `smart_approver`) | 연결 안 됨(차단은 `[확인 필요]`로 대신) |
 | 명령 허용 목록(`run_command_read` 읽기 전용 / `run_command` 승인 필요) | `commands.py` (`CommandPolicy`, `command_tools`) | 레지스트리로 연결(옵트인) |
 | 장기 실행 작업(`job_start`·`job_status`·`job_output`·`job_cancel`) | `jobs.py` (`JobManager`, `job_tools`) | `TaskAgent(jobs=)`, 끝난 작업이 대기 중인 작업을 깨움 |
@@ -183,7 +184,7 @@ python3 -m lacore.bench --cases tasks.jsonl --runner loop,task --repeats 3 \
 | P0 | 실제 Telegram·모델 서버로 예제 실행 | 작업 1건이 `[완료]`까지 가고 작업 파일·감사 기록 확인 |
 | 완료 | 실행 중 지시 추가(steer) (G4) | 실행 중 메시지가 다음 모델 요청에 들어가는 테스트, 뮤테이션 통과 |
 | P1 | 요구사항별 충족 판정(질문을 요구 항목으로 나눠 항목마다 근거 확인, 빠진 항목은 추가 조회) | 한 항목이라도 근거가 없으면 `[완료]`가 나오지 않는 테스트 |
-| P1 | 외부 도구 호출 보호(짧은 캐시, 같은 요청 합치기, 연속 실패 시 잠시 차단) | 연속 실패 뒤 호출이 차단되고 시간이 지나면 한 번만 시험하는 테스트 |
+| 완료 | 외부 도구 호출 보호(짧은 캐시, 같은 요청 합치기, 연속 실패 시 잠시 차단, 자체 시간 제한) (G6; `toolguard.guard`, `kbfinder_tools(guarded=)`, MCP `ServerConfig.guard`; 읽기 도구만, 옵트인) | 연속 실패 뒤 호출이 차단되고 시간이 지나면 한 번만 시험하는 테스트, 뮤테이션 통과 |
 | 완료 | 명령 허용 목록(읽기 전용 명령, 고정 인자 형태) — 장기 실행 작업의 전제 (G1) | 목록 밖 명령·셸 문법이 거부되는 테스트, 뮤테이션 통과 |
 | P1 | 일정·웹훅으로 시작된 일을 작업 모드로 연결(`Automation` → `TaskAgent`, 결과는 채팅으로) | 예약 작업이 채팅 작업으로 기록·보고되는 테스트 |
 | 완료 | 라운드 중간 저장(G5; 응답 없는 호출은 "적용됐을 수 있음"으로 채워 재실행하지 않음) | 라운드 도중 종료 후 재개 시 도구 결과가 보존되는 테스트, 뮤테이션 통과 |
