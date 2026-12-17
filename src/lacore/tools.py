@@ -114,6 +114,7 @@ def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
+GATEWAY_UNKNOWN = (502, 503, 504)   # an intermediary answered, but the request may have reached the real server
 _CHANGES_STATE = {"write", "delete", "send", "pay", "publish", "share"}   # not "exec": a command can be read-only
 
 
@@ -123,7 +124,7 @@ def _may_have_happened(e: BaseException) -> bool:
     if getattr(e, "outcome_unknown", False) or not isinstance(e, Exception):
         return True
     if isinstance(e, urllib.error.HTTPError):
-        return False
+        return e.code in GATEWAY_UNKNOWN   # a gateway timed out waiting for the upstream: it may have acted
     if isinstance(e, urllib.error.URLError) and isinstance(e.reason, BaseException):
         e = e.reason
     if isinstance(e, (ConnectionRefusedError, http.client.InvalidURL)):

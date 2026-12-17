@@ -33,6 +33,7 @@ class KbFinderError(RuntimeError):
     def __init__(self, status: int, text: str):
         super().__init__(text)
         self.status = status
+        self.outcome_unknown = status in (502, 503, 504)   # a gateway answered; the service may have acted (sidefx)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

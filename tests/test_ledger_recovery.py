@@ -105,3 +105,42 @@ class LedgerLowFindings(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GatewayStatusIsUnknown(unittest.TestCase):
+    """502, 503 and 504 come from an intermediary: the request may have reached the real server (decision 2026-12-17)."""
+
+    def test_kbfinder_marks_the_gateway_statuses_unknown_and_only_those(self):
+        from lacore.kbfinder import KbFinderError
+        for code in (502, 503, 504):
+            self.assertTrue(KbFinderError(code, "x").outcome_unknown, code)
+        for code in (0, 400, 401, 404, 409, 429, 500):
+            self.assertFalse(KbFinderError(code, "x").outcome_unknown, code)
+
+    def test_mcp_http_status_over_a_real_connection(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from lacore.mcp import HttpTransport, MCPError
+        status = [503]
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(status[0])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            tr = HttpTransport(f"http://127.0.0.1:{srv.server_address[1]}/mcp", timeout=5)
+            for code, unknown in ((502, True), (503, True), (504, True), (500, False), (404, False), (401, False)):
+                status[0] = code
+                with self.assertRaises(MCPError) as cm:
+                    tr._open({"jsonrpc": "2.0", "id": 1, "method": "tools/call"})
+                self.assertEqual((code, cm.exception.outcome_unknown), (code, unknown))
+        finally:
+            srv.shutdown()
+            srv.server_close()

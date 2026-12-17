@@ -92,7 +92,7 @@ class HttpTransport:
                 e.close()
             if 300 <= e.code < 400:
                 raise MCPError(f"redirect refused (status {e.code})", e.code) from None
-            raise MCPError(f"HTTP {e.code}: {body}", e.code) from None
+            raise MCPError(f"HTTP {e.code}: {body}", e.code, outcome_unknown=e.code in (502, 503, 504)) from None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             why = getattr(e, "reason", e)
             # Only a failure that happened before any byte could have been sent is a definite "did not run"

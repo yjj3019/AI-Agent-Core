@@ -131,13 +131,15 @@ class ConnectionErrorTests(Base):
     def test_errors_after_which_the_request_may_have_arrived_are_unknown(self):
         for e in (ConnectionResetError(), ConnectionAbortedError(), BrokenPipeError(), http.client.RemoteDisconnected(),
                   http.client.IncompleteRead(b""), ssl.SSLEOFError(), http.client.BadStatusLine("x"), subprocess.TimeoutExpired("x", 1),
-                  urllib.error.URLError(TimeoutError()), urllib.error.URLError(ConnectionResetError())):
+                  urllib.error.URLError(TimeoutError()), urllib.error.URLError(ConnectionResetError()),
+                  *(urllib.error.HTTPError("u", c, "gateway", {}, None) for c in (502, 503, 504))):
             self.assertEqual(self.outcome(e), "unknown", repr(e))
         self.assertEqual(self.outcome(None, isolate=True), "unknown")
 
     def test_errors_where_nothing_was_sent_or_an_answer_came_stay_failures(self):
         for e in (ConnectionRefusedError(), urllib.error.URLError(ConnectionRefusedError()),
                   urllib.error.URLError(OSError("name not known")), urllib.error.HTTPError("u", 400, "no", {}, None),
+                  urllib.error.HTTPError("u", 404, "no", {}, None), urllib.error.HTTPError("u", 500, "no", {}, None),
                   ValueError("bad")):
             self.assertEqual(self.outcome(e), "failed", repr(e))
 
