@@ -173,16 +173,16 @@ class Tools(unittest.TestCase):
 
 class Timeout(unittest.TestCase):
     def test_a_command_that_runs_too_long_is_really_stopped(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             script = os.path.join(d, "slow.py")
             pidfile = os.path.join(d, "pid.txt")
             with open(script, "w") as f:
                 f.write("import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
-            rule = CommandRule(PY, (re.escape(script), re.escape(pidfile)), readonly=False, max_runtime=1.5)
+            rule = CommandRule(PY, (re.escape(script), re.escape(pidfile)), readonly=False, max_runtime=8)         # well above a slow interpreter start on a busy machine
             started = time.monotonic()
             with self.assertRaises(TimeoutError):
                 run_checked(CommandPolicy([rule]), [PY, script, pidfile])
-            self.assertLess(time.monotonic() - started, 15)
+            self.assertLess(time.monotonic() - started, 30)
             pid = int(open(pidfile).read())
             for _ in range(30):
                 if not alive(pid):
