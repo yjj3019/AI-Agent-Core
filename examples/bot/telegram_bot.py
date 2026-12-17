@@ -33,6 +33,9 @@ state = Path(os.environ.get("LACORE_BOT_DIR", ".lacore-bot"))
 key = os.environ["LACORE_STATE_KEY"].encode()
 client = ChatClient(os.environ["LLM_BASE_URL"], api_key=os.environ.get("LLM_API_KEY"),
                     ca_file=os.environ.get("LLM_CA_FILE"))
+# Optional background commands (off by default): list the exact programs and argument shapes you allow, e.g.
+#   policy = CommandPolicy([CommandRule("/usr/bin/systemctl", (r"status", r"[a-z0-9_.@-]+"))])
+#   jobs = JobManager("state", policy); TaskAgent(..., jobs=jobs)   # changing rules also need ToolRegistry(allow_mutating=True)
 registry = ToolRegistry(allow_mutating=bool(os.environ.get("LACORE_KBFINDER_WEB")))   # read-only unless web search (kind "send") is on
 if os.environ.get("LACORE_KBFINDER_URL"):          # internal knowledge base (KB Finder service API, read-only)
     for tool in kbfinder_tools(KbFinder(os.environ["LACORE_KBFINDER_URL"]), web=bool(os.environ.get("LACORE_KBFINDER_WEB"))):

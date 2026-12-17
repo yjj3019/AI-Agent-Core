@@ -58,6 +58,7 @@ NOTES = {
                "action, then continue.",
     "retry": "The model server was unreachable. Check the current state before repeating any action, then continue.",
     "wait": "The wait is over. Check whether what you were waiting for has finished, then continue.",
+    "job": "A background job of this task has ended. Read its status and output first, then continue.",
 }
 
 TEXTS = {
@@ -200,13 +201,16 @@ class TaskAgent:
     def __init__(self, goals: GoalLoop, directory, *, system: str | None = None, verification: str = DEFAULT_VERIFICATION,
                  constraints: Sequence[str] = (), max_rounds: int = 3, retry_delays: Sequence[float] = (60, 300, 900),
                  progress: bool = True, texts: dict | None = None, clock: Callable[[], float] = time.time,
-                 limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES):
+                 limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES, jobs=None):
         self.goals, self.store = goals, TaskStore(directory)
         self.system, self.verification, self.constraints = system, verification, tuple(constraints)
         self.max_rounds, self.retry_delays = max(1, int(max_rounds)), tuple(float(d) for d in retry_delays)
         self.progress, self.clock, self.limits = progress, clock, limits
         self.texts = {**TEXTS, **(texts or {})}
         self.carry_seconds, self.risk_rules = float(carry_seconds), tuple(risk_rules)
+        self.jobs = jobs                                       # opt-in jobs.JobManager: background commands that wake a waiting task
+        if jobs is not None and any(not r.readonly for r in jobs.policy.rules) and not goals.registry.allow_mutating:
+            raise ValueError("the job policy has commands that change things: build the ToolRegistry with allow_mutating=True")
         self.notify: Callable[[dict, str], None] | None = None     # set by Gateway (progress lines)
         self._routes: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -234,7 +238,12 @@ class TaskAgent:
         """Tasks whose wait or retry time has come, as the chat to wake. Each is handed out once."""
         now, out = self.clock(), []
         for rec in self.store.all():
-            if rec.get("status") in ("waiting", "retry") and rec.get("next_at") is not None and rec["next_at"] <= now:
+            parked = rec.get("status") in ("waiting", "retry") and rec.get("next_at") is not None
+            by_job = bool(parked and rec["status"] == "waiting" and self.jobs is not None
+                          and self.jobs.pop_finished(rec["key"]))          # a job of this task ended: no need to wait on
+            if parked and (rec["next_at"] <= now or by_job):
+                if by_job:
+                    rec["note"] = "job"
                 rec["next_at"] = None
                 self.store.save(rec)
                 c = rec["chat"]
@@ -362,6 +371,9 @@ class TaskAgent:
 
     def _goals_for(self, rec: dict) -> GoalLoop:
         goals = copy.copy(self.goals)                        # per-task progress callback; the shared loop is untouched
+        if self.jobs is not None:                            # job tools bound to this task: it sees only its own jobs
+            from .jobs import job_tools
+            goals.registry = self.goals.registry.derive(*job_tools(self.jobs, rec["key"]))
         chat = rec.get("chat") or {}
         if self.progress and self.notify is not None and chat:
             inner = self.goals.on_turn
