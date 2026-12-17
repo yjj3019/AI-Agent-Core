@@ -32,6 +32,13 @@ from .tools import ToolSpec, _default_empty
 
 CALLER_ERRORS = (TypeError, ValueError, KeyError, PermissionError)
 
+# Text the model reads when a guarded call is refused (the registry turns it into a failed result).
+REMEMBERED_FAILURE = "the same call failed a moment ago ({error}); not repeated yet"
+STILL_STUCK = "{name}: an earlier identical call is still stuck; not started again"
+BREAKER_OPEN = "{name} is temporarily blocked after {fails} failures in a row; retry in {seconds}s, or use another tool"
+BEING_TESTED = "{name} is being tested after repeated failures; try again shortly"
+ABANDONED = "{name} did not answer within {limit:g}s and was abandoned"
+
 
 class ToolBlocked(RuntimeError):
     """The call was not made: the tool is blocked after repeated failures, or the same call failed a moment ago."""
@@ -70,8 +77,7 @@ def guard(spec: ToolSpec, ttl: float = 600.0, fail_threshold: int = 3, open_seco
             cache.popitem(last=False)
 
     def blocked_msg() -> str:
-        return (f"{spec.name} is temporarily blocked after {st['fails']} failures in a row; retry in "
-                f"{max(1, math.ceil(st['open_until'] - clock()))}s, or use another tool")
+        return BREAKER_OPEN.format(name=spec.name, fails=st["fails"], seconds=max(1, math.ceil(st["open_until"] - clock())))
 
     def record_failure(key: str, err: BaseException, flight: _Flight, now: float) -> None:
         """Under `lock`. Counts a failure of the system itself and decides whether the breaker opens."""
@@ -125,7 +131,7 @@ def guard(spec: ToolSpec, ttl: float = 600.0, fail_threshold: int = 3, open_seco
                 st["hits"] += 1
                 cache.move_to_end(key)
                 if hit[1]:
-                    raise ToolBlocked(f"the same call failed a moment ago ({hit[2]}); not repeated yet")
+                    raise ToolBlocked(REMEMBERED_FAILURE.format(error=hit[2]))
                 return hit[2]
             if hit is not None:
                 del cache[key]
@@ -133,7 +139,7 @@ def guard(spec: ToolSpec, ttl: float = 600.0, fail_threshold: int = 3, open_seco
             joining = flight is not None
             if joining and flight.timed_out:
                 st["blocked"] += 1
-                raise ToolBlocked(f"{spec.name}: an earlier identical call is still stuck; not started again")
+                raise ToolBlocked(STILL_STUCK.format(name=spec.name))
             if not joining:
                 if st["open_until"] > now:
                     st["blocked"] += 1
@@ -142,7 +148,7 @@ def guard(spec: ToolSpec, ttl: float = 600.0, fail_threshold: int = 3, open_seco
                 if st["open_until"] > 0.0:            # the open time is over: exactly one call tests the system
                     if st["probing"]:
                         st["blocked"] += 1
-                        raise ToolBlocked(f"{spec.name} is being tested after repeated failures; try again shortly")
+                        raise ToolBlocked(BEING_TESTED.format(name=spec.name))
                     st["probing"] = probe = True
                 flight = flights[key] = _Flight(now)
                 flight.probe = probe
@@ -156,7 +162,7 @@ def guard(spec: ToolSpec, ttl: float = 600.0, fail_threshold: int = 3, open_seco
             with lock:
                 if not flight.event.is_set() and not flight.timed_out:
                     flight.timed_out = True
-                    err = TimeoutError(f"{spec.name} did not answer within {limit:g}s and was abandoned")
+                    err = TimeoutError(ABANDONED.format(name=spec.name, limit=limit))
                     record_failure(key, err, flight, clock())
                 elif flight.event.is_set():
                     pass

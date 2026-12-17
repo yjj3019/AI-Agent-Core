@@ -6,7 +6,7 @@ import unittest
 from _review_fakes import ROLES, Scripted, reply
 from lacore import PolicyGate, ToolRegistry
 from lacore.client import Router
-from lacore.goal import (EXTRACT_SYSTEM, JUDGE_REQUIREMENTS_ADDENDUM, JUDGE_SYSTEM, Contract, GoalLoop, GoalOutcome)
+from lacore.goal import (REQUIREMENTS_HEADER, REQUIREMENTS_UNMET, EXTRACT_SYSTEM, JUDGE_REQUIREMENTS_ADDENDUM, JUDGE_SYSTEM, Contract, GoalLoop, GoalOutcome)
 
 REQS = ("the disk usage of db02 is reported", "the backup job status of db02 is reported", "the report names the time of the check")
 
@@ -130,6 +130,15 @@ class WithoutRequirements(unittest.TestCase):
     def test_the_judge_system_text_is_unchanged(self):
         self.assertTrue(JUDGE_SYSTEM.startswith("You decide whether an agent has finished a user's goal."))
         self.assertNotIn("requirements", JUDGE_SYSTEM)
+
+
+class ShortTexts(unittest.TestCase):
+    """The two short texts the model reads are under the golden file's length floor, so they are pinned here."""
+
+    def test_the_short_model_texts_are_exactly_these(self):
+        self.assertEqual(REQUIREMENTS_HEADER, "Requirements (every one must be met):")
+        self.assertEqual(REQUIREMENTS_UNMET, "requirements not yet met: ")
+        self.assertIn(REQUIREMENTS_HEADER + "\n1. a", Contract(goal="g", requirements=("a",)).text())
 
 
 class Persistence(unittest.TestCase):

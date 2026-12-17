@@ -144,6 +144,13 @@ def run_checked(policy: CommandPolicy, argv, readonly: bool | None = None) -> st
     return f"exit code: {proc.returncode}\n{_squeeze(text)}".rstrip()
 
 
+RUN_READ_TEXT = ("Inspect the system with an allowed read-only command (status, list, show), given as an argument list; "
+                 "no shell, no pipes. Never changes anything. Programs: {programs}.")
+RUN_EXEC_TEXT = ("Make a change with an allowed command (restart, install, write), given as an argument list; no shell, "
+                 "no pipes. Needs a person's approval for every call, and a run that times out may already have had its "
+                 "effect. Programs: {programs}.")
+
+
 def command_tools(policy: CommandPolicy) -> list[ToolSpec]:
     """run_command_read (only if the policy has read-only rules) and run_command (only if it has other rules). The
     registry that holds run_command needs allow_mutating=True; PolicyGate then asks a person for every call."""
@@ -159,14 +166,11 @@ def command_tools(policy: CommandPolicy) -> list[ToolSpec]:
     def run_exec(argv):
         return run_checked(policy, argv, readonly=False)
     if any(r.readonly for r in policy.rules):
-        tools.append(ToolSpec("run_command_read", "Inspect the system with an allowed read-only command (status, list, show), "
-                              "given as an argument list; no shell, no pipes. Never changes anything. Programs: "
-                              + ", ".join(sorted({os.path.basename(r.program) for r in policy.rules if r.readonly}))
-                              + ".", schema, run_read, kind="read", timeout=top))
+        names = ", ".join(sorted({os.path.basename(r.program) for r in policy.rules if r.readonly}))
+        tools.append(ToolSpec("run_command_read", RUN_READ_TEXT.format(programs=names), schema, run_read, kind="read",
+                              timeout=top))
     if any(not r.readonly for r in policy.rules):
-        tools.append(ToolSpec("run_command", "Make a change with an allowed command (restart, install, write), given as "
-                              "an argument list; no shell, no pipes. Needs a person's approval for every call, and a "
-                              "run that times out may already have had its effect. Programs: "
-                              + ", ".join(sorted({os.path.basename(r.program) for r in policy.rules if not r.readonly}))
-                              + ".", schema, run_exec, readonly=False, kind="exec", timeout=top))
+        names = ", ".join(sorted({os.path.basename(r.program) for r in policy.rules if not r.readonly}))
+        tools.append(ToolSpec("run_command", RUN_EXEC_TEXT.format(programs=names), schema, run_exec, readonly=False,
+                              kind="exec", timeout=top))
     return tools
