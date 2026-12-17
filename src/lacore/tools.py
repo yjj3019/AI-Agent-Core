@@ -29,6 +29,8 @@ class ToolSpec:
     timeout: float | None = None      # wall-clock seconds for one call (None = the registry default; 0 = no limit)
     isolate: bool = False             # run in a separate process that is KILLED on timeout (fn and args must be picklable,
                                       # fn defined at module level); costs a process start per call
+    alternatives: tuple = ()          # tools to try instead when this one fails or finds nothing (named in the result)
+    is_empty: Callable[[str], bool] | None = None   # "found nothing" for this tool's result text (default: empty / [] / {})
 
 
 @dataclass
@@ -39,6 +41,66 @@ class ToolResult:
 
 class RegistryError(Exception):
     pass
+
+
+RECOVERY_HINT = ("[recovery: this call {what}. Do not repeat it unchanged. Tools that may answer instead: {names}]")
+_EMPTY_TEXT = {"", "[]", "{}", "null", "none", '""'}
+
+
+def _default_empty(text: str) -> bool:
+    body = text.strip()
+    if body.startswith("[external data") and "\n" in body:        # MCP / service wrappers put a label line first
+        body = body.split("\n", 1)[1].strip()
+    return body.lower() in _EMPTY_TEXT
+
+
+class ToolStats:
+    """Recent outcomes per tool (ok / empty / failed), shared by a registry and the registries derived from it. A tool
+    whose last `window` calls are at least `alarm_ratio` failed-or-empty (and at least `min_calls` calls) is reported by
+    unhealthy(): usually a broken connector or a changed upstream, which no prompt fixes."""
+
+    def __init__(self, window: int = 30, alarm_ratio: float = 0.9, min_calls: int = 10):
+        from collections import deque
+        self.window, self.alarm_ratio, self.min_calls = window, alarm_ratio, min_calls
+        self._d: dict[str, "deque[str]"] = {}
+        self._deque = deque
+        self._lock = threading.Lock()
+
+    def record(self, name: str, outcome: str) -> None:
+        with self._lock:
+            self._d.setdefault(name, self._deque(maxlen=self.window)).append(outcome)
+
+    def snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            return {n: {"calls": len(q), "failed": q.count("failed"), "empty": q.count("empty")} for n, q in self._d.items()}
+
+    def unhealthy(self) -> list[dict]:
+        out = []
+        for name, s in self.snapshot().items():
+            bad = s["failed"] + s["empty"]
+            if s["calls"] >= self.min_calls and bad / s["calls"] >= self.alarm_ratio:
+                out.append({"tool": name, **s})
+        return sorted(out, key=lambda r: r["tool"])
+
+
+def _grams(text: str) -> set[str]:
+    t = " ".join(str(text).lower().split())
+    return {t[i:i + 3] for i in range(max(0, len(t) - 2))}
+
+
+def similar_descriptions(specs, warn_at: float = 0.5) -> list[tuple[str, str, float]]:
+    """Pairs of tools whose descriptions overlap (character 3-gram Dice >= warn_at), most similar first. Near-identical
+    descriptions make a model pick the wrong tool; the fix is a description that says when to use which."""
+    items = [(s.name, _grams(s.description)) for s in specs]
+    pairs = []
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            a, b = items[i][1], items[j][1]
+            if a and b:
+                score = 2 * len(a & b) / (len(a) + len(b))
+                if score >= warn_at:
+                    pairs.append((items[i][0], items[j][0], round(score, 3)))
+    return sorted(pairs, key=lambda p: -p[2])
 
 
 def _norm(name: str) -> str:
@@ -57,27 +119,35 @@ class ToolRegistry:
         self._rlock = threading.RLock()          # readers and writers of the table; MCPManager.refresh holds it while it rebuilds
         self.allow_mutating = allow_mutating
         self.sanitize_output = sanitize_output
+        self.stats = ToolStats()
 
-    def register(self, spec: ToolSpec) -> None:
+    def register(self, spec: ToolSpec, _lint: bool = True) -> None:
         if not spec.readonly and not self.allow_mutating:
             raise RegistryError(f"{spec.name}: mutating tools need ToolRegistry(allow_mutating=True)")
         with self._rlock:
             if spec.name in self._tools:
                 raise RegistryError(f"duplicate tool {spec.name}")
+            close = similar_descriptions([spec] + list(self._tools.values()), warn_at=0.75) if _lint else []
             self._tools[spec.name] = spec
+        for a, b, score in close:
+            if spec.name in (a, b):
+                import logging
+                logging.getLogger("lacore.tools").warning(
+                    "tools %s and %s have near-identical descriptions (%.2f); a model may pick the wrong one", a, b, score)
 
     def derive(self, *extra: ToolSpec) -> "ToolRegistry":
         """A new registry with the same settings and tools plus `extra`. The host's registry is not touched, so a
         helper (a plan tool, a skill loader) can be added for one run only."""
         out = ToolRegistry(allow_mutating=self.allow_mutating, sanitize_output=self.sanitize_output, ledger=self.ledger,
                            default_timeout=self.default_timeout)
+        out.stats = self.stats                       # one health record for the host's tools, whichever run used them
         with self._rlock:
             tools = list(self._tools.values())
         for t in tools:
-            out.register(t)
+            out.register(t, _lint=False)
         for t in extra:
             if out.get(t.name) is None:
-                out.register(t)
+                out.register(t, _lint=False)
         return out
 
     def unregister(self, name: str) -> None:
@@ -157,7 +227,22 @@ class ToolRegistry:
 
     def call(self, spec: ToolSpec, args: dict, max_tokens: int, spill=None) -> ToolResult:
         """spill(text) -> id: when the result is cut to fit max_tokens, the full text is handed to it first and the id is
-        named in the cut result, so the model can read the rest again instead of losing it."""
+        named in the cut result, so the model can read the rest again instead of losing it. The outcome is recorded in
+        `stats`; a failed or empty result of a tool with `alternatives` names the ones registered here."""
+        res = self._call(spec, args, max_tokens, spill)
+        try:
+            empty = res.ok and (spec.is_empty or _default_empty)(res.content)
+        except Exception:
+            empty = False
+        self.stats.record(spec.name, "failed" if not res.ok else "empty" if empty else "ok")
+        if (not res.ok or empty) and spec.alternatives:
+            names = [n for n in spec.alternatives if n != spec.name and self.get(n) is not None]
+            if names:
+                what = "failed" if not res.ok else "found nothing"
+                res = ToolResult(res.ok, res.content + "\n" + RECOVERY_HINT.format(what=what, names=", ".join(names)))
+        return res
+
+    def _call(self, spec: ToolSpec, args: dict, max_tokens: int, spill=None) -> ToolResult:
         try:
             errs = validate_args(spec.parameters, args)
         except Exception as e:                       # a hostile/malformed schema (e.g. from an MCP server)

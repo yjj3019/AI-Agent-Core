@@ -4,18 +4,44 @@
     "redhat": {
       "url": "https://REDHAT-MCP.example.internal/mcp",
       "bearer_env": "REDHAT_MCP_TOKEN",
-      "read_tools": ["REPLACE-WITH-READ-ONLY-TOOL-NAMES"],
+      "read_tools": [
+        "REPLACE-WITH-READ-ONLY-TOOL-NAMES"
+      ],
       "timeout": 30,
       "ca_file": "/etc/pki/ca-trust/source/anchors/internal-ca.pem"
     },
     "confluence": {
-      "command": ["REPLACE-WITH-CONFLUENCE-MCP-SERVER-COMMAND"],
+      "command": [
+        "REPLACE-WITH-CONFLUENCE-MCP-SERVER-COMMAND"
+      ],
       "env": {
         "CONFLUENCE_URL": "${CONFLUENCE_URL}",
         "CONFLUENCE_TOKEN": "${CONFLUENCE_TOKEN}"
       },
-      "read_tools": ["REPLACE-WITH-READ-ONLY-TOOL-NAMES"],
+      "read_tools": [
+        "REPLACE-WITH-READ-ONLY-TOOL-NAMES"
+      ],
       "timeout": 60
+    },
+    "aibox": {
+      "url": "https://AIBOX.example.internal/AIBox/api/mcp",
+      "headers": {
+        "X-AIBox-Token": "${AIBOX_API_TOKEN}"
+      },
+      "read_tools": [
+        "cve_lookup",
+        "cve_search",
+        "kev_check",
+        "report_list",
+        "report_read",
+        "schedules_list",
+        "system_health",
+        "upload_list",
+        "kb_search",
+        "get_now"
+      ],
+      "timeout": 60,
+      "ca_file": "/etc/pki/ca-trust/source/anchors/internal-ca.pem"
     }
   }
 }

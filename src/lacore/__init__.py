@@ -22,6 +22,10 @@ from .proactive import Scheduler, Suggestions, Watcher
 from .assist import ask_tool, smart_approver
 from .automation import Automation, JobSpec, ToolUnavailable
 from .notify import CallableSink, FileSink, Notifier, WebhookSink
+from .gateway import Gateway, Inbound, LoopAgent, LoopGuard, PairingStore, Reply
+from .telegram import TelegramBot
+from .taskbot import TaskAgent, TaskStore
+from .kbfinder import KbFinder, KbFinderError, kbfinder_tools
 from .sidefx import SideEffectLedger
 from .trigger import make_server as trigger_server
 from .vectordb import QdrantSearch, VectorDBError, vector_tool
@@ -39,6 +43,7 @@ __all__ = [
     "citation_gate", "command_gate", "independent_verify", "llm_summarizer", "smart_approver",
     "AdaptiveAgent", "AdaptiveLimiter", "AdaptiveResult", "AgentLoop", "AgentTeam", "CancelToken",
     "Automation", "CallableSink", "FileSink", "JobSpec", "Notifier", "SideEffectLedger", "WebhookSink", "trigger_server",
+    "Gateway", "Inbound", "LoopAgent", "LoopGuard", "PairingStore", "Reply", "TelegramBot", "TaskAgent", "TaskStore", "KbFinder", "KbFinderError", "kbfinder_tools",
     "Catalog", "MemoryStore", "SessionStore", "SkillLibrary", "memory_tools", "skill_tool", "ChatClient", "ImageError", "caption_images", "image_part", "user_content", "ChatResult", "ContextBudget", "Decision", "Delegator", "Difficulty",
     "LLMError", "LimitedRouter", "MCPClient", "MCPError", "MCPManager", "ModelProfile", "ModelSelector",
     "PolicyGate", "Reason", "Router", "RunBudget", "RunResult", "ServerConfig", "SubResult", "SubTask",

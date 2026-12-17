@@ -9,6 +9,8 @@ behavior*, by studying these open-source agent projects:
 | Project | License | Use |
 |---|---|---|
 | hermes-agent (Nous Research) | MIT | design ideas |
+| Orca (Lovecast Inc.) | MIT | design ideas |
+| deepseek-harness (DeepSeek) | MIT | design ideas |
 | OpenBot (CopilotKit) | MIT | design ideas |
 | paseo | Apache-2.0 | design ideas only |
 | herdr | Apache-2.0 | design ideas only |
@@ -58,3 +60,9 @@ The n8n reading was done through summaries produced by sub-agents; see docs/N8N_
 | openclaude (Twigpine/openclaude, commit bd27cfb) | derived from proprietary code; MIT applies only to contributors' own changes. Read at the user's explicit choice; design ideas only, no code, names, prompts or strings reused | tool-list refresh on a server's change notice through the same screening gates (`mcp.py`); keeping the full text of a cut tool result recoverable (`tools.py`, `loop.py`); stopping futile summarization after repeated no-gain compactions (`loop.py`); not retrying when the server's Retry-After exceeds the cap (`client.py`); single-flight review and wiring a learning reviewer to finished jobs (`learn.py`, `automation.py`) |
 
 The openclaude reading was done through summaries produced by sub-agents; see docs/OPENCLAUDE_REVIEW_2026-12-09.md for what was and was not read.
+
+## Ideas adopted from the bot-gateway review (2026-12-17; design only, nothing copied)
+
+- Conversational gateway (`gateway.py`): session key per chat/thread/participant, one-time pairing codes approved by an owner (hash-only storage, expiry, per-user rate limit, lockout), a bot-to-bot hop and window budget, control commands that bypass the busy queue, queue/interrupt busy modes, a persisted mute, 24 h duplicate suppression, no message text in logs: informed by hermes-agent (MIT) files gateway/session.py, gateway/pairing.py, gateway/bot_loop_guard.py, gateway/run_busy.py, gateway/chat_mute.py, plugins/platforms/telegram/update_admission.py.
+- Reply where the bot was woken, other people's words fenced as data, group addressing by mention or reply (forum topic roots excluded), Telegram long polling with a persisted offset, 409/401 halts and retry-then-skip of a failing update: informed by Orca (MIT) files src/cli/skills/guides/orca-cli/references/bots.md, src/main/telegram/telegram-poller.ts, src/main/telegram/telegram-addressing.ts, src/main/telegram/telegram-format.ts.
+- Documentation discipline reviewed (commands without a model turn, fail-closed approval, stated known limitations): deepseek-harness (MIT) docs/architecture.md, packages/experimental/webhook/README.md. No code adopted.
