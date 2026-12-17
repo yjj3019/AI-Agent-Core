@@ -203,7 +203,7 @@ class TaskAgent:
                  constraints: Sequence[str] = (), max_rounds: int = 3, retry_delays: Sequence[float] = (60, 300, 900),
                  progress: bool = True, texts: dict | None = None, clock: Callable[[], float] = time.time,
                  limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES, jobs=None, reviewer=None, skills=None,
-                 plan: bool = False, checkpoint=None):
+                 plan: bool = False, checkpoint=None, steer: bool = False):
         self.goals, self.store = goals, TaskStore(directory)
         self.system, self.verification, self.constraints = system, verification, tuple(constraints)
         self.max_rounds, self.retry_delays = max(1, int(max_rounds)), tuple(float(d) for d in retry_delays)
@@ -224,6 +224,12 @@ class TaskAgent:
         #             marked "may have been applied") instead of from the end of the last finished round.
         self.skills, self.reviewer = skills, reviewer
         self.checkpoint = checkpoint
+        #   steer: with Gateway(busy="steer"), what a person sends while a task runs goes into that task's next model
+        #             request (AgentLoop inbox) instead of waiting in the gateway queue. What the task did not get to see
+        #             before it stopped is handed back to the gateway (take_steered) and becomes the next turn: none is lost.
+        self.steer_enabled = bool(steer)
+        self._steer: dict[str, list[str]] = {}
+        self._turning: set[str] = set()
         self._plan = PlanBoard() if plan else None
         self._loaded: dict[str, list[str]] = {}
         self._review_busy = threading.Semaphore(1)
@@ -270,6 +276,33 @@ class TaskAgent:
 
     # ---- BotAgent ----------------------------------------------------------------------------------------------
     def turn(self, key: str, text: str, cancel: CancelToken) -> Reply:
+        with self._lock:
+            self._turning.add(key)
+        try:
+            return self._turn(key, text, cancel)
+        finally:
+            with self._lock:
+                self._turning.discard(key)
+
+    def steer(self, key: str, text: str) -> bool:
+        """Hand a message to the task that is running for `key`. False (the caller queues it) when steering is off, no
+        turn is running for this key, or too many are already waiting."""
+        text = (text or "").strip()
+        with self._lock:
+            if not self.steer_enabled or not text or key not in self._turning:
+                return False
+            q = self._steer.setdefault(key, [])
+            if len(q) >= 20:
+                return False
+            q.append(text)
+            return True
+
+    def take_steered(self, key: str) -> list[str]:
+        """Remove and return the messages for `key` that no request has carried yet (oldest first)."""
+        with self._lock:
+            return self._steer.pop(key, [])
+
+    def _turn(self, key: str, text: str, cancel: CancelToken) -> Reply:
         rec = self.store.active(key)
         text = text.strip()
         if not text:                                        # a wake-up from due(), not a person
@@ -371,6 +404,15 @@ class TaskAgent:
         return f"{system}\n\n{block}" if system and block else (block or system)
 
     def decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
+        with self._lock:
+            self._turning.add(key)
+        try:
+            return self._decide(key, approve, cancel)
+        finally:
+            with self._lock:
+                self._turning.discard(key)
+
+    def _decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
         rec = self.store.active(key)
         if rec is None or rec["status"] != "needs_approval" or not rec.get("pending"):
             return None
@@ -455,6 +497,8 @@ class TaskAgent:
             goals.registry = self.goals.registry.derive(*extra)
         if self._plan is not None and goals.plan is None:    # one checklist per task: the board is keyed by the task's session
             goals.plan = self._plan
+        if self.steer_enabled:                                # this task's loop asks for what was sent to its conversation
+            goals.loop_kwargs = {**self.goals.loop_kwargs, "inbox": lambda session, key=rec["key"]: self.take_steered(key)}
         if self.checkpoint is not None and goals.checkpoint is None:
             goals.checkpoint, goals.run_prefix = self.checkpoint, f"task:{rec['id']}"
         chat = rec.get("chat") or {}

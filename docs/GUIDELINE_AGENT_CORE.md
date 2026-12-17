@@ -81,7 +81,7 @@
 | 사람에게 묻는 도구, 승인 보조 판정 | `assist.py` (`ask_tool`, `smart_approver`) | 연결 안 됨(차단은 `[확인 필요]`로 대신) |
 | 명령 허용 목록(`run_command_read` 읽기 전용 / `run_command` 승인 필요) | `commands.py` (`CommandPolicy`, `command_tools`) | 레지스트리로 연결(옵트인) |
 | 장기 실행 작업(`job_start`·`job_status`·`job_output`·`job_cancel`) | `jobs.py` (`JobManager`, `job_tools`) | `TaskAgent(jobs=)`, 끝난 작업이 대기 중인 작업을 깨움 |
-| 실행 중 지시 추가(steer) | 없음 | 없음 |
+| 실행 중 지시 추가(steer) | `loop.py`(`AgentLoop(inbox=)`, `STEER_HEADER`), `gateway.py`(`busy="steer"`), `taskbot.py`(`TaskAgent(steer=True)`) | 옵트인; 받지 못한 말은 다음 턴으로 넘어가 유실 없음, 지원 안 하면 queue |
 | 라운드 중간 저장 | `goal.py`(`GoalLoop(checkpoint=, run_prefix=)`), `taskbot.py`(`TaskAgent(checkpoint=)`) | 옵트인: 턴마다 `task:<id>:<n>`로 도구 묶음 뒤 저장, 재시작하면 그 턴의 메시지에서 이어감 |
 
 ## 6. 호스트 연동 규약
@@ -181,7 +181,7 @@ python3 -m lacore.bench --cases tasks.jsonl --runner loop,task --repeats 3 \
 | 완료 | 장기 실행 작업(호스트가 허용한 명령만, 백그라운드 실행, 완료 시 작업 재개, 재시작 후 유지; 재시작 뒤 사라진 작업은 `lost`로 두고 다시 실행하지 않음) (G2) | 허용 목록 밖 명령 거부, 완료 시 작업 재개, 재시작 테스트, 뮤테이션 통과 |
 | P0 | 호스트 평가 세트 변환과 §9 2단계 비교 | 서버에서 실행한 비교 보고서 |
 | P0 | 실제 Telegram·모델 서버로 예제 실행 | 작업 1건이 `[완료]`까지 가고 작업 파일·감사 기록 확인 |
-| P1 | 실행 중 지시 추가(steer) | 실행 중 메시지가 다음 모델 요청에 들어가는 테스트 |
+| 완료 | 실행 중 지시 추가(steer) (G4) | 실행 중 메시지가 다음 모델 요청에 들어가는 테스트, 뮤테이션 통과 |
 | P1 | 요구사항별 충족 판정(질문을 요구 항목으로 나눠 항목마다 근거 확인, 빠진 항목은 추가 조회) | 한 항목이라도 근거가 없으면 `[완료]`가 나오지 않는 테스트 |
 | P1 | 외부 도구 호출 보호(짧은 캐시, 같은 요청 합치기, 연속 실패 시 잠시 차단) | 연속 실패 뒤 호출이 차단되고 시간이 지나면 한 번만 시험하는 테스트 |
 | 완료 | 명령 허용 목록(읽기 전용 명령, 고정 인자 형태) — 장기 실행 작업의 전제 (G1) | 목록 밖 명령·셸 문법이 거부되는 테스트, 뮤테이션 통과 |

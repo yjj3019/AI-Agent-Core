@@ -110,6 +110,9 @@ def _fold_content(old, new):
     return [*_parts(old), {"type": "text", "text": FOLD_SEP.strip("\n")}, *_parts(new)]
 
 
+STEER_HEADER = ("The user sent the following while you were working. Take it into account from your next step on; it does "
+                "not replace the original request unless it says so.")
+STEER_MAX_CHARS = 4000                  # per message: a flood from a chat must not fill the context
 CONTINUE_NOTICE = "Your answer was cut off by the output limit."
 CONTINUE_REDO_LINE = ("Your last line was unfinished and has been removed: continue with that line, written again in full, "
                       "then go on.")
@@ -300,7 +303,7 @@ class AgentLoop:
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
                  repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0,
                  max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True,
-                 promise_check: bool = False):
+                 promise_check: bool = False, inbox: Callable[[str], list[str]] | None = None):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -345,6 +348,7 @@ class AgentLoop:
         self.max_continuations, self.repetition_chars = max(0, int(max_continuations)), max(0, int(repetition_chars))
         self.line_resume = bool(line_resume)
         self.promise_check = bool(promise_check)
+        self.inbox = inbox                      # opt-in inbox(session_id) -> texts a person sent meanwhile: added before the next request
         self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
         self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
@@ -583,6 +587,25 @@ class AgentLoop:
         return undo
 
     # -- main loop -----------------------------------------------------------
+    def _take_steer(self, st: _Run) -> None:
+        """Add what a person sent while the run was working as a user message (joined to the last one when that is a user
+        message, so roles keep alternating). The texts are removed from the inbox by asking for them: none is lost here."""
+        if self.inbox is None:
+            return
+        try:
+            texts = [str(t).strip() for t in (self.inbox(st.session) or []) if str(t).strip()]
+        except Exception:
+            return                                   # an inbox that fails must not stop the run
+        if not texts:
+            return
+        cut = " [cut]"
+        body = STEER_HEADER + "\n" + "\n---\n".join(t if len(t) <= STEER_MAX_CHARS else t[:STEER_MAX_CHARS] + cut for t in texts)
+        last = st.msgs[-1] if st.msgs else None
+        if last is not None and last.get("role") == "user":
+            st.msgs[-1] = {**last, "content": _fold_content(last.get("content"), body)}
+        else:
+            st.msgs.append({"role": "user", "content": body})
+
     def _drive(self, st: _Run) -> RunResult:
         schemas = self._schemas()
         use_text = self._text_mode or self.text_tool_calls is True
@@ -592,6 +615,7 @@ class AgentLoop:
                 if st.parts:                              # cancelled between pieces: keep what was written
                     return self._finish_parts(st, "", "cancelled")
                 return self._done(st, "", "cancelled")
+            self._take_steer(st)
             try:
                 st.msgs = self._compress(st, int(max(self.budget.compress_at - _schema_tokens(schemas),
                                                      self.budget.compress_at // 2) / max(1.0, self.token_ratio)))

@@ -63,6 +63,7 @@ SEEN_CAP = 4096
 TEXTS = {
     "pair": "이 봇을 쓰려면 소유자의 승인이 필요합니다. 승인 코드: {code}\n소유자에게 이 코드를 전달하세요. (1시간 유효)",
     "busy_queued": "처리 중입니다. 끝나면 이어서 답하겠습니다.",
+    "busy_steered": "받았습니다. 진행 중인 작업에 바로 반영합니다.",
     "queue_full": "대기 중인 메시지가 너무 많습니다. 잠시 후 다시 보내 주세요.",
     "stopped": "중지했습니다.",
     "nothing_running": "실행 중인 작업이 없습니다.",
@@ -396,8 +397,8 @@ class Gateway:
                  typing: Callable[[str, str], None] | None = None,
                  owner_notice: Callable[[str, str], None] | None = None,
                  texts: dict | None = None, run_inline: bool = False, audit_path=None):
-        if busy not in ("queue", "interrupt"):
-            raise ValueError("busy must be 'queue' or 'interrupt'")
+        if busy not in ("queue", "interrupt", "steer"):
+            raise ValueError("busy must be 'queue', 'interrupt' or 'steer'")
         self.agent, self.send = agent, send
         self.owners = {p: {str(u) for u in ids} for p, ids in (owners or {}).items()}
         self.pairing = pairing
@@ -513,6 +514,18 @@ class Gateway:
         return self._submit(key, m, text)
 
     def _submit(self, key: str, m: Inbound, text: str) -> str:
+        if self.busy == "steer" and hasattr(self.agent, "steer"):
+            with self._lock:
+                conv = self._convs.get(key)
+                running = conv is not None and conv.cancel is not None
+            if running:                                           # offered to the running task; a refusal falls back to the queue
+                try:
+                    taken = bool(self.agent.steer(key, text))
+                except Exception:
+                    taken = False
+                if taken:
+                    self.say(m, self.texts["busy_steered"])
+                    return "steered"
         with self._lock:
             conv = self._convs.get(key)
             if conv is not None and conv.cancel is not None:          # a turn is running
@@ -532,7 +545,7 @@ class Gateway:
             self.say(m, self.texts["queue_full"])
             return "queue_full"
         if queued:
-            if queued == 1 and self.busy == "queue":
+            if queued == 1 and self.busy in ("queue", "steer"):
                 self.say(m, self.texts["busy_queued"])
             return "queued"
         if self.run_inline:
@@ -567,8 +580,16 @@ class Gateway:
             if not superseded:                                  # interrupted by a newer message: answer that one
                 self._deliver(chat, reply, cancel)
             decide = None
+            left = []
+            if hasattr(self.agent, "take_steered"):
+                try:
+                    left = list(self.agent.take_steered(key))     # taken by the task too late to be seen: next turn, not lost
+                except Exception:
+                    left = []
             with self._lock:
                 conv = self._convs[key]
+                if left:
+                    conv.queue[:0] = left
                 if not conv.queue:
                     conv.cancel = None
                     return
