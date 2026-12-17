@@ -443,7 +443,8 @@ class GoalLoop:
                  role: str = "general", judge_role: str = "reasoning", gates: Sequence[Gate] = (), max_turns: int = 20,
                  gate_retries: int = 3, judge_failures: int = 3, stall_turns: int = 2,
                  on_turn: Callable[[dict], None] | None = None, gate_budgets: dict[str, int] | None = None,
-                 plan=None, should_stop: Callable[[], bool] | None = None, **loop_kwargs):
+                 plan=None, should_stop: Callable[[], bool] | None = None, checkpoint=None, run_prefix: str | None = None,
+                 **loop_kwargs):
         """plan: an optional context.PlanBoard. The agent gets an update_plan tool for this goal only (the host's
         registry is not changed) and every continuation lists the steps still open, so a long goal keeps its shape."""
         self.plan = plan
@@ -452,8 +453,10 @@ class GoalLoop:
         self.role, self.judge_role = role, judge_role
         self.gates, self.max_turns = list(gates), max(1, max_turns)
         self.gate_retries, self.judge_failures, self.stall_turns = gate_retries, judge_failures, stall_turns
-        if loop_kwargs.get("checkpoint") is not None:
-            raise ValueError("GoalLoop does not checkpoint (it has no run id); pass checkpoint= to AgentLoop.run instead")
+        # checkpoint: an opt-in resume.CheckpointStore. Every turn runs under the id f"{run_prefix}:{n}" (run_prefix
+        # defaults to the session id; n counts the turns of this goal across rounds and restarts), so the tool results of a
+        # turn that was cut short are on disk. Nothing here resumes by itself: TaskAgent reads them back after a restart.
+        self.checkpoint, self.run_prefix = checkpoint, run_prefix
         self.on_turn, self.loop_kwargs = on_turn, loop_kwargs
         # Opt-in per-check repair budgets {gate name: repairs allowed}. When given, a check that is not listed gets 0
         # (its first failure ends the goal as "blocked"); None keeps the single gate_retries rule for every check.
@@ -461,14 +464,19 @@ class GoalLoop:
 
     def _loop(self) -> AgentLoop:
         reg = self.registry.derive(self.plan.tool()) if self.plan is not None else self.registry
-        return AgentLoop(self.router, reg, self.policy, role=self.role, **self.loop_kwargs)
+        return AgentLoop(self.router, reg, self.policy, role=self.role, checkpoint=self.checkpoint, **self.loop_kwargs)
 
     def run(self, contract: Contract, system: str | None = None, session_id: str = "goal", cancel=None,
-            limits: RunBudget | None = None) -> GoalOutcome:
-        state = {"contract": contract, "system": system, "session": session_id, "messages": [], "turns": 0,
+            limits: RunBudget | None = None, history: list[dict] | None = None, note: str = "",
+            runs: int = 0) -> GoalOutcome:
+        """history / note / runs: start from the messages of an interrupted first turn (see TaskAgent), with `note` ahead
+        of the request and `runs` turns already counted so checkpoint ids do not repeat."""
+        state = {"contract": contract, "system": system, "session": session_id, "messages": list(history or []), "turns": 0,
+                 "runs": int(runs),
                  "mutated": False, "gate_fails": {}, "judge_bad": 0, "same": 0, "last": "", "history": [],
                  "usage": {k: 0 for k in _ZERO},
-                 "next": f"Work towards this goal and report what you did and what proves it.\n\n{contract.text()}"}
+                 "next": (f"{note}\n\n" if note else "")
+                         + f"Work towards this goal and report what you did and what proves it.\n\n{contract.text()}"}
         return self._drive(state, cancel, limits or RunBudget(max_calls=200))
 
     def continue_(self, outcome: GoalOutcome, note: str = "", cancel=None, limits: RunBudget | None = None) -> GoalOutcome:
@@ -520,8 +528,10 @@ class GoalLoop:
                 if state["turns"] >= self.max_turns:
                     return out("max_turns", state["last"], "turn limit reached")
                 state["turns"] += 1
+                state["runs"] = int(state.get("runs", 0)) + 1       # never reset: a checkpoint id is used once per goal
+                run_id = f"{self.run_prefix or state['session']}:{state['runs']}" if self.checkpoint is not None else None
                 r = self._loop().run(state["next"], state["system"], state["messages"], state["session"],
-                                     cancel=cancel, limits=limits)
+                                     cancel=cancel, limits=limits, run_id=run_id)
             for k in _ZERO:
                 state["usage"][k] += r.usage.get(k, 0)
             state["messages"] = r.messages

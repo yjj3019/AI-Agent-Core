@@ -203,7 +203,7 @@ class TaskAgent:
                  constraints: Sequence[str] = (), max_rounds: int = 3, retry_delays: Sequence[float] = (60, 300, 900),
                  progress: bool = True, texts: dict | None = None, clock: Callable[[], float] = time.time,
                  limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES, jobs=None, reviewer=None, skills=None,
-                 plan: bool = False):
+                 plan: bool = False, checkpoint=None):
         self.goals, self.store = goals, TaskStore(directory)
         self.system, self.verification, self.constraints = system, verification, tuple(constraints)
         self.max_rounds, self.retry_delays = max(1, int(max_rounds)), tuple(float(d) for d in retry_delays)
@@ -219,7 +219,11 @@ class TaskAgent:
         #   reviewer: a learn.Reviewer. After a task ends it reads the transcript on a background thread, one at a time;
         #             what it proposes waits in its queue for a person (allow_auto=False: nothing is applied unseen).
         #   plan:     each task gets an update_plan checklist and every continuation lists the open steps.
+        #   checkpoint: a resume.CheckpointStore. Each turn is saved after every tool batch under "task:<id>:<n>"; a task
+        #             whose process died mid-turn continues from those messages (tool results kept, calls with no result
+        #             marked "may have been applied") instead of from the end of the last finished round.
         self.skills, self.reviewer = skills, reviewer
+        self.checkpoint = checkpoint
         self._plan = PlanBoard() if plan else None
         self._loaded: dict[str, list[str]] = {}
         self._review_busy = threading.Semaphore(1)
@@ -274,9 +278,18 @@ class TaskAgent:
             if not rec.get("outcome"):                      # stopped before anything was saved: start the goal again
                 contract = Contract(goal=rec["goal"], verification=self.verification, constraints=self.constraints)
                 system = rec.get("system", self.system)
+                cut = self._interrupted(rec, 0)             # ...but keep what the cut-short first turn already did
+                if cut is not None:
+                    msgs, n = cut
+                    return self._run(rec, lambda goals, lim: goals.run(
+                        contract, system, session_id=f"task:{rec['id']}", cancel=cancel, limits=lim, history=msgs,
+                        note=NOTES["restart"], runs=n), cancel)
                 return self._run(rec, lambda goals, lim: goals.run(contract, system, session_id=f"task:{rec['id']}",
                                                                    cancel=cancel, limits=lim), cancel)
             outcome = GoalOutcome.load(rec["outcome"])
+            cut = self._interrupted(rec, int(outcome.state.get("runs", 0)))
+            if cut is not None:                             # a turn after the saved round was cut short: continue from it
+                outcome.state["messages"], outcome.state["runs"] = cut
             note = NOTES.get(rec.get("note") or "", NOTES["wait"] if rec["status"] == "waiting" else NOTES["retry"])
             return self._run(rec, lambda goals, lim: goals.continue_(outcome, note, cancel=cancel, limits=lim), cancel)
         if rec is not None and rec["status"] == "needs_approval":
@@ -314,6 +327,39 @@ class TaskAgent:
         block = f"{CARRY_HEADER}\n<earlier_task>\n{safe}\n</earlier_task>"
         return f"{self.system}\n\n{block}" if self.system else block
 
+    def _interrupted(self, rec: dict, saved_runs: int) -> tuple[list[dict], int] | None:
+        """(messages, turn number) of the newest checkpointed turn of this task that started after the saved round, with
+        calls that have no result filled in as "may have been applied"; None when there is none or the store cannot be
+        read (the task then continues from its saved state, as it always did)."""
+        if self.checkpoint is None:
+            return None
+        prefix = f"task:{rec['id']}:"
+        try:
+            best = None
+            for run in self.checkpoint.runs():
+                if run.startswith(prefix) and run[len(prefix):].isdigit() and int(run[len(prefix):]) > saved_runs:
+                    n = int(run[len(prefix):])
+                    if best is None or n > best[0]:
+                        best = (n, run)
+            row = self.checkpoint.latest(best[1]) if best else None
+            msgs = (row or {}).get("state", {}).get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                return None
+            from .resume import repair_history
+            return repair_history(msgs, "interrupted")[0], best[0]
+        except Exception:
+            return None
+
+    def _forget_checkpoints(self, rec: dict) -> None:
+        if self.checkpoint is None:
+            return
+        try:
+            for run in self.checkpoint.runs():
+                if run.startswith(f"task:{rec['id']}:"):
+                    self.checkpoint.delete(run)
+        except Exception:
+            pass                                             # a full disk must not fail the end of a task
+
     def _with_skills(self, system: str | None) -> str | None:
         """The system text plus the index of active skills (only when a SkillStore is given and has any)."""
         if self.skills is None:
@@ -343,6 +389,7 @@ class TaskAgent:
             rec["status"], rec["next_at"] = "cancelled", None
             self._event(rec, "cancelled", "new conversation")
             self.store.save(rec)
+            self._forget_checkpoints(rec)
 
     def command(self, name: str, key: str, m: Inbound) -> str:
         if name == "label":
@@ -408,6 +455,8 @@ class TaskAgent:
             goals.registry = self.goals.registry.derive(*extra)
         if self._plan is not None and goals.plan is None:    # one checklist per task: the board is keyed by the task's session
             goals.plan = self._plan
+        if self.checkpoint is not None and goals.checkpoint is None:
+            goals.checkpoint, goals.run_prefix = self.checkpoint, f"task:{rec['id']}"
         chat = rec.get("chat") or {}
         if self.progress and self.notify is not None and chat:
             inner = self.goals.on_turn
@@ -512,6 +561,7 @@ class TaskAgent:
         rec.update(status=status, next_at=None, report=text[:4000], ended=self.clock())
         self._event(rec, status, reason)
         self.store.save(rec)
+        self._forget_checkpoints(rec)
         self._learn(rec, status, out)
         return Reply(text or reason, "done" if status in ("done", "unverified") else status)
 
