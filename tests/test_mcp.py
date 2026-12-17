@@ -255,10 +255,11 @@ class HelperTests(unittest.TestCase):
     def test_example_config_parses(self):
         path = HERE.parent / "config" / "mcp.example.json"
         cfgs = load_config(str(path))
-        self.assertEqual({c.name for c in cfgs}, {"redhat", "confluence"})
+        self.assertEqual({c.name for c in cfgs}, {"redhat", "confluence", "aibox"})
         # Secrets must be env references, never literals.
         self.assertEqual(cfgs[0].bearer_env, "REDHAT_MCP_TOKEN")
         self.assertEqual(cfgs[1].env["CONFLUENCE_TOKEN"], "${CONFLUENCE_TOKEN}")
+        self.assertEqual(cfgs[2].headers["X-AIBox-Token"], "${AIBOX_API_TOKEN}")
 
 
 class StdioMcpTests(unittest.TestCase):

@@ -553,7 +553,7 @@ def compare(base: dict, cand: dict, alpha: float = 0.05) -> dict:
             "token_ratio": ratio(sa.get("tokens"), sb.get("tokens")), "time_ratio": ratio(sa.get("seconds"), sb.get("seconds"))}
 
 
-RUNNERS = ("baseline", "loop", "adaptive", "team", "verified", "cove", "goal")
+RUNNERS = ("baseline", "loop", "adaptive", "team", "verified", "cove", "goal", "task")
 
 
 def make_runner(name: str, router, system: str | None = None, role: str = "general") -> Runner:
@@ -586,6 +586,25 @@ def make_runner(name: str, router, system: str | None = None, role: str = "gener
             out = GoalLoop(router, role=role, max_turns=4).run(Contract(prompt), system=system)
             return Answer(out.final, out.status == "done", out.usage.get("calls", 0), out.usage.get("prompt_tokens", 0),
                           out.usage.get("completion_tokens", 0), out.status)
+        return run
+    if name == "task":
+        # the bot's task mode: GoalLoop plus TaskAgent's policy (automatic rounds, durable state). No person answers,
+        # so approvals are refused and waits/retries end the case where they stand; the note says which.
+        import tempfile
+        from .cancel import CancelToken
+        from .goal import GoalLoop as TaskGoals
+        from .taskbot import TaskAgent
+
+        def run(prompt: str) -> Answer:
+            before = dict(router.usage)
+            with tempfile.TemporaryDirectory() as d:
+                agent = TaskAgent(TaskGoals(router, role=role, max_turns=4), d, system=system, progress=False)
+                reply = agent.turn("bench", prompt, CancelToken())
+                recs = agent.store.all()
+                status = recs[-1]["status"] if recs else reply.status
+            delta = {k: router.usage[k] - before[k] for k in before}
+            return Answer(reply.text, status == "done", delta["calls"], delta["prompt_tokens"], delta["completion_tokens"],
+                          status)
         return run
     raise ValueError(f"unknown runner {name!r} (choose from {', '.join(RUNNERS)})")
 

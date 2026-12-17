@@ -24,3 +24,4 @@ xls = ["xlrd>=2,<3"]
 lacore-console = "lacore.webui.server:main"
 lacore-accept = "lacore.accept:main"
 lacore-probe = "lacore.probe:main"
+lacore-bot = "lacore.telegram:main"
