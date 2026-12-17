@@ -99,7 +99,7 @@
 | 호스트 | 코어 쪽 설정 | 호스트 쪽 준비 |
 |---|---|---|
 | AIBox | `config/mcp.example.json`의 `aibox` 항목(`X-AIBox-Token: ${AIBOX_API_TOKEN}`, `read_tools` 10개) | MCP 엔드포인트 활성화, API 토큰 발급 |
-| kb-finder | `kbfinder_tools(KbFinder(url))`, `LACORE_KBFINDER_TOKEN`, 웹 검색은 `web=True` | 서비스 토큰 발급(`content:search`, `content:read`, 필요하면 `rag:search`, `web:search`)과 공간 범위 지정 |
+| kb-finder | `kbfinder_tools(KbFinder(url))`, `LACORE_KBFINDER_TOKEN`, 웹 검색은 `web=True`(외부 전송이라 `readonly=False`이므로 레지스트리를 `allow_mutating=True`로 만들어야 하고, 승인을 거친다) | 서비스 토큰 발급(`content:search`, `content:read`, 필요하면 `rag:search`, `web:search`)과 공간 범위 지정 |
 
 ## 7. 작업 수명주기와 보고
 

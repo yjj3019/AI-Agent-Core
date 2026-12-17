@@ -147,7 +147,8 @@ def numbered(text: str, start_line: int = 1, max_chars: int = MAX_PAGE_CHARS) ->
 
 def kbfinder_tools(kb: KbFinder, web: bool = False) -> list[ToolSpec]:
     """Read tools for an AgentLoop / GoalLoop registry. `web=True` adds the two public web search tools; the second
-    has kind "send", so a PolicyGate asks for approval before the public query leaves."""
+    has kind "send" and readonly=False (a query leaves the machine), so the registry must be built with
+    allow_mutating=True and a PolicyGate asks for approval before the public query leaves."""
 
     def kb_search(query: str, page: int = 1):
         return _fence(_items(kb.search(query, page=page)))
