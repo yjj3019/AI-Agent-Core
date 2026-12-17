@@ -42,7 +42,8 @@ def main(argv) -> int:
             f.close()
         code = proc.wait()
     tmp = exit_path + ".tmp"
-    with open(tmp, "w") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)      # owner only, like the other job files
+    with os.fdopen(fd, "w") as f:
         f.write(str(code))
     os.replace(tmp, exit_path)
     return 0
