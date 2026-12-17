@@ -1,0 +1,26 @@
+# Changelog
+
+## Unreleased
+
+### Behaviour change (approved): `GoalLoop.continue_` with `plan=`
+- Before: a goal continued after a wait or a finished round got only its stored next-step request. The plan board that
+  the host passed as `GoalLoop(plan=...)` was not mentioned again.
+- Now: when `plan` is set, the still-open plan steps of that session are appended to the continuation request
+  (`plan.open_text(session)`; nothing is added when no step is open).
+- Hosts that do not pass `plan=` are not affected. A host that does pass it sees one more block of text in each
+  continuation request, and this can change what the model does next.
+
+### Added (all opt-in, off by default)
+- `lacore.commands`: allow-listed argv-only commands (`run_command_read`, `run_command`).
+- `lacore.jobs`: long-running background jobs with completion wake-up for waiting tasks.
+- Task mode: skills, post-task review and plan board (`TaskAgent(reviewer=, skills=, plan=)`), checkpoints
+  (`TaskAgent(checkpoint=)`), steering (`TaskAgent(steer=True)`, `Gateway(busy="steer")`).
+- `lacore.toolguard`: cache, single flight and circuit breaker for read tools (`guard`, `ServerConfig.guard`).
+- `Contract.requirements`: per-requirement judging; `GoalLoop(extract_requirements=True)` to split a goal.
+
+### Fixed
+- A reply with no text that calls a tool that does not exist crashed the loop (`AttributeError` on `None`).
+- `ENETDOWN`, `SSLZeroReturnError` and a bare `EOFError` from a host tool now count as "outcome unknown", like a
+  lost connection. A plain `ssl.SSLError` still counts as a failure.
+- A steer message read for a request that then failed is kept for the next request.
+- The turn that runs an approved write is checkpointed, and a resumed task still reports that something was changed.
