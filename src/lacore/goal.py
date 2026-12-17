@@ -478,6 +478,10 @@ class GoalLoop:
             raise ValueError(f"a goal with status {outcome.status!r} cannot be continued this way")
         state = dict(outcome.state, turns=0, gate_fails={}, judge_bad=0, same=0)
         state["next"] = self._continuation(state["contract"], note or "Resume where you stopped.")
+        if self.plan is not None:                    # a goal picked up after a wait or a round keeps the shape of its plan
+            open_steps = self.plan.open_text(state["session"])
+            if open_steps:
+                state["next"] += chr(10) + open_steps
         return self._drive(state, cancel, limits or RunBudget(max_calls=200))
 
     def approve(self, outcome: GoalOutcome, decisions: dict[str, str], cancel=None,

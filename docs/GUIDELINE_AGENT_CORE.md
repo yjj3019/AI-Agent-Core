@@ -48,7 +48,7 @@
 | 단계 | 규칙 | 코어가 강제하는가 |
 |---|---|---|
 | 정의 | 시작할 때 완료 계약을 만든다: 목표, 증거 기준, 금지 사항 | 예(`TaskAgent`가 `Contract` 생성) |
-| 계획 | 3단계 이상 걸리는 일은 계획판에 단계를 적고 갱신한다 | 아니요(`PlanBoard` 연결은 호스트 설정, §5) |
+| 계획 | 3단계 이상 걸리는 일은 계획판에 단계를 적고 갱신한다 | 옵트인(`TaskAgent(plan=True)`, 작업마다 계획표 하나) |
 | 조사 | 바꾸기 전에 읽는다. 읽기 도구는 승인 없이 쓴다 | 예(`PolicyGate`: kind "read"만 자동 허용) |
 | 선택 | 같은 도구·같은 인자를 반복하지 않는다. 결과가 비거나 실패하면 다른 도구나 다른 조건으로 바꾼다 | 예(반복 호출 감지·중지. 실패·빈 결과 때 대안 도구 안내는 `alternatives`를 선언한 도구만) |
 | 변경 | 현재 상태 확인 → 승인 요청 → 실행 → 검증 명령 순서. 실행한 쓰기는 다시 보내지 않는다 | 일부(승인·쓰기 재시도 금지는 강제, 순서는 지시문) |
@@ -70,12 +70,12 @@
 | KB Finder 도구(줄 단위 인용, 승인 후 웹 검색) | `kbfinder.py` | 레지스트리로 연결 |
 | 반복 호출 감지, 순환 감지 | `loop.py` (`max_repeats`, `max_cycles`) | 연결됨 |
 | 결과 재열람 | `context.py` (`ResultVault`) | 호스트가 `GoalLoop(vault=...)`로 넘기면 동작 |
-| 계획판 | `context.py` (`PlanBoard`) | 호스트가 `GoalLoop(plan=...)`로 넘기면 동작 |
+| 계획판 | `context.py` (`PlanBoard`) | 호스트가 `GoalLoop(plan=...)`로 넘기거나 `TaskAgent(plan=True)` |
 | 직전 작업 맥락 이어받기(조회한 대상, 결과) | `taskbot.py` (`focus_of`, `carry_seconds`) | 연결됨 |
 | 도구 회복(실패·빈 결과 시 대안 도구 안내), 도구 상태 기록, 비슷한 도구 설명 경고 | `tools.py` (`alternatives`, `is_empty`, `ToolStats`, `similar_descriptions`) | 연결됨(`/tools`) |
 | 위험 설정 주의 문구(SELinux·서명·TLS 검증 끄기 등) | `taskbot.py` (`risk_notes`, `RISK_RULES`) | 연결됨 |
 | 실사용 결과 라벨(correct·partial·wrong·unsafe)과 거짓 완료율 | `taskbot.py` (`/label`, `/labels`) | 연결됨(소유자 전용, 감사 기록) |
-| 메모·스킬 학습·사후 검토 | `learn.py` (`Notes`, `SkillStore`, `Reviewer`) | **연결 안 됨** |
+| 메모·스킬 학습·사후 검토 | `learn.py` (`Notes`, `SkillStore`, `Reviewer`) | 옵트인으로 연결: `TaskAgent(skills=SkillStore, reviewer=Reviewer)` — 새 작업의 시스템 글에 스킬 색인, `load_skill` 점수 기록, 끝난 작업의 사후 검토는 백그라운드 한 번에 하나, 제안은 사람 승인 대기(`allow_auto=False`) |
 | 위임·팀 | `delegate.py`, `team.py` | **연결 안 됨** |
 | 일정·감시·제안 | `proactive.py`, `automation.py` | **연결 안 됨**(게이트웨이와 분리) |
 | 사람에게 묻는 도구, 승인 보조 판정 | `assist.py` (`ask_tool`, `smart_approver`) | 연결 안 됨(차단은 `[확인 필요]`로 대신) |
@@ -177,7 +177,7 @@ python3 -m lacore.bench --cases tasks.jsonl --runner loop,task --repeats 3 \
 | 우선 | 과제 | 완료 기준 |
 |---|---|---|
 | 완료 | 직전 작업 맥락 이어받기, 도구 회복·상태·설명 경고, 위험 설정 주의 문구, 실사용 결과 라벨 | 테스트와 뮤테이션 통과(2026-12-17) |
-| P0 | 작업 모드에 스킬 학습·사후 검토·계획판 기본 연결 | 같은 과제 2회차의 호출 수가 줄어드는 벤치 결과 |
+| 코드 완료, 효과 미측정 | 작업 모드에 스킬 학습·사후 검토·계획판 연결(G3, 기본은 꺼짐) | 같은 과제 2회차의 호출 수가 줄어드는 벤치 결과(측정 M은 내부 서버가 필요) |
 | 완료 | 장기 실행 작업(호스트가 허용한 명령만, 백그라운드 실행, 완료 시 작업 재개, 재시작 후 유지; 재시작 뒤 사라진 작업은 `lost`로 두고 다시 실행하지 않음) (G2) | 허용 목록 밖 명령 거부, 완료 시 작업 재개, 재시작 테스트, 뮤테이션 통과 |
 | P0 | 호스트 평가 세트 변환과 §9 2단계 비교 | 서버에서 실행한 비교 보고서 |
 | P0 | 실제 Telegram·모델 서버로 예제 실행 | 작업 1건이 `[완료]`까지 가고 작업 파일·감사 기록 확인 |

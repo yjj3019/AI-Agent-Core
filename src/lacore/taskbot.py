@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .cancel import CancelToken
+from .context import PlanBoard
 from .errors import Reason
 from .gateway import Inbound, Reply
 from .goal import Contract, GoalLoop, GoalOutcome
@@ -201,7 +202,8 @@ class TaskAgent:
     def __init__(self, goals: GoalLoop, directory, *, system: str | None = None, verification: str = DEFAULT_VERIFICATION,
                  constraints: Sequence[str] = (), max_rounds: int = 3, retry_delays: Sequence[float] = (60, 300, 900),
                  progress: bool = True, texts: dict | None = None, clock: Callable[[], float] = time.time,
-                 limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES, jobs=None):
+                 limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES, jobs=None, reviewer=None, skills=None,
+                 plan: bool = False):
         self.goals, self.store = goals, TaskStore(directory)
         self.system, self.verification, self.constraints = system, verification, tuple(constraints)
         self.max_rounds, self.retry_delays = max(1, int(max_rounds)), tuple(float(d) for d in retry_delays)
@@ -211,6 +213,17 @@ class TaskAgent:
         self.jobs = jobs                                       # opt-in jobs.JobManager: background commands that wake a waiting task
         if jobs is not None and any(not r.readonly for r in jobs.policy.rules) and not goals.registry.allow_mutating:
             raise ValueError("the job policy has commands that change things: build the ToolRegistry with allow_mutating=True")
+        # Opt-in learning and planning (all off by default; with none of them given the behaviour is unchanged):
+        #   skills:   a learn.SkillStore. Its index joins the system text of a NEW task, the task gets load_skill, and the
+        #             skills it opened are scored when the task ends (a skill that keeps failing is retired).
+        #   reviewer: a learn.Reviewer. After a task ends it reads the transcript on a background thread, one at a time;
+        #             what it proposes waits in its queue for a person (allow_auto=False: nothing is applied unseen).
+        #   plan:     each task gets an update_plan checklist and every continuation lists the open steps.
+        self.skills, self.reviewer = skills, reviewer
+        self._plan = PlanBoard() if plan else None
+        self._loaded: dict[str, list[str]] = {}
+        self._review_busy = threading.Semaphore(1)
+        self._review_threads: list[threading.Thread] = []
         self.notify: Callable[[dict, str], None] | None = None     # set by Gateway (progress lines)
         self._routes: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -281,7 +294,7 @@ class TaskAgent:
         rec = {"id": f"{int(self.clock())}-{secrets.token_hex(3)}", "key": key, "chat": chat, "goal": text[:2000],
                "status": "running", "created": self.clock(), "rounds": 0, "retries": 0, "turns": 0, "next_at": None,
                "note": "", "events": [], "outcome": None, "pending": None, "seq": self.store.next_seq()}
-        system = self._with_carry(key)
+        system = self._with_skills(self._with_carry(key))
         rec["system"] = system
         return self._run(rec, lambda goals, lim: goals.run(contract, system, session_id=f"task:{rec['id']}",
                                                            cancel=cancel, limits=lim), cancel)
@@ -300,6 +313,16 @@ class TaskAgent:
         safe = body.replace("</earlier_task", "<\\/earlier_task")
         block = f"{CARRY_HEADER}\n<earlier_task>\n{safe}\n</earlier_task>"
         return f"{self.system}\n\n{block}" if self.system else block
+
+    def _with_skills(self, system: str | None) -> str | None:
+        """The system text plus the index of active skills (only when a SkillStore is given and has any)."""
+        if self.skills is None:
+            return system
+        try:
+            block = self.skills.index_block()
+        except Exception:
+            return system                                   # a damaged skill ledger must not stop a task
+        return f"{system}\n\n{block}" if system and block else (block or system)
 
     def decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
         rec = self.store.active(key)
@@ -371,9 +394,20 @@ class TaskAgent:
 
     def _goals_for(self, rec: dict) -> GoalLoop:
         goals = copy.copy(self.goals)                        # per-task progress callback; the shared loop is untouched
+        extra = []
         if self.jobs is not None:                            # job tools bound to this task: it sees only its own jobs
             from .jobs import job_tools
-            goals.registry = self.goals.registry.derive(*job_tools(self.jobs, rec["key"]))
+            extra += job_tools(self.jobs, rec["key"])
+        if self.skills is not None and "load_skill" not in self.goals.registry.names():
+            def opened(name: str, task=rec["id"]) -> None:
+                with self._lock:
+                    if name not in self._loaded.setdefault(task, []):
+                        self._loaded[task].append(name)
+            extra.append(self.skills.tool(on_load=opened))
+        if extra:
+            goals.registry = self.goals.registry.derive(*extra)
+        if self._plan is not None and goals.plan is None:    # one checklist per task: the board is keyed by the task's session
+            goals.plan = self._plan
         chat = rec.get("chat") or {}
         if self.progress and self.notify is not None and chat:
             inner = self.goals.on_turn
@@ -414,10 +448,10 @@ class TaskAgent:
                 changed = ", 변경 작업 실행됨" if out.mutated else ""
                 return self._end(rec, "done", proof, self.texts["done"].format(
                     goal=goal, final=out.final.strip() or "(본문 없음)", proof=proof, turns=rec["turns"], changed=changed)
-                    + self._risk(out.final))
+                    + self._risk(out.final), out=out)
             if st == "judge_unusable":
                 return self._end(rec, "unverified", out.reason, self.texts["unverified"].format(
-                    goal=goal, final=out.final.strip(), reason=out.reason or "판정 불가") + self._risk(out.final))
+                    goal=goal, final=out.final.strip(), reason=out.reason or "판정 불가") + self._risk(out.final), out=out)
             if st == "cancelled":
                 rec["outcome"] = out.dump()
                 self._end(rec, "cancelled", "stopped by the user")
@@ -437,12 +471,12 @@ class TaskAgent:
                 reason = out.error_reason.value if out.error_reason else "unknown"
                 rec["outcome"] = out.dump()
                 return self._end(rec, "failed", f"model error: {reason}",
-                                 self.texts["failed"].format(goal=goal, reason=f"모델 호출 오류({reason}). 설정을 확인해 주세요."))
+                                 self.texts["failed"].format(goal=goal, reason=f"모델 호출 오류({reason}). 설정을 확인해 주세요."), out=out)
             if st == "error" and not progressed:
                 rec["retries"] = int(rec.get("retries", 0)) + 1
                 if rec["retries"] > len(self.retry_delays):
                     return self._end(rec, "failed", f"model server unreachable after {len(self.retry_delays)} retries",
-                                     self.texts["failed"].format(goal=goal, reason="모델 서버에 계속 연결하지 못했습니다."))
+                                     self.texts["failed"].format(goal=goal, reason="모델 서버에 계속 연결하지 못했습니다."), out=out)
                 secs = int(self.retry_delays[rec["retries"] - 1])
                 return self._park(rec, out, "retry", secs, "retry", self.texts["retry"].format(
                     secs=secs, n=rec["retries"], max=len(self.retry_delays)))
@@ -463,7 +497,7 @@ class TaskAgent:
                 return Reply(self.texts["incomplete"].format(goal=goal, rounds=rec["rounds"], reason=out.reason or st,
                                                              final=out.final.strip()))
             return self._end(rec, "failed", f"unexpected goal status {st}",
-                             self.texts["failed"].format(goal=goal, reason=st))
+                             self.texts["failed"].format(goal=goal, reason=st), out=out)
 
     def _risk(self, text: str) -> str:
         return "".join(self.texts["risk"].format(label=label) for label in risk_notes(text, self.risk_rules))
@@ -474,8 +508,52 @@ class TaskAgent:
         self.store.save(rec)
         return Reply(text)
 
-    def _end(self, rec: dict, status: str, reason: str, text: str = "") -> Reply:
+    def _end(self, rec: dict, status: str, reason: str, text: str = "", out: GoalOutcome | None = None) -> Reply:
         rec.update(status=status, next_at=None, report=text[:4000], ended=self.clock())
         self._event(rec, status, reason)
         self.store.save(rec)
+        self._learn(rec, status, out)
         return Reply(text or reason, "done" if status in ("done", "unverified") else status)
+
+    def _learn(self, rec: dict, status: str, out: GoalOutcome | None) -> None:
+        """After a task ended: score the skills it opened and hand the transcript to the reviewer. Never raises and never
+        delays the reply: the review runs on its own thread, one at a time (it uses the model server too)."""
+        with self._lock:
+            opened = self._loaded.pop(rec["id"], [])
+        if status not in ("done", "unverified", "failed"):
+            return                                           # cancelled, blocked, waiting...: nothing was learned about a skill
+        ok = status == "done"
+        if self.skills is not None:
+            for name in opened:
+                try:
+                    self.skills.record(name, ok, int(rec.get("turns", 0)))
+                except Exception:
+                    pass
+        if self.reviewer is None or out is None or not isinstance(getattr(out, "state", None), dict):
+            return
+        if status == "failed" and not getattr(self.reviewer, "learn_from_failure", False):
+            return                                           # a failed run costs a model call: only when the reviewer asks for it
+        messages = list(out.state.get("messages") or [])
+        if not messages or not self._review_busy.acquire(blocking=False):
+            return                                           # busy: this transcript is not reviewed later
+
+        def run() -> None:
+            try:
+                self.reviewer.review(messages, succeeded=ok, allow_auto=False)   # unattended: nothing is applied unseen
+            except Exception:
+                pass                                         # learning is a bonus; it must never touch the task
+            finally:
+                self._review_busy.release()
+        t = threading.Thread(target=run, daemon=True, name="task-review")
+        with self._lock:
+            self._review_threads = [x for x in self._review_threads if x.is_alive()] + [t]
+        t.start()
+
+    def wait_reviews(self, timeout: float = 30.0) -> bool:
+        """Wait for background reviews that are running (a host shutting down, or a test). True when none is left."""
+        end = time.monotonic() + timeout
+        with self._lock:
+            threads = list(self._review_threads)
+        for t in threads:
+            t.join(max(0.0, end - time.monotonic()))
+        return not any(t.is_alive() for t in threads)
