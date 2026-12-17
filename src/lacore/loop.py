@@ -288,6 +288,7 @@ class _Run:
     cont_from: int | None = None                # index in msgs where the continuation exchange began
     held: str = ""                              # the unfinished last line taken off before asking for more
     note: str | None = None     # added to the system prompt of every request of this run, never to the history
+    steered: list = field(default_factory=list)   # steer texts added for the request now in flight (see AgentLoop.inbox)
     nogain: int = 0             # consecutive compactions that left the context over its target (see AgentLoop._compress)
 
 
@@ -303,7 +304,8 @@ class AgentLoop:
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
                  repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0,
                  max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True,
-                 promise_check: bool = False, inbox: Callable[[str], list[str]] | None = None):
+                 promise_check: bool = False, inbox: Callable[[str], list[str]] | None = None,
+                 on_unseen: Callable[[str, list[str]], None] | None = None):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -348,6 +350,7 @@ class AgentLoop:
         self.max_continuations, self.repetition_chars = max(0, int(max_continuations)), max(0, int(repetition_chars))
         self.line_resume = bool(line_resume)
         self.promise_check = bool(promise_check)
+        self.on_unseen = on_unseen              # on_unseen(session_id, texts): the request that carried these texts failed; keep them
         self.inbox = inbox                      # opt-in inbox(session_id) -> texts a person sent meanwhile: added before the next request
         self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
@@ -599,12 +602,22 @@ class AgentLoop:
         if not texts:
             return
         cut = " [cut]"
+        st.steered = list(texts)
         body = STEER_HEADER + "\n" + "\n---\n".join(t if len(t) <= STEER_MAX_CHARS else t[:STEER_MAX_CHARS] + cut for t in texts)
         last = st.msgs[-1] if st.msgs else None
         if last is not None and last.get("role") == "user":
             st.msgs[-1] = {**last, "content": _fold_content(last.get("content"), body)}
         else:
             st.msgs.append({"role": "user", "content": body})
+
+    def _give_back(self, st: _Run) -> None:
+        """The request that carried steer texts did not get an answer: hand the texts back, so a later request has them."""
+        texts, st.steered = st.steered, []
+        if texts and self.on_unseen is not None:
+            try:
+                self.on_unseen(st.session, texts)
+            except Exception:
+                pass
 
     def _drive(self, st: _Run) -> RunResult:
         schemas = self._schemas()
@@ -622,13 +635,16 @@ class AgentLoop:
                 undo = self._apply_nudge(st)
                 try:
                     res = self._call(st, schemas)
+                    st.steered = []                   # answered: the model has seen them
                 finally:
                     undo()
             except _BudgetStop as e:
+                self._give_back(st)
                 if st.parts:                              # keep the pieces already written
                     return self._finish_parts(st, "", "budget")
                 return self._done(st, str(e), "budget")
             except LLMError as e:
+                self._give_back(st)
                 if st.parts:                              # a continuation failed: the earlier pieces are not lost
                     return self._finish_parts(st, "", "cancelled" if st.cancel.is_set() else "truncated")
                 if st.cancel.is_set():

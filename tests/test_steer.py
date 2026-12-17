@@ -89,6 +89,24 @@ class InTheLoop(unittest.TestCase):
         res, seen = self.run_loop(broken, [lambda m: reply("fine")])
         self.assertEqual(res.final, "fine")
 
+    def test_a_message_the_model_already_answered_is_not_handed_back_when_a_later_request_fails(self):
+        from lacore.errors import LLMError, Reason
+        pending, given_back, step = [["use the second server"], []], [], []
+
+        def inbox(session):
+            return pending.pop(0) if pending else []
+
+        def model(name, messages, tools, **_):
+            step.append(1)
+            if len(step) == 1:
+                return reply(None, [tool_call()], "tool_calls")              # request 1 carries the message and works
+            raise LLMError(Reason.AUTH, "bad key")                            # request 2 fails, with nothing new from the inbox
+        loop = AgentLoop(Router(Scripted(model), role_map=ROLES, cooldown_base=0.0), registry(), PolicyGate(), inbox=inbox,
+                         on_unseen=lambda session, texts: given_back.append(texts))
+        res = loop.run("check the host", session_id="s1")
+        self.assertEqual(res.stop_reason, "error")
+        self.assertEqual(given_back, [])                                      # the model answered request 1, which carried it
+
     def test_blank_messages_add_nothing(self):
         res, seen = self.run_loop(lambda s: ["", "   "], [lambda m: reply("ok")])
         self.assertNotIn(STEER_HEADER, json.dumps(seen[0]))
@@ -195,6 +213,29 @@ class Steered(Base):
         self.assertFalse(agent.steer("k", "one too many"))
         self.assertEqual(len(agent.take_steered("k")), 20)
         self.assertEqual(agent.take_steered("k"), [])
+
+    def test_a_message_read_for_a_request_that_then_fails_is_not_lost(self):
+        from lacore.errors import LLMError, Reason
+        left = [4]                                                            # enough failures in a row to end one attempt
+
+        def then(messages, n):
+            if n == 1:
+                return reply(None, [tool_call()], "tool_calls")
+            if left[0] > 0:
+                left[0] -= 1
+                raise LLMError(Reason.NETWORK, "model server unreachable")      # the requests that carried the message fail
+            return reply("done after the retry")
+        m = Model([self.blocking_worker(then)], [verdict("done", "ok")])
+        agent, gw = self.build_live(m, registry_=registry())
+        gw.handle(dm("check the host"))
+        self.assertTrue(self.entered.wait(10))
+        self.assertEqual(gw.handle(dm("also check db03")), "steered")
+        self.go.set()
+        self.assertTrue(self.finished(), self.sent)                             # the next round of the same task got there
+        failed_requests = [r for r in self.requests[1:] if not any("done after the retry" in str(x.get("content")) for x in r)]
+        self.assertGreaterEqual(len(self.requests), 4)                          # several requests failed before one worked
+        last = [str(x.get("content")) for x in self.requests[-1]]
+        self.assertEqual(sum("also check db03" in c for c in last), 1)         # after the failures the model still gets it, once
 
     def test_a_steer_that_raises_falls_back_to_the_queue(self):
         m = Model([self.blocking_worker(lambda messages, n: reply(f"answer {n}"))], [verdict("done", "ok")])

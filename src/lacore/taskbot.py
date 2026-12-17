@@ -297,6 +297,11 @@ class TaskAgent:
             q.append(text)
             return True
 
+    def return_steered(self, key: str, texts: list[str]) -> None:
+        """Put messages back at the front: the request that carried them failed, so the model has not seen them."""
+        with self._lock:
+            self._steer.setdefault(key, [])[:0] = [t for t in texts if t]
+
     def take_steered(self, key: str) -> list[str]:
         """Remove and return the messages for `key` that no request has carried yet (oldest first)."""
         with self._lock:
@@ -498,7 +503,8 @@ class TaskAgent:
         if self._plan is not None and goals.plan is None:    # one checklist per task: the board is keyed by the task's session
             goals.plan = self._plan
         if self.steer_enabled:                                # this task's loop asks for what was sent to its conversation
-            goals.loop_kwargs = {**self.goals.loop_kwargs, "inbox": lambda session, key=rec["key"]: self.take_steered(key)}
+            goals.loop_kwargs = {**self.goals.loop_kwargs, "inbox": lambda session, key=rec["key"]: self.take_steered(key),
+                                 "on_unseen": lambda session, texts, key=rec["key"]: self.return_steered(key, texts)}
         if self.checkpoint is not None and goals.checkpoint is None:
             goals.checkpoint, goals.run_prefix = self.checkpoint, f"task:{rec['id']}"
         chat = rec.get("chat") or {}
