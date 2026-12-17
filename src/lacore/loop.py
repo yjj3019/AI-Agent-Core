@@ -110,6 +110,9 @@ def _fold_content(old, new):
     return [*_parts(old), {"type": "text", "text": FOLD_SEP.strip("\n")}, *_parts(new)]
 
 
+STEER_HEADER = ("The user sent the following while you were working. Take it into account from your next step on; it does "
+                "not replace the original request unless it says so.")
+STEER_MAX_CHARS = 4000                  # per message: a flood from a chat must not fill the context
 CONTINUE_NOTICE = "Your answer was cut off by the output limit."
 CONTINUE_REDO_LINE = ("Your last line was unfinished and has been removed: continue with that line, written again in full, "
                       "then go on.")
@@ -285,6 +288,7 @@ class _Run:
     cont_from: int | None = None                # index in msgs where the continuation exchange began
     held: str = ""                              # the unfinished last line taken off before asking for more
     note: str | None = None     # added to the system prompt of every request of this run, never to the history
+    steered: list = field(default_factory=list)   # steer texts added for the request now in flight (see AgentLoop.inbox)
     nogain: int = 0             # consecutive compactions that left the context over its target (see AgentLoop._compress)
 
 
@@ -300,7 +304,8 @@ class AgentLoop:
                  max_repeats: int = 8, vault=None, empty_nudge: str | None = None,
                  repair_history: str | None = None, checkpoint=None, ledger=None, max_cycles: int = 0,
                  max_continuations: int = 3, repetition_chars: int = 16000, line_resume: bool = True,
-                 promise_check: bool = False):
+                 promise_check: bool = False, inbox: Callable[[str], list[str]] | None = None,
+                 on_unseen: Callable[[str, list[str]], None] | None = None):
         """cancel / limits / on_delta here are DEFAULTS for run(); pass them to run() per request when one
         loop serves several sessions.
         vision_fallback_role: when the chain has no vision model, images are captioned by this role
@@ -345,6 +350,8 @@ class AgentLoop:
         self.max_continuations, self.repetition_chars = max(0, int(max_continuations)), max(0, int(repetition_chars))
         self.line_resume = bool(line_resume)
         self.promise_check = bool(promise_check)
+        self.on_unseen = on_unseen              # on_unseen(session_id, texts): the request that carried these texts failed; keep them
+        self.inbox = inbox                      # opt-in inbox(session_id) -> texts a person sent meanwhile: added before the next request
         self.max_cycles = max(2, int(max_cycles)) if max_cycles else 0     # 1 would flag any two different calls
         self.repair_history = repair_history    # opt-in cause ("interrupted", "cancelled", ...): fill missing tool results
         self.ledger = ledger                    # opt-in ground.EvidenceLedger: every tool result kept, even if compressed away
@@ -456,8 +463,9 @@ class AgentLoop:
 
     def resume(self, result: RunResult, decisions: dict[str, str], session_id: str | None = None,
                cancel=None, limits: RunBudget | None = None,
-               on_delta: Callable[[str], None] | None = None, note: str | None = None) -> RunResult:
-        """Continue a run that stopped with `needs_approval`. decisions: call_id -> once|session|deny
+               on_delta: Callable[[str], None] | None = None, note: str | None = None,
+               run_id: str | None = None) -> RunResult:
+        """Continue a run that stopped with `needs_approval`. run_id: with a checkpoint store, the continuation is saved under this id. decisions: call_id -> once|session|deny
         (missing ids are denied). Single use; bound to the original session (a different `session_id`
         is refused); the saved calls must match their signature."""
         rs = result.resume_state
@@ -487,13 +495,19 @@ class AgentLoop:
                   on_delta or self.on_delta, usage={**_NEW_USAGE(), **rs["usage"]}, it=int(rs["iterations"]),
                   mutated=bool(rs["mutated"]))
         st.note = note
+        st.run_id = run_id if self.checkpoint is not None else None
         if st.cancel.is_set():                      # cancelled while waiting for the human: run nothing
             return self._done(st, "", "cancelled")
         outcome = self._exec_batch(rs["calls"], rs["content"], rs["from_text"], st, decisions,
                                    set(rs["pending_ids"]), set(rs["pre_ok"]), rs["pending_targets"])
-        if outcome is not None:                     # approvals asked again for a *new* pending call
-            return outcome
-        return self._drive(st)
+        if outcome is None:
+            self._save_checkpoint(st)               # the approved calls ran: a crash from here keeps their results
+        res = outcome if outcome is not None else self._drive(st)      # a *new* pending call returns its outcome as is
+        try:
+            self._save_checkpoint(st, done=True, stop=res.stop_reason)
+        except Exception:
+            pass
+        return res
 
     def resume_from_state(self, state: dict, decisions: dict[str, str], session_id: str | None = None, **kw) -> RunResult:
         try:
@@ -583,6 +597,35 @@ class AgentLoop:
         return undo
 
     # -- main loop -----------------------------------------------------------
+    def _take_steer(self, st: _Run) -> None:
+        """Add what a person sent while the run was working as a user message (joined to the last one when that is a user
+        message, so roles keep alternating). The texts are removed from the inbox by asking for them: none is lost here."""
+        if self.inbox is None:
+            return
+        try:
+            texts = [str(t).strip() for t in (self.inbox(st.session) or []) if str(t).strip()]
+        except Exception:
+            return                                   # an inbox that fails must not stop the run
+        if not texts:
+            return
+        cut = " [cut]"
+        st.steered = list(texts)
+        body = STEER_HEADER + "\n" + "\n---\n".join(t if len(t) <= STEER_MAX_CHARS else t[:STEER_MAX_CHARS] + cut for t in texts)
+        last = st.msgs[-1] if st.msgs else None
+        if last is not None and last.get("role") == "user":
+            st.msgs[-1] = {**last, "content": _fold_content(last.get("content"), body)}
+        else:
+            st.msgs.append({"role": "user", "content": body})
+
+    def _give_back(self, st: _Run) -> None:
+        """The request that carried steer texts did not get an answer: hand the texts back, so a later request has them."""
+        texts, st.steered = st.steered, []
+        if texts and self.on_unseen is not None:
+            try:
+                self.on_unseen(st.session, texts)
+            except Exception:
+                pass
+
     def _drive(self, st: _Run) -> RunResult:
         schemas = self._schemas()
         use_text = self._text_mode or self.text_tool_calls is True
@@ -592,19 +635,23 @@ class AgentLoop:
                 if st.parts:                              # cancelled between pieces: keep what was written
                     return self._finish_parts(st, "", "cancelled")
                 return self._done(st, "", "cancelled")
+            self._take_steer(st)
             try:
                 st.msgs = self._compress(st, int(max(self.budget.compress_at - _schema_tokens(schemas),
                                                      self.budget.compress_at // 2) / max(1.0, self.token_ratio)))
                 undo = self._apply_nudge(st)
                 try:
                     res = self._call(st, schemas)
+                    st.steered = []                   # answered: the model has seen them
                 finally:
                     undo()
             except _BudgetStop as e:
+                self._give_back(st)
                 if st.parts:                              # keep the pieces already written
                     return self._finish_parts(st, "", "budget")
                 return self._done(st, str(e), "budget")
             except LLMError as e:
+                self._give_back(st)
                 if st.parts:                              # a continuation failed: the earlier pieces are not lost
                     return self._finish_parts(st, "", "cancelled" if st.cancel.is_set() else "truncated")
                 if st.cancel.is_set():
@@ -619,7 +666,7 @@ class AgentLoop:
             if not calls:
                 ignored = bool(res.tool_calls and not schemas and not self._text_mode)
                 cut = res.finish_reason == "length"
-                res.content = _drop_leading_think(res.content, cut)
+                res.content = _drop_leading_think(res.content or "", cut)
                 if schemas and not cut and not st.parts and self.text_tool_calls is None:
                     # native tools are on, so a call written as text is neither run nor an answer
                     written = extract_text_tool_calls(res.content, tagged_only=True)

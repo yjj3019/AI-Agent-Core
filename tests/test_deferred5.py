@@ -290,10 +290,12 @@ class CheckpointFixes(unittest.TestCase):
         out = AgentLoop(Script({"tool": "probe"}, "ok"), reg).run("go", run_id="ignored")
         self.assertEqual(out.final, "ok")
 
-    def test_goal_loop_refuses_a_checkpoint_it_could_not_use(self):
-        with tempfile.TemporaryDirectory() as d:
-            with self.assertRaises(ValueError):
-                GoalLoop(Script("x"), checkpoint=CheckpointStore(Path(d) / "c.db"))
+    def test_goal_loop_takes_a_checkpoint_store_and_names_each_turn(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            store = CheckpointStore(Path(d) / "c.db")
+            goals = GoalLoop(Script("x"), checkpoint=store, run_prefix="job-7")
+            self.assertIs(goals.checkpoint, store)
+            self.assertEqual(goals.run_prefix, "job-7")
 
     def test_gate_budget_is_counted_per_named_check(self):
         n = [0]

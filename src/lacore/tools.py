@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import errno
 import http.client
 import json
 import os
@@ -129,8 +130,12 @@ def _may_have_happened(e: BaseException) -> bool:
         e = e.reason
     if isinstance(e, (ConnectionRefusedError, http.client.InvalidURL)):
         return False
+    if isinstance(e, OSError) and e.errno == errno.ENETDOWN:      # the network went down; the request may have left first
+        return True
+    # A plain ssl.SSLError (handshake, certificate) is NOT listed: it fails before anything is sent. SSLZeroReturnError
+    # (the other side closed the TLS session) and a bare EOFError (the stream ended) can come after the request went out.
     return isinstance(e, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, http.client.HTTPException,
-                          ssl.SSLEOFError))
+                          ssl.SSLEOFError, ssl.SSLZeroReturnError, EOFError))
 
 
 class ToolRegistry:

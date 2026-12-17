@@ -145,10 +145,12 @@ def numbered(text: str, start_line: int = 1, max_chars: int = MAX_PAGE_CHARS) ->
     return "\n".join(out), None
 
 
-def kbfinder_tools(kb: KbFinder, web: bool = False) -> list[ToolSpec]:
+def kbfinder_tools(kb: KbFinder, web: bool = False, guarded: dict | None = None) -> list[ToolSpec]:
     """Read tools for an AgentLoop / GoalLoop registry. `web=True` adds the two public web search tools; the second
     has kind "send" and readonly=False (a query leaves the machine), so the registry must be built with
-    allow_mutating=True and a PolicyGate asks for approval before the public query leaves."""
+    allow_mutating=True and a PolicyGate asks for approval before the public query leaves.
+    guarded: opt-in toolguard options (e.g. {"ttl": 300, "fail_threshold": 3}); the read tools then get a short cache, one
+    flight per identical call and a circuit breaker, so a slow or down KB Finder is not hammered. Writes are never guarded."""
 
     def kb_search(query: str, page: int = 1):
         return _fence(_items(kb.search(query, page=page)))
@@ -211,4 +213,7 @@ def kbfinder_tools(kb: KbFinder, web: bool = False) -> list[ToolSpec]:
                      {"type": "object", "properties": {"query": q, "public_query": {"type": "string", "maxLength": 240}},
                       "required": ["query", "public_query"]}, kb_web_search, readonly=False, kind="send"),
         ]
+    if guarded is not None:
+        from .toolguard import guard
+        tools = [guard(t, **guarded) if t.kind == "read" and t.readonly else t for t in tools]
     return tools

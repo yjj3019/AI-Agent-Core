@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .cancel import CancelToken
+from .context import PlanBoard
 from .errors import Reason
 from .gateway import Inbound, Reply
 from .goal import Contract, GoalLoop, GoalOutcome
@@ -58,6 +59,7 @@ NOTES = {
                "action, then continue.",
     "retry": "The model server was unreachable. Check the current state before repeating any action, then continue.",
     "wait": "The wait is over. Check whether what you were waiting for has finished, then continue.",
+    "job": "A background job of this task has ended. Read its status and output first, then continue.",
 }
 
 TEXTS = {
@@ -200,13 +202,38 @@ class TaskAgent:
     def __init__(self, goals: GoalLoop, directory, *, system: str | None = None, verification: str = DEFAULT_VERIFICATION,
                  constraints: Sequence[str] = (), max_rounds: int = 3, retry_delays: Sequence[float] = (60, 300, 900),
                  progress: bool = True, texts: dict | None = None, clock: Callable[[], float] = time.time,
-                 limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES):
+                 limits=None, carry_seconds: float = 24 * 3600, risk_rules=RISK_RULES, jobs=None, reviewer=None, skills=None,
+                 plan: bool = False, checkpoint=None, steer: bool = False):
         self.goals, self.store = goals, TaskStore(directory)
         self.system, self.verification, self.constraints = system, verification, tuple(constraints)
         self.max_rounds, self.retry_delays = max(1, int(max_rounds)), tuple(float(d) for d in retry_delays)
         self.progress, self.clock, self.limits = progress, clock, limits
         self.texts = {**TEXTS, **(texts or {})}
         self.carry_seconds, self.risk_rules = float(carry_seconds), tuple(risk_rules)
+        self.jobs = jobs                                       # opt-in jobs.JobManager: background commands that wake a waiting task
+        if jobs is not None and any(not r.readonly for r in jobs.policy.rules) and not goals.registry.allow_mutating:
+            raise ValueError("the job policy has commands that change things: build the ToolRegistry with allow_mutating=True")
+        # Opt-in learning and planning (all off by default; with none of them given the behaviour is unchanged):
+        #   skills:   a learn.SkillStore. Its index joins the system text of a NEW task, the task gets load_skill, and the
+        #             skills it opened are scored when the task ends (a skill that keeps failing is retired).
+        #   reviewer: a learn.Reviewer. After a task ends it reads the transcript on a background thread, one at a time;
+        #             what it proposes waits in its queue for a person (allow_auto=False: nothing is applied unseen).
+        #   plan:     each task gets an update_plan checklist and every continuation lists the open steps.
+        #   checkpoint: a resume.CheckpointStore. Each turn is saved after every tool batch under "task:<id>:<n>"; a task
+        #             whose process died mid-turn continues from those messages (tool results kept, calls with no result
+        #             marked "may have been applied") instead of from the end of the last finished round.
+        self.skills, self.reviewer = skills, reviewer
+        self.checkpoint = checkpoint
+        #   steer: with Gateway(busy="steer"), what a person sends while a task runs goes into that task's next model
+        #             request (AgentLoop inbox) instead of waiting in the gateway queue. What the task did not get to see
+        #             before it stopped is handed back to the gateway (take_steered) and becomes the next turn: none is lost.
+        self.steer_enabled = bool(steer)
+        self._steer: dict[str, list[str]] = {}
+        self._turning: set[str] = set()
+        self._plan = PlanBoard() if plan else None
+        self._loaded: dict[str, list[str]] = {}
+        self._review_busy = threading.Semaphore(1)
+        self._review_threads: list[threading.Thread] = []
         self.notify: Callable[[dict, str], None] | None = None     # set by Gateway (progress lines)
         self._routes: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -234,7 +261,12 @@ class TaskAgent:
         """Tasks whose wait or retry time has come, as the chat to wake. Each is handed out once."""
         now, out = self.clock(), []
         for rec in self.store.all():
-            if rec.get("status") in ("waiting", "retry") and rec.get("next_at") is not None and rec["next_at"] <= now:
+            parked = rec.get("status") in ("waiting", "retry") and rec.get("next_at") is not None
+            by_job = bool(parked and rec["status"] == "waiting" and self.jobs is not None
+                          and self.jobs.pop_finished(rec["id"]))           # a job of this task ended: no need to wait on
+            if parked and (rec["next_at"] <= now or by_job):
+                if by_job:
+                    rec["note"] = "job"
                 rec["next_at"] = None
                 self.store.save(rec)
                 c = rec["chat"]
@@ -244,6 +276,38 @@ class TaskAgent:
 
     # ---- BotAgent ----------------------------------------------------------------------------------------------
     def turn(self, key: str, text: str, cancel: CancelToken) -> Reply:
+        with self._lock:
+            self._turning.add(key)
+        try:
+            return self._turn(key, text, cancel)
+        finally:
+            with self._lock:
+                self._turning.discard(key)
+
+    def steer(self, key: str, text: str) -> bool:
+        """Hand a message to the task that is running for `key`. False (the caller queues it) when steering is off, no
+        turn is running for this key, or too many are already waiting."""
+        text = (text or "").strip()
+        with self._lock:
+            if not self.steer_enabled or not text or key not in self._turning:
+                return False
+            q = self._steer.setdefault(key, [])
+            if len(q) >= 20:
+                return False
+            q.append(text)
+            return True
+
+    def return_steered(self, key: str, texts: list[str]) -> None:
+        """Put messages back at the front: the request that carried them failed, so the model has not seen them."""
+        with self._lock:
+            self._steer.setdefault(key, [])[:0] = [t for t in texts if t]
+
+    def take_steered(self, key: str) -> list[str]:
+        """Remove and return the messages for `key` that no request has carried yet (oldest first)."""
+        with self._lock:
+            return self._steer.pop(key, [])
+
+    def _turn(self, key: str, text: str, cancel: CancelToken) -> Reply:
         rec = self.store.active(key)
         text = text.strip()
         if not text:                                        # a wake-up from due(), not a person
@@ -252,9 +316,19 @@ class TaskAgent:
             if not rec.get("outcome"):                      # stopped before anything was saved: start the goal again
                 contract = Contract(goal=rec["goal"], verification=self.verification, constraints=self.constraints)
                 system = rec.get("system", self.system)
+                cut = self._interrupted(rec, 0)             # ...but keep what the cut-short first turn already did
+                if cut is not None:
+                    msgs, n, did = cut
+                    return self._run(rec, lambda goals, lim: goals.run(
+                        contract, system, session_id=f"task:{rec['id']}", cancel=cancel, limits=lim, history=msgs,
+                        note=NOTES["restart"], runs=n, mutated=did), cancel)
                 return self._run(rec, lambda goals, lim: goals.run(contract, system, session_id=f"task:{rec['id']}",
                                                                    cancel=cancel, limits=lim), cancel)
             outcome = GoalOutcome.load(rec["outcome"])
+            cut = self._interrupted(rec, int(outcome.state.get("runs", 0)))
+            if cut is not None:                             # a turn after the saved round was cut short: continue from it
+                outcome.state["messages"], outcome.state["runs"] = cut[0], cut[1]
+                outcome.state["mutated"] = bool(outcome.state.get("mutated")) or cut[2]     # the cut turn may have changed something
             note = NOTES.get(rec.get("note") or "", NOTES["wait"] if rec["status"] == "waiting" else NOTES["retry"])
             return self._run(rec, lambda goals, lim: goals.continue_(outcome, note, cancel=cancel, limits=lim), cancel)
         if rec is not None and rec["status"] == "needs_approval":
@@ -272,7 +346,7 @@ class TaskAgent:
         rec = {"id": f"{int(self.clock())}-{secrets.token_hex(3)}", "key": key, "chat": chat, "goal": text[:2000],
                "status": "running", "created": self.clock(), "rounds": 0, "retries": 0, "turns": 0, "next_at": None,
                "note": "", "events": [], "outcome": None, "pending": None, "seq": self.store.next_seq()}
-        system = self._with_carry(key)
+        system = self._with_skills(self._with_carry(key))
         rec["system"] = system
         return self._run(rec, lambda goals, lim: goals.run(contract, system, session_id=f"task:{rec['id']}",
                                                            cancel=cancel, limits=lim), cancel)
@@ -292,7 +366,59 @@ class TaskAgent:
         block = f"{CARRY_HEADER}\n<earlier_task>\n{safe}\n</earlier_task>"
         return f"{self.system}\n\n{block}" if self.system else block
 
+    def _interrupted(self, rec: dict, saved_runs: int) -> tuple[list[dict], int, bool] | None:
+        """(messages, turn number, whether it changed anything) of the newest checkpointed turn of this task that started after the saved round, with
+        calls that have no result filled in as "may have been applied"; None when there is none or the store cannot be
+        read (the task then continues from its saved state, as it always did)."""
+        if self.checkpoint is None:
+            return None
+        prefix = f"task:{rec['id']}:"
+        try:
+            best = None
+            for run in self.checkpoint.runs():
+                if run.startswith(prefix) and run[len(prefix):].isdigit() and int(run[len(prefix):]) > saved_runs:
+                    n = int(run[len(prefix):])
+                    if best is None or n > best[0]:
+                        best = (n, run)
+            row = self.checkpoint.latest(best[1]) if best else None
+            msgs = (row or {}).get("state", {}).get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                return None
+            from .resume import repair_history
+            return repair_history(msgs, "interrupted")[0], best[0], bool(row["state"].get("mutated"))
+        except Exception:
+            return None
+
+    def _forget_checkpoints(self, rec: dict) -> None:
+        if self.checkpoint is None:
+            return
+        try:
+            for run in self.checkpoint.runs():
+                if run.startswith(f"task:{rec['id']}:"):
+                    self.checkpoint.delete(run)
+        except Exception:
+            pass                                             # a full disk must not fail the end of a task
+
+    def _with_skills(self, system: str | None) -> str | None:
+        """The system text plus the index of active skills (only when a SkillStore is given and has any)."""
+        if self.skills is None:
+            return system
+        try:
+            block = self.skills.index_block()
+        except Exception:
+            return system                                   # a damaged skill ledger must not stop a task
+        return f"{system}\n\n{block}" if system and block else (block or system)
+
     def decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
+        with self._lock:
+            self._turning.add(key)
+        try:
+            return self._decide(key, approve, cancel)
+        finally:
+            with self._lock:
+                self._turning.discard(key)
+
+    def _decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
         rec = self.store.active(key)
         if rec is None or rec["status"] != "needs_approval" or not rec.get("pending"):
             return None
@@ -311,6 +437,7 @@ class TaskAgent:
             rec["status"], rec["next_at"] = "cancelled", None
             self._event(rec, "cancelled", "new conversation")
             self.store.save(rec)
+            self._forget_checkpoints(rec)
 
     def command(self, name: str, key: str, m: Inbound) -> str:
         if name == "label":
@@ -362,6 +489,25 @@ class TaskAgent:
 
     def _goals_for(self, rec: dict) -> GoalLoop:
         goals = copy.copy(self.goals)                        # per-task progress callback; the shared loop is untouched
+        extra = []
+        if self.jobs is not None:                            # job tools bound to this task: it sees only its own jobs
+            from .jobs import job_tools
+            extra += job_tools(self.jobs, rec["id"])
+        if self.skills is not None and "load_skill" not in self.goals.registry.names():
+            def opened(name: str, task=rec["id"]) -> None:
+                with self._lock:
+                    if name not in self._loaded.setdefault(task, []):
+                        self._loaded[task].append(name)
+            extra.append(self.skills.tool(on_load=opened))
+        if extra:
+            goals.registry = self.goals.registry.derive(*extra)
+        if self._plan is not None and goals.plan is None:    # one checklist per task: the board is keyed by the task's session
+            goals.plan = self._plan
+        if self.steer_enabled:                                # this task's loop asks for what was sent to its conversation
+            goals.loop_kwargs = {**self.goals.loop_kwargs, "inbox": lambda session, key=rec["key"]: self.take_steered(key),
+                                 "on_unseen": lambda session, texts, key=rec["key"]: self.return_steered(key, texts)}
+        if self.checkpoint is not None and goals.checkpoint is None:
+            goals.checkpoint, goals.run_prefix = self.checkpoint, f"task:{rec['id']}"
         chat = rec.get("chat") or {}
         if self.progress and self.notify is not None and chat:
             inner = self.goals.on_turn
@@ -402,10 +548,10 @@ class TaskAgent:
                 changed = ", 변경 작업 실행됨" if out.mutated else ""
                 return self._end(rec, "done", proof, self.texts["done"].format(
                     goal=goal, final=out.final.strip() or "(본문 없음)", proof=proof, turns=rec["turns"], changed=changed)
-                    + self._risk(out.final))
+                    + self._risk(out.final), out=out)
             if st == "judge_unusable":
                 return self._end(rec, "unverified", out.reason, self.texts["unverified"].format(
-                    goal=goal, final=out.final.strip(), reason=out.reason or "판정 불가") + self._risk(out.final))
+                    goal=goal, final=out.final.strip(), reason=out.reason or "판정 불가") + self._risk(out.final), out=out)
             if st == "cancelled":
                 rec["outcome"] = out.dump()
                 self._end(rec, "cancelled", "stopped by the user")
@@ -425,12 +571,12 @@ class TaskAgent:
                 reason = out.error_reason.value if out.error_reason else "unknown"
                 rec["outcome"] = out.dump()
                 return self._end(rec, "failed", f"model error: {reason}",
-                                 self.texts["failed"].format(goal=goal, reason=f"모델 호출 오류({reason}). 설정을 확인해 주세요."))
+                                 self.texts["failed"].format(goal=goal, reason=f"모델 호출 오류({reason}). 설정을 확인해 주세요."), out=out)
             if st == "error" and not progressed:
                 rec["retries"] = int(rec.get("retries", 0)) + 1
                 if rec["retries"] > len(self.retry_delays):
                     return self._end(rec, "failed", f"model server unreachable after {len(self.retry_delays)} retries",
-                                     self.texts["failed"].format(goal=goal, reason="모델 서버에 계속 연결하지 못했습니다."))
+                                     self.texts["failed"].format(goal=goal, reason="모델 서버에 계속 연결하지 못했습니다."), out=out)
                 secs = int(self.retry_delays[rec["retries"] - 1])
                 return self._park(rec, out, "retry", secs, "retry", self.texts["retry"].format(
                     secs=secs, n=rec["retries"], max=len(self.retry_delays)))
@@ -451,7 +597,7 @@ class TaskAgent:
                 return Reply(self.texts["incomplete"].format(goal=goal, rounds=rec["rounds"], reason=out.reason or st,
                                                              final=out.final.strip()))
             return self._end(rec, "failed", f"unexpected goal status {st}",
-                             self.texts["failed"].format(goal=goal, reason=st))
+                             self.texts["failed"].format(goal=goal, reason=st), out=out)
 
     def _risk(self, text: str) -> str:
         return "".join(self.texts["risk"].format(label=label) for label in risk_notes(text, self.risk_rules))
@@ -462,8 +608,53 @@ class TaskAgent:
         self.store.save(rec)
         return Reply(text)
 
-    def _end(self, rec: dict, status: str, reason: str, text: str = "") -> Reply:
+    def _end(self, rec: dict, status: str, reason: str, text: str = "", out: GoalOutcome | None = None) -> Reply:
         rec.update(status=status, next_at=None, report=text[:4000], ended=self.clock())
         self._event(rec, status, reason)
         self.store.save(rec)
+        self._forget_checkpoints(rec)
+        self._learn(rec, status, out)
         return Reply(text or reason, "done" if status in ("done", "unverified") else status)
+
+    def _learn(self, rec: dict, status: str, out: GoalOutcome | None) -> None:
+        """After a task ended: score the skills it opened and hand the transcript to the reviewer. Never raises and never
+        delays the reply: the review runs on its own thread, one at a time (it uses the model server too)."""
+        with self._lock:
+            opened = self._loaded.pop(rec["id"], [])
+        if status not in ("done", "unverified", "failed"):
+            return                                           # cancelled, blocked, waiting...: nothing was learned about a skill
+        ok = status == "done"
+        if self.skills is not None:
+            for name in opened:
+                try:
+                    self.skills.record(name, ok, int(rec.get("turns", 0)))
+                except Exception:
+                    pass
+        if self.reviewer is None or out is None or not isinstance(getattr(out, "state", None), dict):
+            return
+        if status == "failed" and not getattr(self.reviewer, "learn_from_failure", False):
+            return                                           # a failed run costs a model call: only when the reviewer asks for it
+        messages = list(out.state.get("messages") or [])
+        if not messages or not self._review_busy.acquire(blocking=False):
+            return                                           # busy: this transcript is not reviewed later
+
+        def run() -> None:
+            try:
+                self.reviewer.review(messages, succeeded=ok, allow_auto=False)   # unattended: nothing is applied unseen
+            except Exception:
+                pass                                         # learning is a bonus; it must never touch the task
+            finally:
+                self._review_busy.release()
+        t = threading.Thread(target=run, daemon=True, name="task-review")
+        with self._lock:
+            self._review_threads = [x for x in self._review_threads if x.is_alive()] + [t]
+        t.start()
+
+    def wait_reviews(self, timeout: float = 30.0) -> bool:
+        """Wait for background reviews that are running (a host shutting down, or a test). True when none is left."""
+        end = time.monotonic() + timeout
+        with self._lock:
+            threads = list(self._review_threads)
+        for t in threads:
+            t.join(max(0.0, end - time.monotonic()))
+        return not any(t.is_alive() for t in threads)
