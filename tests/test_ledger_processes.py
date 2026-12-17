@@ -61,7 +61,7 @@ def _reset_after_effect(flag):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        d = tempfile.TemporaryDirectory()
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)   # cleanup only: Windows may still hold a file of a child that is ending
         self.addCleanup(d.cleanup)
         self.addCleanup(sidefx._drop_markers)                 # calls a test leaves running hold a file open
         self.dir = Path(d.name)

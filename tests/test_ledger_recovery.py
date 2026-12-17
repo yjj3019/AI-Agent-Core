@@ -1,7 +1,10 @@
+import errno
 import http.client
 import io
 import os
+import ssl
 import subprocess
+import urllib.error
 import tempfile
 import unittest
 from pathlib import Path
@@ -95,6 +98,19 @@ class LedgerLowFindings(unittest.TestCase):
                 self.assertTrue(_may_have_happened(got.exception))
                 self.assertTrue(_may_have_happened(e))
         self.assertFalse(_may_have_happened(http.client.InvalidURL("bad")))     # refused before anything was sent
+
+    def test_a_network_that_went_down_a_tls_session_closed_by_the_peer_and_a_stream_that_ended_are_unknown(self):
+        for e in (OSError(errno.ENETDOWN, "network is down"), ssl.SSLZeroReturnError(), EOFError()):
+            with self.subTest(error=repr(e)):
+                self.assertTrue(_may_have_happened(e))
+                self.assertTrue(_may_have_happened(urllib.error.URLError(e)))        # also when a client wraps it
+
+    def test_other_ssl_and_os_errors_stay_failures(self):
+        for e in (ssl.SSLError("handshake failure"), ssl.SSLCertVerificationError("certificate verify failed"),
+                  OSError(errno.ENETUNREACH, "network is unreachable"), OSError(errno.ENOENT, "no such file"),
+                  urllib.error.URLError(ssl.SSLError("handshake failure"))):
+            with self.subTest(error=repr(e)):
+                self.assertFalse(_may_have_happened(e))
 
     def test_an_odd_error_member_does_not_make_a_call_that_ran_retryable(self):
         self.assertEqual(_result({"result": {"ok": 1}, "error": None}), {"ok": 1})
