@@ -666,7 +666,7 @@ class AgentLoop:
             if not calls:
                 ignored = bool(res.tool_calls and not schemas and not self._text_mode)
                 cut = res.finish_reason == "length"
-                res.content = _drop_leading_think(res.content, cut)
+                res.content = _drop_leading_think(res.content or "", cut)
                 if schemas and not cut and not st.parts and self.text_tool_calls is None:
                     # native tools are on, so a call written as text is neither run nor an answer
                     written = extract_text_tool_calls(res.content, tagged_only=True)
