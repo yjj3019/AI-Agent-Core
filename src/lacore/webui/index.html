@@ -375,6 +375,11 @@ async function saveSection(name, body) {
   try { drawSettings(await api("/api/settings", body)); $(`s_${name}_out`).replaceChildren(banner("ok", "저장했습니다.")); }
   catch (e) { $(`s_${name}_out`).replaceChildren(banner("bad", e.message)); }
 }
+function syncKb() {   // public web search can only be on while KB Finder itself is on
+  const on = $("f_kbfinder_enabled").checked, web = $("f_kbfinder_web_search");
+  if (!on) web.checked = false;
+  web.disabled = !on;
+}
 function drawSettings(v) {
   CFG = v; const s = v.settings;
   $("s_path").textContent = v.path ? "설정 파일: " + v.path + " (키는 암호화해서 secrets.json에 따로 저장)" : "설정을 메모리에만 보관합니다.";
@@ -388,6 +393,7 @@ function drawSettings(v) {
     const box = k => h("input", {type: "checkbox", "data-m": m, "data-k": k, ...(e[k] ?? (k === "native_tools") ? {checked: ""} : {})});
     return h("tr", {}, h("td", {class: "mono"}, m), h("td", {}, w), h("td", {}, box("vision")), h("td", {}, box("native_tools"))); }));
   for (const n of ["embedding", "rerank", "vectordb", "kbfinder"]) drawForm(n, s[n], v.typed_keys.includes(n));
+  syncKb(); $("f_kbfinder_enabled").onchange = syncKb;
   $("x_saved").replaceChildren(...Object.entries(s.mcp).map(([name, e]) => { const on = v.mcp_connected.includes(name);
     const act = async (path, body) => { try { const r = await api(path, body); $("x_saved_out").replaceChildren(h("div", {class: "mono"}, (r.report || ["완료"]).join("\n"))); } catch (err) { $("x_saved_out").replaceChildren(banner("bad", err.message)); } loadSettings(); loadTools(); };
     return h("tr", {}, h("td", {}, name), h("td", {class: "mono"}, e.url || (e.command || []).join(" ")), h("td", {}, on ? "연결됨" : "연결 안 됨"),

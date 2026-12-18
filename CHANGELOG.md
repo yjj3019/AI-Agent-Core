@@ -19,9 +19,14 @@
 - `Contract.requirements`: per-requirement judging; `GoalLoop(extract_requirements=True)` to split a goal.
 - Web console: a "KB Finder" card on the settings tab (`settings.kbfinder`). Switch 1 (`enabled`) registers the three read
   tools; switch 2 (`web_search`) additionally registers the public web search pair, and a person approves each public query
-  on the page before it is sent. Both are off by default. The address is saved in the settings file; the token is only read
-  from an environment variable (its capital-letter NAME is a setting) and is never written. This replaces the
-  `LACORE_KBFINDER_WEB` environment variable for the console; the Telegram example still uses the variable.
+  on the page before it is sent. Both are off by default; saving with switch 1 off also saves switch 2 as off, and the page
+  greys switch 2 out while switch 1 is off. Every tool checks the current switches again when it runs, so a call that was
+  waiting for an approval is not sent after a switch was turned off. The address is saved in the settings file; the token is
+  only read from an environment variable named `LACORE_KBFINDER_...` (any other name is refused, so another service's token
+  can never be sent to the typed address) and is never written. Each saved change is appended to
+  `<settings>.changes.jsonl` (time, section, field names; booleans as old/new, text as "changed", never a key or address);
+  if that line cannot be written the change is refused. This replaces `LACORE_KBFINDER_WEB` for the console; the Telegram
+  example still uses the variable.
 
 ### Fixed
 - A reply with no text that calls a tool that does not exist crashed the loop (`AttributeError` on `None`).

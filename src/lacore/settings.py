@@ -103,10 +103,13 @@ def _section(name: str, value) -> dict:
         out["timeout"] = min(3600.0, max(1.0, out["timeout"]))
     if "limit" in out:
         out["limit"] = min(20, max(1, out["limit"]))
-    if name == "kbfinder" and out["api_key_env"] and not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", out["api_key_env"]):
-        # KB Finder names this variable in its "token missing" error, so a token pasted here would be echoed back
-        raise ValueError("kbfinder.api_key_env takes the NAME of an environment variable in capital letters "
-                         "(e.g. LACORE_KBFINDER_TOKEN), not a token")
+    if name == "kbfinder" and out["api_key_env"] and not re.fullmatch(r"LACORE_KBFINDER_[A-Z0-9_]*", out["api_key_env"]):
+        # The token is sent to the address typed on the page, so this page may only name a variable made for KB Finder:
+        # anything else (another service's token, a pasted token) would be sent to that address or echoed in an error.
+        raise ValueError("kbfinder.api_key_env must be a variable named LACORE_KBFINDER_... "
+                         "(e.g. LACORE_KBFINDER_TOKEN); other variables are not sent to KB Finder")
+    if name == "kbfinder" and not out["enabled"]:
+        out["web_search"] = False            # public web search never stays on without KB Finder itself
     if name == "kbfinder" and out["url"]:
         u = urlsplit(out["url"])
         if u.scheme != "https" and not (u.scheme == "http" and _loopback(u.hostname)):
