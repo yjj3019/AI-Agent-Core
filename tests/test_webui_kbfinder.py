@@ -121,6 +121,26 @@ class Switches(unittest.TestCase):
                 S.validate({"kbfinder": {"url": u}})
 
 
+class Korean(unittest.TestCase):
+    """The page is Korean, so what it shows when a save is refused must be Korean too (names and values stay as typed)."""
+    def test_refusals_shown_on_the_page_are_in_korean(self):
+        bad = [{"enabled": True, "url": "http://kb.example.org"},               # address
+               {"enabled": True, "url": "https://kb.example.org", "api_key_env": "LACORE_TELEGRAM_TOKEN"},   # token name
+               {"enabled": "maybe"},                                            # not a switch
+               {"nope": 1}]                                                     # unknown setting
+        app = App()
+        try:
+            for value in bad:
+                with self.assertRaises(ValueError) as cm:
+                    app.settings_update({"section": "kbfinder", "value": value})
+                self.assertRegex(str(cm.exception), r"[가-힣]", value)
+            with self.assertRaises(ValueError) as cm:
+                app.settings_update({"section": "nope", "value": {}})
+            self.assertRegex(str(cm.exception), r"[가-힣]")
+        finally:
+            app.close()
+
+
 class OtherServicesTokens(unittest.TestCase):
     def test_another_services_token_is_never_sent_to_the_address_typed_on_the_page(self):
         with mock.patch.dict(os.environ, {"LACORE_TELEGRAM_TOKEN": "tg-" + "9" * 30, "GITHUB_TOKEN": "gh-" + "9" * 30}):
@@ -176,7 +196,7 @@ class StaleApproval(unittest.TestCase):
         r = self.approve_and_run()
         self.assertFalse(r.ok)
         self.assertEqual(self.sent(), [])
-        self.assertIn("switched off", r.content)
+        self.assertIn("꺼져 있어", r.content)
 
     def test_switch_one_off_while_waiting_means_nothing_is_sent(self):
         self.app.settings_update({"section": "kbfinder", "value": {"enabled": False, "url": self.fake.base, "web_search": True}})

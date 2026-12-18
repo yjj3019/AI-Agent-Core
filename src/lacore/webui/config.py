@@ -87,7 +87,7 @@ class ConfigMixin:
     def forget_key(self, section: str) -> dict:
         """Delete a key from memory and from the encrypted file."""
         if section not in ("model", "embedding", "rerank", "vectordb"):
-            raise ValueError("unknown section")
+            raise ValueError("알 수 없는 구역입니다")
         with self.lock:
             self.keys.pop(section, None)
             self.saved_keys.discard(section)
@@ -140,7 +140,7 @@ class ConfigMixin:
     def vector_store(self) -> QdrantSearch:
         s = self.settings["vectordb"]
         if not s["url"]:
-            raise ValueError("no vector database address is set")
+            raise ValueError("벡터 DB 주소가 설정돼 있지 않습니다")
         key = S.api_key("vectordb", s, self.keys)
         return QdrantSearch(s["url"], s["collection"], key, s["text_field"] or "text", s["source_field"] or "source",
                             s["vector_name"], s["ca_file"] or None, not s["insecure"], timeout=30)
@@ -167,7 +167,7 @@ class ConfigMixin:
             def run(*a, **kw):
                 cur = self.settings["kbfinder"]
                 if not cur["enabled"] or (spec.name in KB_WEB_TOOLS and not cur["web_search"]):
-                    raise RuntimeError(f"{spec.name} is switched off on the settings page; nothing was sent")
+                    raise RuntimeError(f"{spec.name} 은(는) 설정 페이지에서 꺼져 있어 아무것도 보내지 않았습니다")
                 return spec.fn(*a, **kw)
             return dataclasses.replace(spec, fn=run)
         return [live(t) for t in kbfinder_tools(kb, web=s["web_search"])]
@@ -208,7 +208,7 @@ class ConfigMixin:
         line = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": section, "changed": changed}
         if typed_key:
             line["key_typed"] = True
-        self.append_change_log(line, "the settings change log cannot be written, so nothing was saved")
+        self.append_change_log(line, "설정 변경 기록을 쓸 수 없어 저장하지 않았습니다")
 
     def append_change_log(self, line: dict, refusal: str) -> None:
         """Add one JSON line to the change log beside the settings file; refuse (ValueError) when it cannot be written."""
@@ -243,7 +243,7 @@ class ConfigMixin:
     def _kb_probe_once(self, s: dict, env: str) -> dict:
         if self.settings_path:
             self.append_change_log({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": "kbfinder", "action": "probe"},
-                                   "the settings change log cannot be written, so nothing was sent")
+                                   "설정 변경 기록을 쓸 수 없어 아무것도 보내지 않았습니다")
         t0 = time.monotonic()
         if not os.environ.get(env, "").strip():
             result, message = "no_token", f"이 PC에 환경변수 {env} 가 설정돼 있지 않습니다. 아무것도 보내지 않았습니다."
@@ -280,7 +280,7 @@ class ConfigMixin:
     def settings_update(self, body: dict) -> dict:
         section, value = body.get("section"), body.get("value")
         if section not in SECTIONS or not isinstance(value, dict):
-            raise ValueError(f"section must be one of {', '.join(SECTIONS)} with an object value")
+            raise ValueError(f"section 은 {', '.join(SECTIONS)} 중 하나이고 value 는 객체여야 합니다")
         with self.lock:
             old = self.settings
             clean = S.validate({**old, section: value})          # refuses before anything changes
@@ -310,7 +310,7 @@ class ConfigMixin:
     def mcp_connect(self, name: str, token: str = "") -> dict:
         entry = self.settings["mcp"].get(name)
         if entry is None:
-            raise ValueError("no saved server with that name")
+            raise ValueError("그 이름으로 저장된 서버가 없습니다")
         d = dict(entry)
         deferred = bool(d.pop("deferred", False))
         if token:

@@ -174,7 +174,7 @@ class App(ConfigMixin):
     def connect(self, body: dict) -> dict:
         url = str(body.get("base_url") or "").strip()
         if not url.lower().startswith(("http://", "https://")):
-            raise ValueError("base_url must start with http:// or https://")
+            raise ValueError("base_url 은 http:// 또는 https:// 로 시작해야 합니다")
         typed = body.get("api_key")
         with self.lock:
             old = self.settings
@@ -212,7 +212,7 @@ class App(ConfigMixin):
 
     def need_client(self) -> ChatClient:
         if self.client is None:
-            raise ValueError("connect to a model server first (Connect tab)")
+            raise ValueError("먼저 모델 서버에 연결하세요(연결 탭)")
         return self.client
 
     # -- jobs --------------------------------------------------------------------------------------------
@@ -301,7 +301,7 @@ class App(ConfigMixin):
         text = str(body.get("message") or "").strip()
         files = body.get("files") if isinstance(body.get("files"), list) else []
         if not text and not files:
-            raise ValueError("empty message")
+            raise ValueError("메시지가 비어 있습니다")
         text = text or "첨부한 파일을 분석해 주세요."
         conv = str(body.get("conv") or secrets.token_hex(4))
         team = bool(body.get("team"))
@@ -380,7 +380,7 @@ class App(ConfigMixin):
 
     def approve(self, job: Job, src: Job, decisions: dict) -> None:
         if src.adaptive is None or src.adaptive.result.stop_reason != "needs_approval":
-            raise ValueError("that job is not waiting for approval")
+            raise ValueError("그 작업은 승인을 기다리고 있지 않습니다")
         conv = src.conv or "default"
         start = len(self.convs.get(conv, []))
         job.registry, job.question = src.registry, src.question
@@ -425,7 +425,7 @@ class App(ConfigMixin):
     def mcp_add(self, b: dict) -> dict:
         name = str(b.get("name") or "").strip()
         if not name:
-            raise ValueError("name is required")
+            raise ValueError("이름이 필요합니다")
         d: dict = {"timeout": float(b.get("timeout") or 30), "assume_readonly": bool(b.get("assume_readonly")), "trust_annotations": bool(b.get("trust_annotations")),
                    "allow_write": bool(b.get("allow_write")), "verify_tls": not b.get("insecure")}
         if b.get("url"):
@@ -436,15 +436,15 @@ class App(ConfigMixin):
                 d["ca_file"] = str(b["ca_file"])
         elif b.get("command"):
             if not str(b["command"]).strip():
-                raise ValueError("empty command")
+                raise ValueError("명령이 비어 있습니다")
             parts = shlex.split(str(b["command"]), posix=(os.name != "nt"))
             d["command"] = [x[1:-1] if len(x) > 1 and x[0] == x[-1] and x[0] in "\"'" else x for x in parts]
         else:
-            raise ValueError("give a url (HTTP MCP) or a command (stdio MCP)")
+            raise ValueError("주소(HTTP MCP) 또는 명령(stdio MCP) 중 하나를 입력하세요")
         if str(b.get("env") or "").strip():
             pairs = [line.split("=", 1) for line in str(b["env"]).splitlines() if line.strip()]
             if any(len(p) != 2 for p in pairs) or not d.get("command"):
-                raise ValueError("environment lines are NAME=value and belong to a command (stdio) server")
+                raise ValueError("환경 줄은 NAME=값 형태이며 명령(stdio) 서버에만 쓸 수 있습니다")
             d["env"] = {k.strip(): v.strip() for k, v in pairs}
         if b.get("read_tools"):
             d["read_tools"] = [t.strip() for t in str(b["read_tools"]).split(",") if t.strip()]
@@ -465,9 +465,9 @@ class App(ConfigMixin):
         name = str(b.get("tool") or "")
         spec = self.registry.get(name) or self.mcp.catalog.get(name)
         if spec is None:
-            raise ValueError("unknown tool")
+            raise ValueError("알 수 없는 도구입니다")
         if not spec.readonly:
-            raise ValueError("this direct test call only runs read-only tools; use the Chat tab for tools that write")
+            raise ValueError("이 직접 시험 호출은 읽기 전용 도구만 실행합니다. 쓰기 도구는 채팅 탭에서 쓰세요")
         args = b.get("args") if isinstance(b.get("args"), dict) else {}
         res = self.registry.call(spec, args, 4000)
         return {"ok": res.ok, "content": res.content}
@@ -483,16 +483,16 @@ class App(ConfigMixin):
 
     def ledger_resolve(self, body: dict) -> dict:
         if self.ledger is None:
-            raise ValueError("this console keeps no ledger (memory only)")
+            raise ValueError("이 콘솔은 원장을 파일로 두지 않습니다(메모리 전용)")
         if body.get("accept_damage") is True:
             lines = body.get("lines")
             if not isinstance(lines, list):
-                raise ValueError("send the line numbers that were shown")
+                raise ValueError("화면에 표시된 줄 번호를 보내세요")
             self.ledger.accept_damage("accepted in the console", lines)
         elif isinstance(body.get("happened"), bool):
             self.ledger.reconcile(str(body.get("id") or ""), body["happened"], "resolved in the console")
         else:
-            raise ValueError("send happened=true/false with an id, or accept_damage=true")
+            raise ValueError("id 와 함께 happened=true/false 를 보내거나 accept_damage=true 를 보내세요")
         return self.ledger_view()
 
     def audit(self) -> list[dict]:
@@ -605,7 +605,7 @@ def make_handler(app: App):
                     return self._send(200, app.report())
             except Exception as e:
                 return self._send(500, {"error": f"{type(e).__name__}: {redact(str(e))[:300]}"})
-            self._send(404, {"error": "not found"})
+            self._send(404, {"error": "찾을 수 없습니다"})
 
         def do_POST(self):
             if not self._guard() or not self._authed():
@@ -621,7 +621,7 @@ def make_handler(app: App):
             try:
                 b = json.loads(self.rfile.read(n) or b"{}")
                 if not isinstance(b, dict):
-                    raise ValueError("body must be a JSON object")
+                    raise ValueError("요청 본문은 JSON 객체여야 합니다")
                 p = urlparse(self.path).path
                 if p == "/api/connect":
                     return self._send(200, app.connect(b))
@@ -631,7 +631,7 @@ def make_handler(app: App):
                 if p == "/api/approve":
                     src = app.jobs.get(str(b.get("job") or ""))
                     if src is None:
-                        raise ValueError("unknown job")
+                        raise ValueError("알 수 없는 작업입니다")
                     dec = b.get("decisions") if isinstance(b.get("decisions"), dict) else {}
                     dec = {str(k): str(v) for k, v in dec.items() if v in ("once", "session", "deny")}
                     return self._send(200, {"job": app.start("chat", app.approve, src, dec).id})
@@ -688,7 +688,7 @@ def make_handler(app: App):
                 return self._send(400, {"error": redact(str(e))[:400]})
             except Exception as e:
                 return self._send(500, {"error": f"{type(e).__name__}: {redact(str(e))[:300]}"})
-            self._send(404, {"error": "not found"})
+            self._send(404, {"error": "찾을 수 없습니다"})
     return H
 
 

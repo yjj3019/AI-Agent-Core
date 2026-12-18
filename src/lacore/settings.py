@@ -53,7 +53,7 @@ def _env_name(value, field: str) -> str:
     value = str(value or "").strip()
     if value and not _ENV_NAME.fullmatch(value):
         # deliberately does not echo the value: someone may have pasted the key itself here
-        raise ValueError(f"{field} takes the NAME of an environment variable (letters, digits, _), not a key")
+        raise ValueError(f"{field} 칸에는 키 값이 아니라 환경변수 '이름'(영문, 숫자, _)을 적으세요")
     return value
 
 
@@ -63,9 +63,9 @@ def _url(value, field: str) -> str:
         return ""
     u = urlsplit(value)
     if u.scheme not in ("http", "https") or not u.netloc:
-        raise ValueError(f"{field} must start with http:// or https://")
+        raise ValueError(f"{field} 은(는) http:// 또는 https:// 로 시작해야 합니다")
     if u.username or u.password or u.query or u.fragment:
-        raise ValueError(f"{field} must not carry a user name, password or query: use a key environment variable")
+        raise ValueError(f"{field} 에 사용자 이름·비밀번호·쿼리를 넣지 마세요. 키는 환경변수로 지정하세요")
     return value
 
 
@@ -76,16 +76,16 @@ def _bool(v, what: str) -> bool:
         return v.strip().lower() in ("true", "1", "yes", "on")
     if isinstance(v, int) and v in (0, 1):
         return bool(v)
-    raise ValueError(f"{what} must be true or false, not {v!r}")
+    raise ValueError(f"{what} 은(는) true 또는 false 여야 합니다(받은 값: {v!r})")
 
 
 def _section(name: str, value) -> dict:
     if not isinstance(value, dict):
-        raise ValueError(f"{name} must be an object")
+        raise ValueError(f"{name} 은(는) 객체(JSON 오브젝트)여야 합니다")
     out = copy.deepcopy(DEFAULTS[name])
     for k, v in value.items():
         if k not in out:
-            raise ValueError(f"unknown setting {name}.{k}")
+            raise ValueError(f"알 수 없는 설정 항목입니다: {name}.{k}")
         default = out[k]
         if k in ("base_url", "url"):
             out[k] = _url(v, f"{name}.{k}")
@@ -106,40 +106,40 @@ def _section(name: str, value) -> dict:
     if name == "kbfinder" and out["api_key_env"] and not re.fullmatch(r"LACORE_KBFINDER_[A-Z0-9_]*", out["api_key_env"]):
         # The token is sent to the address typed on the page, so this page may only name a variable made for KB Finder:
         # anything else (another service's token, a pasted token) would be sent to that address or echoed in an error.
-        raise ValueError("kbfinder.api_key_env must be a variable named LACORE_KBFINDER_... "
-                         "(e.g. LACORE_KBFINDER_TOKEN); other variables are not sent to KB Finder")
+        raise ValueError("kbfinder.api_key_env 는 LACORE_KBFINDER_ 로 시작하는 변수 이름이어야 합니다 "
+                         "(예: LACORE_KBFINDER_TOKEN). 그 밖의 변수는 KB Finder 로 보내지 않습니다")
     if name == "kbfinder" and not out["enabled"]:
         out["web_search"] = False            # public web search never stays on without KB Finder itself
     if name == "kbfinder" and out["url"]:
         u = urlsplit(out["url"])
         if u.scheme != "https" and not (u.scheme == "http" and _loopback(u.hostname)):
-            raise ValueError("kbfinder.url must be https, or http to this machine (localhost / 127.0.0.1)")
+            raise ValueError("kbfinder.url 은 https 이거나, 이 PC 로 향하는 http(localhost / 127.0.0.1)여야 합니다")
     return out
 
 
 def validate(data: dict) -> dict:
     """A complete, clean copy. Raises ValueError for anything unknown or anything that looks like a secret."""
     if not isinstance(data, dict) or set(data) - set(DEFAULTS):
-        raise ValueError(f"unknown settings sections: {sorted(set(data) - set(DEFAULTS)) if isinstance(data, dict) else data!r}")
+        raise ValueError(f"알 수 없는 설정 구역입니다: {sorted(set(data) - set(DEFAULTS)) if isinstance(data, dict) else data!r}")
     out = {n: _section(n, data.get(n, {})) for n in ("model", "embedding", "rerank", "vectordb", "kbfinder")}
     out["roles"] = {}
     for section in ("roles", "models", "mcp"):
         if not isinstance(data.get(section) or {}, dict):
-            raise ValueError(f"{section} must be an object")
+            raise ValueError(f"{section} 은(는) 객체(JSON 오브젝트)여야 합니다")
     for role, chain in (data.get("roles") or {}).items():
         if role not in DEFAULT_ROLE_MAP:
-            raise ValueError(f"unknown role {role!r}")
+            raise ValueError(f"알 수 없는 역할입니다: {role!r}")
         if chain is None:
             continue
         if not isinstance(chain, (list, tuple)):
-            raise ValueError(f"roles.{role} must be a list of model ids")
+            raise ValueError(f"roles.{role} 은(는) 모델 ID 목록이어야 합니다")
         ids = [str(m).strip() for m in chain if str(m).strip()]
         if ids:
             out["roles"][role] = ids
     out["models"] = {}
     for mid, m in (data.get("models") or {}).items():
         if not isinstance(m, dict) or set(m) - {"context_window", "vision", "native_tools"}:
-            raise ValueError(f"model entry {mid!r} takes context_window, vision, native_tools")
+            raise ValueError(f"모델 항목 {mid!r} 에는 context_window, vision, native_tools 만 쓸 수 있습니다")
         entry = {k: _bool(m[k], f"models.{mid}.{k}") for k in ("vision", "native_tools") if k in m}
         if m.get("context_window"):
             entry["context_window"] = max(2048, int(m["context_window"]))
@@ -153,7 +153,7 @@ def validate(data: dict) -> dict:
 
 def mcp_entry(entry: dict) -> dict:
     if not isinstance(entry, dict) or set(entry) - MCP_KEYS:
-        raise ValueError(f"unknown MCP keys: {sorted(set(entry) - MCP_KEYS) if isinstance(entry, dict) else entry!r}")
+        raise ValueError(f"알 수 없는 MCP 항목입니다: {sorted(set(entry) - MCP_KEYS) if isinstance(entry, dict) else entry!r}")
     e = dict(entry)
     for flag in ("allow_write", "assume_readonly", "verify_tls", "deferred", "trust_annotations"):
         if flag in e:
@@ -162,26 +162,26 @@ def mcp_entry(entry: dict) -> dict:
         try:
             e["timeout"] = min(3600.0, max(1.0, float(e["timeout"])))     # a call without a bound can hang a run forever
         except (TypeError, ValueError):
-            raise ValueError("mcp.timeout must be a number of seconds") from None
+            raise ValueError("mcp.timeout 은 초 단위 숫자여야 합니다") from None
     if "url" in e:
         e["url"] = _url(e["url"], "mcp.url")
     if "bearer_env" in e:
         e["bearer_env"] = _env_name(e["bearer_env"], "mcp.bearer_env")
     if "env" in e:
         if not isinstance(e["env"], dict):
-            raise ValueError("mcp.env must be an object of NAME: value")
+            raise ValueError("mcp.env 는 NAME: 값 형태의 객체여야 합니다")
         for k, v in e["env"].items():
             if not _ENV_NAME.fullmatch(str(k)) or not isinstance(v, str):
-                raise ValueError("mcp.env takes lines of NAME=value")
+                raise ValueError("mcp.env 는 NAME=값 형태의 줄이어야 합니다")
             literal = _ENV_REF.sub("", v)
             if (_SECRET_NAME.search(k) and literal.strip()) or redact(f"{k}={literal}") != f"{k}={literal}":
-                raise ValueError(f"mcp.env {k}: do not store a secret here; write ${{NAME_OF_AN_ENVIRONMENT_VARIABLE}}")
+                raise ValueError(f"mcp.env {k}: 비밀 값을 여기에 저장하지 마세요. ${{환경변수_이름}} 형태로 적으세요")
     if "command" in e:
         if not isinstance(e["command"], list) or not all(isinstance(x, str) for x in e["command"]):
-            raise ValueError("mcp.command must be a list of strings")
+            raise ValueError("mcp.command 는 문자열 목록이어야 합니다")
         line = " ".join(e["command"])
         if redact(line) != line:
-            raise ValueError("the MCP command seems to contain a secret: pass it through an environment variable")
+            raise ValueError("MCP 명령에 비밀 값이 들어 있는 것 같습니다. 환경변수로 전달하세요")
     return e
 
 
@@ -192,7 +192,7 @@ def load(path) -> dict:
     try:
         return validate(json.loads(p.read_text("utf-8")))
     except (OSError, UnicodeError, ValueError, TypeError) as e:
-        raise ValueError(f"settings file {p} cannot be used ({e}); fix or move it") from None
+        raise ValueError(f"설정 파일 {p} 을(를) 사용할 수 없습니다({e}). 고치거나 다른 곳으로 옮기세요") from None
 
 
 def save(path, data: dict) -> dict:
@@ -259,7 +259,7 @@ def client_for(data: dict, section: str = "model", keys: dict | None = None, **k
     if section != "model" and not s["base_url"]:
         section, s = "model", data["model"]
     if not s["base_url"]:
-        raise ValueError("no model server address is set (Connect tab)")
+        raise ValueError("모델 서버 주소가 설정돼 있지 않습니다(연결 탭)")
     key = api_key(section, s, keys)
     kw.setdefault("timeout", data["model"]["timeout"])
     return ChatClient(s["base_url"], api_key=key, ca_file=s["ca_file"] or None, verify_tls=not s["insecure"], **kw)

@@ -10,6 +10,11 @@
 - Hosts that do not pass `plan=` are not affected. A host that does pass it sees one more block of text in each
   continuation request, and this can change what the model does next.
 
+### Changed
+- Web console and settings: the refusals and errors the page shows (settings validation, console requests, the
+  KB Finder switch-off message a tool returns) are now in Korean. Names, values and library-level errors (model
+  server, MCP, KB Finder service) are unchanged. The prompt-surface golden file did not change.
+
 ### Added (all opt-in, off by default)
 - Web console: "저장한 설정으로 연결 시험" button on the KB Finder card. It sends one fixed read-only search
   (never the public web search) with the SAVED settings only, shows only the outcome class and the time taken (no
