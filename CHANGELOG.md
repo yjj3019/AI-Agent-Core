@@ -17,6 +17,11 @@
   (`TaskAgent(checkpoint=)`), steering (`TaskAgent(steer=True)`, `Gateway(busy="steer")`).
 - `lacore.toolguard`: cache, single flight and circuit breaker for read tools (`guard`, `ServerConfig.guard`).
 - `Contract.requirements`: per-requirement judging; `GoalLoop(extract_requirements=True)` to split a goal.
+- Web console: a "KB Finder" card on the settings tab (`settings.kbfinder`). Switch 1 (`enabled`) registers the three read
+  tools; switch 2 (`web_search`) additionally registers the public web search pair, and a person approves each public query
+  on the page before it is sent. Both are off by default. The address is saved in the settings file; the token is only read
+  from an environment variable (its capital-letter NAME is a setting) and is never written. This replaces the
+  `LACORE_KBFINDER_WEB` environment variable for the console; the Telegram example still uses the variable.
 
 ### Fixed
 - A reply with no text that calls a tool that does not exist crashed the loop (`AttributeError` on `None`).

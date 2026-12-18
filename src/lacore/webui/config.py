@@ -10,12 +10,14 @@ from .. import settings as S
 from ..bench import RUNNERS, compare, llm_judge, load_cases, make_runner, run_bench
 from ..client import Router
 from ..errors import LLMError
+from ..kbfinder import KbFinder, kbfinder_tools
 from ..mcp import ServerConfig
 from ..redact import redact
 from ..vectordb import QdrantSearch, VectorDBError, vector_tool
 
 VECTOR_TOOL = "search_vector_db"
-SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb")
+SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder")
+KB_TOOLS = ("kb_search", "kb_semantic_search", "kb_read_page", "kb_web_prepare", "kb_web_search")
 
 
 def cases_path() -> Path:
@@ -140,6 +142,26 @@ class ConfigMixin:
             rerank = self.rerank if self.settings["rerank"]["enabled"] else None
             self.registry.register(vector_tool(_LazyStore(self), self.embed, rerank, limit=s["limit"]))
 
+    @staticmethod
+    def kb_tools(settings: dict) -> list:
+        """The KB Finder tools these settings ask for: none when off; the web search pair only when its own switch is on.
+        Raises ValueError/OSError for an address or CA file that cannot be used (so a save is refused before it changes)."""
+        s = settings["kbfinder"]
+        if not (s["enabled"] and s["url"]):
+            return []
+        kb = KbFinder(s["url"], token_env=s["api_key_env"] or "LACORE_KBFINDER_TOKEN", timeout=s["timeout"],
+                      ca_file=s["ca_file"] or None)
+        return kbfinder_tools(kb, web=s["web_search"])
+
+    def refresh_kb_tools(self) -> None:
+        for name in KB_TOOLS:
+            self.registry.unregister(name)
+        try:
+            for spec in self.kb_tools(self.settings):
+                self.registry.register(spec)
+        except (ValueError, OSError) as e:           # settings are validated before saving; a file edited by hand may still be wrong
+            self.notes.append(f"KB Finder 도구를 쓰지 못함: {redact(str(e))[:200]}")
+
     def vector_test(self) -> dict:
         try:
             store = self.vector_store()
@@ -176,12 +198,15 @@ class ConfigMixin:
                 elif clean[section][field] != old[section][field] or clean[section]["api_key_env"]:
                     self.keys.pop(section, None)                 # never carry a key to another address
                     self.saved_keys.discard(section)
+            if section == "kbfinder":
+                self.kb_tools(clean)                             # an unusable address or CA file refuses the save
             self.settings = clean
             self.persist()
             self.load_saved_keys()
             if section == "models":
                 self.catalog = S.catalog(self.settings)
             self.refresh_vector_tool()
+            self.refresh_kb_tools()
         return self.settings_view()
 
     # -- saved MCP servers --------------------------------------------------------------------------------

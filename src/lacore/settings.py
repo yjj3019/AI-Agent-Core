@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .client import ChatClient, Router
+from .kbfinder import _loopback
 from .memory import _atomic_write
 from .models import DEFAULT_ROLE_MAP, Catalog
 from .redact import redact
@@ -29,6 +30,10 @@ DEFAULTS: dict = {
     "mcp": {},                        # name -> server entry (see MCP_KEYS)
     "vectordb": {"enabled": False, "url": "", "api_key_env": "", "ca_file": "", "insecure": False, "collection": "",
                  "text_field": "text", "source_field": "source", "vector_name": "", "limit": 6},
+    # KB Finder (internal knowledge base). Off by default. web_search is a second switch, also off: it adds the two public
+    # web search tools, and a person approves each public query before it leaves. The token is never stored here.
+    "kbfinder": {"enabled": False, "url": "", "api_key_env": "LACORE_KBFINDER_TOKEN", "ca_file": "", "web_search": False,
+                 "timeout": 70.0},
 }
 MCP_KEYS = {"url", "command", "env", "bearer_env", "ca_file", "read_tools", "assume_readonly", "allow_write", "verify_tls",
             "timeout", "deferred", "trust_annotations"}
@@ -98,6 +103,14 @@ def _section(name: str, value) -> dict:
         out["timeout"] = min(3600.0, max(1.0, out["timeout"]))
     if "limit" in out:
         out["limit"] = min(20, max(1, out["limit"]))
+    if name == "kbfinder" and out["api_key_env"] and not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", out["api_key_env"]):
+        # KB Finder names this variable in its "token missing" error, so a token pasted here would be echoed back
+        raise ValueError("kbfinder.api_key_env takes the NAME of an environment variable in capital letters "
+                         "(e.g. LACORE_KBFINDER_TOKEN), not a token")
+    if name == "kbfinder" and out["url"]:
+        u = urlsplit(out["url"])
+        if u.scheme != "https" and not (u.scheme == "http" and _loopback(u.hostname)):
+            raise ValueError("kbfinder.url must be https, or http to this machine (localhost / 127.0.0.1)")
     return out
 
 
@@ -105,7 +118,7 @@ def validate(data: dict) -> dict:
     """A complete, clean copy. Raises ValueError for anything unknown or anything that looks like a secret."""
     if not isinstance(data, dict) or set(data) - set(DEFAULTS):
         raise ValueError(f"unknown settings sections: {sorted(set(data) - set(DEFAULTS)) if isinstance(data, dict) else data!r}")
-    out = {n: _section(n, data.get(n, {})) for n in ("model", "embedding", "rerank", "vectordb")}
+    out = {n: _section(n, data.get(n, {})) for n in ("model", "embedding", "rerank", "vectordb", "kbfinder")}
     out["roles"] = {}
     for section in ("roles", "models", "mcp"):
         if not isinstance(data.get(section) or {}, dict):

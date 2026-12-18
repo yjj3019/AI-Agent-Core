@@ -145,6 +145,7 @@ class App(ConfigMixin):
         self.failovers: deque[dict] = deque(maxlen=50)
         self.failover_seq = 0
         self.refresh_vector_tool()
+        self.refresh_kb_tools()
 
     @property
     def cfg(self) -> dict:
