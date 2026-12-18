@@ -67,6 +67,16 @@ class Base(unittest.TestCase):
         self.dir = Path(d.name)
         self.path = self.dir / "l.jsonl"
 
+    @staticmethod
+    def unknown_ids(led, want, timeout=5.0):
+        """The ids of the unknown calls, looked at again every 20 ms until they are `want` or `timeout` seconds pass."""
+        deadline = time.monotonic() + timeout
+        while True:
+            got = [e["id"] for e in led.unknown()]
+            if got == want or time.monotonic() >= deadline:
+                return got
+            time.sleep(0.02)
+
     def holder(self):
         p = subprocess.Popen([sys.executable, "-B", "-c", HOLDER, str(self.path), SRC], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True)
@@ -88,9 +98,28 @@ class TwoProcessTests(Base):
         p.kill()
         p.wait()
         led = SideEffectLedger(self.path)
-        self.assertEqual([e["id"] for e in led.unknown()], [eid])
+        self.assertEqual(self.unknown_ids(led, [eid]), [eid])
         led.reconcile(eid, happened=False)
         self.assertIsNotNone(led.begin("", "send", ARGS)[0])
+
+    def test_a_lock_the_system_lets_go_of_late_is_waited_for(self):
+        """wait() can return a few milliseconds before the system releases the dead process's marker lock. Until then
+        the ledger says "still running" (the safe answer: no retry is allowed); the test must wait for the real answer."""
+        p, eid = self.holder()
+        p.kill()
+        p.wait()
+        led = SideEffectLedger(self.path)
+        real, seen = sidefx._running, []
+
+        def late(marker):
+            seen.append(marker)
+            return True if len(seen) <= 3 else real(marker)          # "still locked" for the first three looks
+
+        with mock.patch.object(sidefx, "_running", late):
+            self.assertEqual([e["id"] for e in led.unknown()], [])    # at that moment it is not unknown, and a retry is refused
+            self.assertIsNone(led.begin("", "send", ARGS)[0])
+            self.assertEqual(self.unknown_ids(led, [eid]), [eid])      # and a moment later it is
+        self.assertGreaterEqual(len(seen), 4)
 
     def test_writers_in_two_processes_lose_no_record(self):
         ps = [subprocess.Popen([sys.executable, "-B", "-c", WRITER, str(self.path), SRC, w]) for w in "ab"]
