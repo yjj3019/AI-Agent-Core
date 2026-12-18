@@ -563,10 +563,13 @@ class N8nRoundTests(unittest.TestCase):
         old = m.MAX_STDIO_LINE
         m.MAX_STDIO_LINE = 1000
         cfg = ServerConfig("crashy", trust_annotations=True, command=[sys.executable, "-I", str(HERE / "mcp_stub_crash.py")], timeout=1.0)
-        c = MCPClient("crashy", StdioTransport(cfg.command, timeout=1.0, kill_on_timeout=False))
+        c = MCPClient("crashy", StdioTransport(cfg.command, timeout=10.0, kill_on_timeout=False))
         try:
-            with self.assertRaises(MCPError):                                     # the 5000-char answer never arrives
+            c.connect()                          # a slow start of the stub process (a busy machine) must not count: wait long here only
+            c.t.timeout = 1.0                    # the call itself must still give up quickly: the oversized answer never arrives
+            with self.assertRaises(MCPError) as cm:
                 c.call_tool("ping", {"mode": "big"})
+            self.assertIn("tools/call", str(cm.exception))                        # it is the dropped answer that timed out, not the start-up
             self.assertEqual(c.call_tool("ping", {})[0], "pong")                  # the next line is read correctly
         finally:
             m.MAX_STDIO_LINE = old
