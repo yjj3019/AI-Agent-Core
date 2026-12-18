@@ -416,10 +416,13 @@ $("s_vtest").onclick = async () => {
   } catch (e) { $("s_vectordb_out").replaceChildren(banner("bad", e.message)); }
 };
 $("s_kbtest").onclick = async () => {
+  if ($("s_kbtest").disabled) return;
+  $("s_kbtest").disabled = true;
   $("s_kbfinder_out").replaceChildren("시험 중...");
   try { const r = await api("/api/kbfinder/test", {});
     $("s_kbfinder_out").replaceChildren(banner(r.ok ? "ok" : "bad", r.ok ? `연결됐습니다. (${r.ms} ms)` : `${r.message}${r.ms !== undefined ? ` (${r.ms} ms)` : ""}`));
   } catch (e) { $("s_kbfinder_out").replaceChildren(banner("bad", e.message)); }
+  setTimeout(() => { $("s_kbtest").disabled = false; }, 3000);
 };
 let benchJob = null, benchResult = null;
 $("b_go").onclick = async () => {

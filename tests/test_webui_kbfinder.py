@@ -344,10 +344,52 @@ class Probe(unittest.TestCase):
                 app.close()
         self.assertEqual(self.fake.calls, [])
 
+    def test_a_second_click_inside_the_wait_sends_nothing_and_later_it_works_again(self):
+        from lacore.webui import config
+        app = App()
+        try:
+            self.on(app)
+            first, second = app.kb_probe(), app.kb_probe()
+            with mock.patch.object(config, "KB_PROBE_COOLDOWN", 0.0):
+                third = app.kb_probe()
+        finally:
+            app.close()
+        self.assertEqual((first["result"], second["result"], third["result"]), ("ok", "busy", "ok"))
+        self.assertEqual(len(self.fake.calls), 2)                              # the busy one reached no server
+
+    def test_a_click_while_a_test_is_still_running_sends_nothing(self):
+        import threading
+        from lacore import kbfinder
+        from lacore.webui import config
+        started, release = threading.Event(), threading.Event()
+        real = kbfinder.KbFinder.search
+
+        def slow(kb, *a, **kw):
+            started.set()
+            release.wait(10)
+            return real(kb, *a, **kw)
+
+        app = App()
+        try:
+            self.on(app)
+            out = []
+            with mock.patch.object(config, "KB_PROBE_COOLDOWN", 0.0), mock.patch.object(kbfinder.KbFinder, "search", slow):
+                t = threading.Thread(target=lambda: out.append(app.kb_probe()))
+                t.start()
+                self.assertTrue(started.wait(10))
+                during = app.kb_probe()                                         # a second click while the first runs
+                release.set()
+                t.join(10)
+        finally:
+            release.set()
+            app.close()
+        self.assertEqual((during["result"], out[0]["result"], len(self.fake.calls)), ("busy", "ok", 1))
+
     def test_the_page_has_the_button_and_the_route_exists(self):
         html = (Path(S.__file__).parent / "webui" / "index.html").read_text("utf-8")
         srv = (Path(S.__file__).parent / "webui" / "server.py").read_text("utf-8")
         self.assertIn('id="s_kbtest"', html)
+        self.assertIn('$("s_kbtest").disabled = true;', html)               # the button is off while a test runs
         self.assertIn('"/api/kbfinder/test"', html)
         self.assertIn('"/api/kbfinder/test"', srv)
 

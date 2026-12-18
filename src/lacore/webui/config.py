@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -22,6 +23,7 @@ VECTOR_TOOL = "search_vector_db"
 SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder")
 KB_TOOLS = ("kb_search", "kb_semantic_search", "kb_read_page", "kb_web_prepare", "kb_web_search")
 KB_WEB_TOOLS = ("kb_web_prepare", "kb_web_search")
+KB_PROBE_COOLDOWN = 3.0                      # seconds between two connection tests; a second click inside it sends nothing
 KB_PROBE_QUERY = "test"                      # fixed: the connection test never sends anything typed or model-written
 
 
@@ -44,6 +46,9 @@ class _LazyStore:
 
 
 class ConfigMixin:
+    _probe_gate = threading.Lock()
+    _probe_busy = False
+    _probe_last = -1e9
     """Needs: settings, settings_path, keys, catalog, registry, mcp, lock, bench_report."""
 
     # -- API keys kept encrypted on disk (secretstore.py) ---------------------------------------------------
@@ -224,6 +229,18 @@ class ConfigMixin:
         if not (s["enabled"] and s["url"]):
             return {"ok": False, "result": "off", "message": "KB Finder 가 꺼져 있거나 저장된 주소가 없습니다. 먼저 설정을 저장하세요."}
         env = s["api_key_env"] or "LACORE_KBFINDER_TOKEN"
+        with self._probe_gate:                                   # one test at a time, and a short wait between tests
+            now = time.monotonic()
+            if self._probe_busy or now - self._probe_last < KB_PROBE_COOLDOWN:
+                return {"ok": False, "result": "busy", "message": "방금 시험했거나 시험 중입니다. 잠시 뒤에 다시 누르세요. 아무것도 보내지 않았습니다."}
+            self._probe_busy = True
+        try:
+            return self._kb_probe_once(s, env)
+        finally:
+            with self._probe_gate:
+                self._probe_busy, self._probe_last = False, time.monotonic()
+
+    def _kb_probe_once(self, s: dict, env: str) -> dict:
         if self.settings_path:
             self.append_change_log({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": "kbfinder", "action": "probe"},
                                    "the settings change log cannot be written, so nothing was sent")
