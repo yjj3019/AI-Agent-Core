@@ -242,6 +242,158 @@ class ChangeLog(unittest.TestCase):
             app.close()
 
 
+class Probe(unittest.TestCase):
+    """The connection test: one fixed read-only search, with the saved settings only, outcome class and time only."""
+    def setUp(self):
+        self.fake = Fake()
+        self.env = mock.patch.dict(os.environ, {"LACORE_KBFINDER_TOKEN": TOKEN})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.fake.close()
+
+    def on(self, app, **value):
+        app.settings_update({"section": "kbfinder", "value": {"enabled": True, "url": self.fake.base, **value}})
+
+    def test_off_sends_nothing(self):
+        app = App()
+        try:
+            r = app.kb_probe()
+        finally:
+            app.close()
+        self.assertEqual((r["ok"], r["result"], self.fake.calls), (False, "off", []))
+
+    def test_one_fixed_read_only_search_and_only_the_outcome_is_shown(self):
+        app = App()
+        try:
+            self.on(app, web_search=True)                                    # even with the web switch on
+            r = app.kb_probe()
+        finally:
+            app.close()
+        self.assertEqual([(c[0], c[1]) for c in self.fake.calls], [("/api/v1/content/search", {"query": "test", "match": "all", "page": 1, "page_size": 1})])
+        self.assertEqual(set(r), {"ok", "result", "message", "ms"})
+        self.assertEqual((r["ok"], r["result"]), (True, "ok"))
+        self.assertNotIn("kdump", json.dumps(r, ensure_ascii=False))          # nothing of the answer is passed on
+
+    def test_it_takes_no_form_values(self):
+        import inspect
+        self.assertEqual(list(inspect.signature(App.kb_probe).parameters), ["self"])
+
+    def test_a_missing_token_variable_sends_nothing(self):
+        app = App()
+        try:
+            self.on(app)
+            with mock.patch.dict(os.environ):
+                os.environ.pop("LACORE_KBFINDER_TOKEN")
+                r = app.kb_probe()
+        finally:
+            app.close()
+        self.assertEqual((r["result"], self.fake.calls), ("no_token", []))
+
+    def test_a_refused_token_shows_no_service_text_and_no_token(self):
+        app = App()
+        try:
+            self.on(app)
+            with mock.patch.dict(os.environ, {"LACORE_KBFINDER_TOKEN": "wrong-token-value-123456"}):
+                r = app.kb_probe()
+        finally:
+            app.close()
+        out = json.dumps(r, ensure_ascii=False)
+        self.assertEqual(r["result"], "rejected")
+        self.assertNotIn("invalid token", out)
+        self.assertNotIn("wrong-token-value", out)
+        self.assertNotIn(TOKEN, out)
+
+    def test_an_unreachable_address_is_reported_as_such(self):
+        app = App()
+        try:
+            app.settings_update({"section": "kbfinder", "value": {"enabled": True, "url": "http://127.0.0.1:1", "timeout": 3}})
+            r = app.kb_probe()
+        finally:
+            app.close()
+        self.assertEqual((r["ok"], r["result"]), (False, "unreachable"))
+
+    def test_attempt_and_outcome_are_in_the_change_log_without_address_or_token(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            app = App(settings_path=Path(d) / "settings.json")
+            try:
+                self.on(app)
+                app.kb_probe()
+            finally:
+                app.close()
+            raw = (Path(d) / "settings.changes.jsonl").read_text("utf-8")
+        rows = [json.loads(x) for x in raw.splitlines()]
+        self.assertEqual([r.get("action") for r in rows], [None, "probe", "probe_result"])
+        self.assertEqual(rows[2]["result"], "ok")
+        self.assertNotIn(self.fake.base, raw)
+        self.assertNotIn(TOKEN, raw)
+
+    def test_if_the_attempt_cannot_be_recorded_nothing_is_sent(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            app = App(settings_path=Path(d) / "settings.json")
+            try:
+                self.on(app)
+                self.fake.calls.clear()
+                log = Path(d) / "settings.changes.jsonl"
+                log.unlink()
+                log.mkdir()
+                with self.assertRaises(ValueError):
+                    app.kb_probe()
+            finally:
+                app.close()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_a_second_click_inside_the_wait_sends_nothing_and_later_it_works_again(self):
+        from lacore.webui import config
+        app = App()
+        try:
+            self.on(app)
+            first, second = app.kb_probe(), app.kb_probe()
+            with mock.patch.object(config, "KB_PROBE_COOLDOWN", 0.0):
+                third = app.kb_probe()
+        finally:
+            app.close()
+        self.assertEqual((first["result"], second["result"], third["result"]), ("ok", "busy", "ok"))
+        self.assertEqual(len(self.fake.calls), 2)                              # the busy one reached no server
+
+    def test_a_click_while_a_test_is_still_running_sends_nothing(self):
+        import threading
+        from lacore import kbfinder
+        from lacore.webui import config
+        started, release = threading.Event(), threading.Event()
+        real = kbfinder.KbFinder.search
+
+        def slow(kb, *a, **kw):
+            started.set()
+            release.wait(10)
+            return real(kb, *a, **kw)
+
+        app = App()
+        try:
+            self.on(app)
+            out = []
+            with mock.patch.object(config, "KB_PROBE_COOLDOWN", 0.0), mock.patch.object(kbfinder.KbFinder, "search", slow):
+                t = threading.Thread(target=lambda: out.append(app.kb_probe()))
+                t.start()
+                self.assertTrue(started.wait(10))
+                during = app.kb_probe()                                         # a second click while the first runs
+                release.set()
+                t.join(10)
+        finally:
+            release.set()
+            app.close()
+        self.assertEqual((during["result"], out[0]["result"], len(self.fake.calls)), ("busy", "ok", 1))
+
+    def test_the_page_has_the_button_and_the_route_exists(self):
+        html = (Path(S.__file__).parent / "webui" / "index.html").read_text("utf-8")
+        srv = (Path(S.__file__).parent / "webui" / "server.py").read_text("utf-8")
+        self.assertIn('id="s_kbtest"', html)
+        self.assertIn('$("s_kbtest").disabled = true;', html)               # the button is off while a test runs
+        self.assertIn('"/api/kbfinder/test"', html)
+        self.assertIn('"/api/kbfinder/test"', srv)
+
+
 class Saved(unittest.TestCase):
     def test_it_survives_a_restart_and_the_token_is_never_in_the_file(self):
         fake = Fake()

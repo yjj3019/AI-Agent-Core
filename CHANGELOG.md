@@ -11,6 +11,10 @@
   continuation request, and this can change what the model does next.
 
 ### Added (all opt-in, off by default)
+- Web console: "저장한 설정으로 연결 시험" button on the KB Finder card. It sends one fixed read-only search
+  (never the public web search) with the SAVED settings only, shows only the outcome class and the time taken (no
+  answer text, no service error text), and writes the attempt and the outcome to the settings change log; if the attempt
+  cannot be logged nothing is sent.
 - `lacore.commands`: allow-listed argv-only commands (`run_command_read`, `run_command`).
 - `lacore.jobs`: long-running background jobs with completion wake-up for waiting tasks.
 - Task mode: skills, post-task review and plan board (`TaskAgent(reviewer=, skills=, plan=)`), checkpoints

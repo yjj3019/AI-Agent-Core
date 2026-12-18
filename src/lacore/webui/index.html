@@ -80,7 +80,7 @@ details{margin:4px 0}summary{cursor:pointer;color:var(--mute);font-size:12px}
     <p class="mute">켜면 채팅에서 kb_search, kb_semantic_search, kb_read_page 도구를 씁니다(읽기 전용). 접속 토큰은 여기에 저장하지 않고 위 환경변수에서만 읽습니다. 기본은 꺼져 있습니다.</p>
     <p class="mute">'공개 웹 검색'은 따로 켜야 합니다. 켜면 질문에서 내부 용어를 뺀 검색어가 사내 밖으로 나갈 수 있어, 검색어를 보여 주고 사람이 승인해야만 전송됩니다.</p>
     <div id="s_kbfinder"></div>
-    <p><button class="b" id="s_kbfinder_go">저장</button></p><div id="s_kbfinder_out"></div></div>
+    <p><button class="b" id="s_kbfinder_go">저장</button> <button class="b sec" id="s_kbtest">저장한 설정으로 연결 시험</button></p><div id="s_kbfinder_out"></div></div>
   <p class="mute" id="s_path"></p>
 </section>
 
@@ -414,6 +414,15 @@ $("s_vtest").onclick = async () => {
     if (r.payload_fields) out.push(h("div", {class: "mono"}, "payload 필드: " + r.payload_fields.join(", ")));
     $("s_vectordb_out").replaceChildren(...out);
   } catch (e) { $("s_vectordb_out").replaceChildren(banner("bad", e.message)); }
+};
+$("s_kbtest").onclick = async () => {
+  if ($("s_kbtest").disabled) return;
+  $("s_kbtest").disabled = true;
+  $("s_kbfinder_out").replaceChildren("시험 중...");
+  try { const r = await api("/api/kbfinder/test", {});
+    $("s_kbfinder_out").replaceChildren(banner(r.ok ? "ok" : "bad", r.ok ? `연결됐습니다. (${r.ms} ms)` : `${r.message}${r.ms !== undefined ? ` (${r.ms} ms)` : ""}`));
+  } catch (e) { $("s_kbfinder_out").replaceChildren(banner("bad", e.message)); }
+  setTimeout(() => { $("s_kbtest").disabled = false; }, 3000);
 };
 let benchJob = null, benchResult = null;
 $("b_go").onclick = async () => {
