@@ -2,7 +2,10 @@
 vector database, saved MCP servers and benchmark that depend on it."""
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
+import time
 from collections import deque
 from pathlib import Path
 
@@ -10,12 +13,15 @@ from .. import settings as S
 from ..bench import RUNNERS, compare, llm_judge, load_cases, make_runner, run_bench
 from ..client import Router
 from ..errors import LLMError
+from ..kbfinder import KbFinder, kbfinder_tools
 from ..mcp import ServerConfig
 from ..redact import redact
 from ..vectordb import QdrantSearch, VectorDBError, vector_tool
 
 VECTOR_TOOL = "search_vector_db"
-SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb")
+SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder")
+KB_TOOLS = ("kb_search", "kb_semantic_search", "kb_read_page", "kb_web_prepare", "kb_web_search")
+KB_WEB_TOOLS = ("kb_web_prepare", "kb_web_search")
 
 
 def cases_path() -> Path:
@@ -140,6 +146,35 @@ class ConfigMixin:
             rerank = self.rerank if self.settings["rerank"]["enabled"] else None
             self.registry.register(vector_tool(_LazyStore(self), self.embed, rerank, limit=s["limit"]))
 
+    def kb_tools(self, settings: dict) -> list:
+        """The KB Finder tools these settings ask for: none when off; the web search pair only when its own switch is on.
+        Raises ValueError/OSError for an address or CA file that cannot be used (so a save is refused before it changes).
+        Every tool checks the CURRENT switches again when it runs: a job that waited for an approval holds the tool it
+        had, so switching off while it waits must still stop the call."""
+        s = settings["kbfinder"]
+        if not (s["enabled"] and s["url"]):
+            return []
+        kb = KbFinder(s["url"], token_env=s["api_key_env"] or "LACORE_KBFINDER_TOKEN", timeout=s["timeout"],
+                      ca_file=s["ca_file"] or None)
+
+        def live(spec):
+            def run(*a, **kw):
+                cur = self.settings["kbfinder"]
+                if not cur["enabled"] or (spec.name in KB_WEB_TOOLS and not cur["web_search"]):
+                    raise RuntimeError(f"{spec.name} is switched off on the settings page; nothing was sent")
+                return spec.fn(*a, **kw)
+            return dataclasses.replace(spec, fn=run)
+        return [live(t) for t in kbfinder_tools(kb, web=s["web_search"])]
+
+    def refresh_kb_tools(self) -> None:
+        for name in KB_TOOLS:
+            self.registry.unregister(name)
+        try:
+            for spec in self.kb_tools(self.settings):
+                self.registry.register(spec)
+        except (ValueError, OSError) as e:           # settings are validated before saving; a file edited by hand may still be wrong
+            self.notes.append(f"KB Finder 도구를 쓰지 못함: {redact(str(e))[:200]}")
+
     def vector_test(self) -> dict:
         try:
             store = self.vector_store()
@@ -150,6 +185,30 @@ class ConfigMixin:
             return {"ok": False, "problems": [redact(str(e))[:400]]}
 
     # -- settings page ------------------------------------------------------------------------------------
+    def log_settings_change(self, section: str, old: dict, new: dict, typed_key: bool) -> None:
+        """One line per saved change, beside the settings file: when, which section, which fields. Booleans and numbers are
+        written as old -> new; text (addresses, names) only as "changed"; a key never. If the line cannot be written the
+        change is refused: a switch that sends data out must not be flipped without a record. Memory-only runs keep none."""
+        if not self.settings_path:
+            return
+        before, after = old.get(section), new.get(section)
+        if isinstance(after, dict):
+            changed = {k: ([before.get(k), v] if isinstance(v, (bool, int, float)) else "changed")
+                       for k, v in after.items() if before is None or before.get(k) != v}
+        else:
+            changed = "changed" if before != after else {}
+        if not changed and not typed_key:
+            return
+        line = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": section, "changed": changed}
+        if typed_key:
+            line["key_typed"] = True
+        path = self.settings_path.with_name(f"{self.settings_path.stem}.changes.jsonl")
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError:
+            raise ValueError("the settings change log cannot be written, so nothing was saved") from None
+
     def settings_view(self) -> dict:
         return {"settings": self.settings, "path": str(self.settings_path or ""),
                 "typed_keys": sorted(k for k, v in self.keys.items() if v),
@@ -176,12 +235,16 @@ class ConfigMixin:
                 elif clean[section][field] != old[section][field] or clean[section]["api_key_env"]:
                     self.keys.pop(section, None)                 # never carry a key to another address
                     self.saved_keys.discard(section)
+            if section == "kbfinder":
+                self.kb_tools(clean)                             # an unusable address or CA file refuses the save
+            self.log_settings_change(section, old, clean, bool(isinstance(body.get("key"), str) and body.get("key")))
             self.settings = clean
             self.persist()
             self.load_saved_keys()
             if section == "models":
                 self.catalog = S.catalog(self.settings)
             self.refresh_vector_tool()
+            self.refresh_kb_tools()
         return self.settings_view()
 
     # -- saved MCP servers --------------------------------------------------------------------------------
