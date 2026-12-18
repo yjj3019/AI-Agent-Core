@@ -13,7 +13,7 @@ from .. import settings as S
 from ..bench import RUNNERS, compare, llm_judge, load_cases, make_runner, run_bench
 from ..client import Router
 from ..errors import LLMError
-from ..kbfinder import KbFinder, kbfinder_tools
+from ..kbfinder import KbFinder, KbFinderError, kbfinder_tools
 from ..mcp import ServerConfig
 from ..redact import redact
 from ..vectordb import QdrantSearch, VectorDBError, vector_tool
@@ -22,6 +22,7 @@ VECTOR_TOOL = "search_vector_db"
 SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder")
 KB_TOOLS = ("kb_search", "kb_semantic_search", "kb_read_page", "kb_web_prepare", "kb_web_search")
 KB_WEB_TOOLS = ("kb_web_prepare", "kb_web_search")
+KB_PROBE_QUERY = "test"                      # fixed: the connection test never sends anything typed or model-written
 
 
 def cases_path() -> Path:
@@ -202,12 +203,53 @@ class ConfigMixin:
         line = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": section, "changed": changed}
         if typed_key:
             line["key_typed"] = True
+        self.append_change_log(line, "the settings change log cannot be written, so nothing was saved")
+
+    def append_change_log(self, line: dict, refusal: str) -> None:
+        """Add one JSON line to the change log beside the settings file; refuse (ValueError) when it cannot be written."""
         path = self.settings_path.with_name(f"{self.settings_path.stem}.changes.jsonl")
         try:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
         except OSError:
-            raise ValueError("the settings change log cannot be written, so nothing was saved") from None
+            raise ValueError(refusal) from None
+
+    def kb_probe(self) -> dict:
+        """Connection test for KB Finder: ONE fixed read-only search sent with the SAVED settings (never the form's
+        values, so the token cannot be sent to an address that was typed but not saved), never the public web search.
+        Reports only the outcome class and the time taken; neither the answer nor the service's error text is shown.
+        Both the attempt and the outcome go to the change log; if the attempt cannot be recorded nothing is sent."""
+        with self.lock:
+            s = dict(self.settings["kbfinder"])
+        if not (s["enabled"] and s["url"]):
+            return {"ok": False, "result": "off", "message": "KB Finder 가 꺼져 있거나 저장된 주소가 없습니다. 먼저 설정을 저장하세요."}
+        env = s["api_key_env"] or "LACORE_KBFINDER_TOKEN"
+        if self.settings_path:
+            self.append_change_log({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": "kbfinder", "action": "probe"},
+                                   "the settings change log cannot be written, so nothing was sent")
+        t0 = time.monotonic()
+        if not os.environ.get(env, "").strip():
+            result, message = "no_token", f"이 PC에 환경변수 {env} 가 설정돼 있지 않습니다. 아무것도 보내지 않았습니다."
+        else:
+            try:
+                KbFinder(s["url"], token_env=env, timeout=s["timeout"], ca_file=s["ca_file"] or None).search(
+                    KB_PROBE_QUERY, page_size=1)
+                result, message = "ok", "KB Finder 가 응답했습니다."
+            except KbFinderError as e:
+                result = "rejected" if e.status in (401, 403) else "unreachable" if e.status == 0 else "error"
+                message = {"rejected": "서비스가 토큰을 거부했습니다(만료·폐기·권한 없음).",
+                           "unreachable": "서비스에 연결하지 못했습니다(주소·네트워크·인증서 확인).",
+                           "error": "서비스가 오류로 응답했습니다."}[result]
+            except (ValueError, OSError):
+                result, message = "unreachable", "저장된 주소나 CA 파일을 사용할 수 없습니다."
+        ms = round((time.monotonic() - t0) * 1000)
+        if self.settings_path:
+            try:
+                self.append_change_log({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": "kbfinder",
+                                        "action": "probe_result", "result": result, "ms": ms}, "")
+            except ValueError:
+                pass
+        return {"ok": result == "ok", "result": result, "message": message, "ms": ms}
 
     def settings_view(self) -> dict:
         return {"settings": self.settings, "path": str(self.settings_path or ""),

@@ -666,6 +666,8 @@ def make_handler(app: App):
                     return self._send(200, app.forget_key(str(b.get("section") or "")))
                 if p == "/api/settings":
                     return self._send(200, app.settings_update(b))
+                if p == "/api/kbfinder/test":
+                    return self._send(200, app.kb_probe())
                 if p == "/api/vectordb/test":
                     return self._send(200, app.vector_test())
                 if p == "/api/bench":
