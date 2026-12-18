@@ -10,6 +10,15 @@
 - Hosts that do not pass `plan=` are not affected. A host that does pass it sees one more block of text in each
   continuation request, and this can change what the model does next.
 
+### Changed
+- 설정 검증 오류 문구 한국어화(CLI 포함): the messages of `settings.py` are now Korean. They are also printed by the
+  `accept`, `agentbench` and `bench` command lines, not only by the web console; no code or script matches them by text.
+  Names, values and library-level errors (model server, MCP, KB Finder service) are unchanged.
+- Web console: the refusals and errors the page shows are Korean. What the MODEL reads stays English: the text a
+  KB Finder tool returns after its switch was turned off is now the constant `KB_SWITCHED_OFF` and is pinned in
+  `tests/golden/prompt_surface.json` through the new `EXPLICIT` list in `tests/test_prompt_surface.py`
+  (listed by name, so its length does not matter).
+
 ### Added (all opt-in, off by default)
 - Web console: "저장한 설정으로 연결 시험" button on the KB Finder card. It sends one fixed read-only search
   (never the public web search) with the SAVED settings only, shows only the outcome class and the time taken (no
