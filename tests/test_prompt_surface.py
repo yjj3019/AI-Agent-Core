@@ -27,7 +27,16 @@ SKIP_MODULES = {"lacore.devserver", "lacore.agentbench"}              # test fix
 
 # Texts the model reads that the automatic collection cannot see (a module it skips, or shorter than its length floor).
 # Listed by name, so they are pinned whatever their length.
-EXPLICIT = ("lacore.webui.config.KB_SWITCHED_OFF",)
+EXPLICIT = (
+    "lacore.webui.config.KB_SWITCHED_OFF",            # a tool result after a switch was turned off
+    "lacore.goal.REQUIREMENTS_HEADER",                # G7: the requirements block of a goal request
+    "lacore.goal.REQUIREMENTS_UNMET",                 # G7: the reason a goal goes on
+    "lacore.proactive.SILENT",                        # the reply the model is told to give when there is nothing to report
+    "lacore.compress._PIN",                           # label of the pinned latest request in a compressed context
+    "lacore.loop.CONTINUE_IN_PLACE",                  # the user turn that resumes a cut-off answer
+    "lacore.loop.CONTINUE_NEXT_LINE",
+    "lacore.memory._IMG_PLACEHOLDER",                 # what an old image becomes in the history
+)
 
 _CONSTS: dict[str, str] = {}
 

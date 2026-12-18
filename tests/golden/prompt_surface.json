@@ -1,4 +1,11 @@
 {
+ "explicit:lacore.compress._PIN": "Latest request (verbatim): ",
+ "explicit:lacore.goal.REQUIREMENTS_HEADER": "Requirements (every one must be met):",
+ "explicit:lacore.goal.REQUIREMENTS_UNMET": "requirements not yet met: ",
+ "explicit:lacore.loop.CONTINUE_IN_PLACE": "Continue exactly where you stopped.",
+ "explicit:lacore.loop.CONTINUE_NEXT_LINE": "Continue with the next line.",
+ "explicit:lacore.memory._IMG_PLACEHOLDER": "[image omitted]",
+ "explicit:lacore.proactive.SILENT": "NO_REPLY",
  "explicit:lacore.webui.config.KB_SWITCHED_OFF": "{name} is switched off on the settings page; nothing was sent",
  "lacore.accept._FILLER": "The quarterly maintenance window covers kernel updates, certificate rotation and capacity review. 분기별 점검 일정은 커널 업데이트, 인증서 교체, 용량 검토를 포함한다. ",
  "lacore.accept:inline:219aeaaf": "Reply with exactly the single word: PONG",
