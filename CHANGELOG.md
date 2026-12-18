@@ -14,6 +14,10 @@
 - 설정 검증 오류 문구 한국어화(CLI 포함): the messages of `settings.py` are now Korean. They are also printed by the
   `accept`, `agentbench` and `bench` command lines, not only by the web console; no code or script matches them by text.
   Names, values and library-level errors (model server, MCP, KB Finder service) are unchanged.
+- A settings file with an unknown section is still refused; the message now says which sections and that the way out
+  is to delete them from the file or to pass another file with `--settings`.
+- `python -m lacore.webui` only starts the console when run as a program; importing `lacore.webui.__main__` no
+  longer starts it.
 - Web console: the refusals and errors the page shows are Korean. What the MODEL reads stays English: the text a
   KB Finder tool returns after its switch was turned off is now the constant `KB_SWITCHED_OFF` and is pinned in
   `tests/golden/prompt_surface.json` through the new `EXPLICIT` list in `tests/test_prompt_surface.py`
