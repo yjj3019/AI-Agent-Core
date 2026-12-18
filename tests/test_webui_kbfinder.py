@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lacore import settings as S
 from lacore.policy import Decision
+from lacore.webui import config
 from lacore.webui.server import App
 from test_kbfinder import TOKEN, Fake
 
@@ -196,7 +197,7 @@ class StaleApproval(unittest.TestCase):
         r = self.approve_and_run()
         self.assertFalse(r.ok)
         self.assertEqual(self.sent(), [])
-        self.assertIn("꺼져 있어", r.content)
+        self.assertIn(config.KB_SWITCHED_OFF.format(name="kb_web_search"), r.content)   # the model reads the English constant
 
     def test_switch_one_off_while_waiting_means_nothing_is_sent(self):
         self.app.settings_update({"section": "kbfinder", "value": {"enabled": False, "url": self.fake.base, "web_search": True}})

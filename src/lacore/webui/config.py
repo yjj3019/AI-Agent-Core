@@ -23,6 +23,9 @@ VECTOR_TOOL = "search_vector_db"
 SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder")
 KB_TOOLS = ("kb_search", "kb_semantic_search", "kb_read_page", "kb_web_prepare", "kb_web_search")
 KB_WEB_TOOLS = ("kb_web_prepare", "kb_web_search")
+# What the MODEL reads when a KB Finder tool is called after its switch was turned off (a tool result, like the other
+# tool results: English). Pinned in tests/golden/prompt_surface.json through EXPLICIT in tests/test_prompt_surface.py.
+KB_SWITCHED_OFF = "{name} is switched off on the settings page; nothing was sent"
 KB_PROBE_COOLDOWN = 3.0                      # seconds between two connection tests; a second click inside it sends nothing
 KB_PROBE_QUERY = "test"                      # fixed: the connection test never sends anything typed or model-written
 
@@ -167,7 +170,7 @@ class ConfigMixin:
             def run(*a, **kw):
                 cur = self.settings["kbfinder"]
                 if not cur["enabled"] or (spec.name in KB_WEB_TOOLS and not cur["web_search"]):
-                    raise RuntimeError(f"{spec.name} 은(는) 설정 페이지에서 꺼져 있어 아무것도 보내지 않았습니다")
+                    raise RuntimeError(KB_SWITCHED_OFF.format(name=spec.name))
                 return spec.fn(*a, **kw)
             return dataclasses.replace(spec, fn=run)
         return [live(t) for t in kbfinder_tools(kb, web=s["web_search"])]

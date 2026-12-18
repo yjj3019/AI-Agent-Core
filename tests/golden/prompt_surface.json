@@ -1,4 +1,5 @@
 {
+ "explicit:lacore.webui.config.KB_SWITCHED_OFF": "{name} is switched off on the settings page; nothing was sent",
  "lacore.accept._FILLER": "The quarterly maintenance window covers kernel updates, certificate rotation and capacity review. 분기별 점검 일정은 커널 업데이트, 인증서 교체, 용량 검토를 포함한다. ",
  "lacore.accept:inline:219aeaaf": "Reply with exactly the single word: PONG",
  "lacore.accept:inline:c2c45c4f": "\n\nWhat is the vault access code? Answer with the code only.",

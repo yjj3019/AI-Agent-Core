@@ -25,6 +25,10 @@ GOLDEN = Path(__file__).parent / "golden" / "prompt_surface.json"
 SKIP_MODULES = {"lacore.devserver", "lacore.agentbench"}              # test fixtures and task text, not model-facing prompts
 
 
+# Texts the model reads that the automatic collection cannot see (a module it skips, or shorter than its length floor).
+# Listed by name, so they are pinned whatever their length.
+EXPLICIT = ("lacore.webui.config.KB_SWITCHED_OFF",)
+
 _CONSTS: dict[str, str] = {}
 
 
@@ -80,6 +84,9 @@ def collect() -> dict:
             continue
         for t in inline_texts((Path(lacore.__path__[0]) / f"{mod.name}.py").read_text("utf-8"))                 if (Path(lacore.__path__[0]) / f"{mod.name}.py").exists() else []:
             out[f"lacore.{mod.name}:inline:{hashlib.sha1(t.encode()).hexdigest()[:8]}"] = t
+    for dotted in EXPLICIT:
+        mod_name, attr = dotted.rsplit(".", 1)
+        out[f"explicit:{dotted}"] = getattr(importlib.import_module(mod_name), attr)
     from lacore.context import PlanBoard, ResultVault
     from lacore.tools import ToolRegistry
     for label, spec in (("recall_result", ResultVault().tool()), ("update_plan", PlanBoard().tool())):
@@ -100,6 +107,15 @@ class PromptSurfaceTests(unittest.TestCase):
         changed = sorted(k for k in set(now) | set(gold) if now.get(k) != gold.get(k))
         self.assertEqual(changed, [], "model-facing text changed: " + ", ".join(changed[:12]) +
                          "  (deliberate? rerun with LACORE_UPDATE_GOLDEN=1 and review the diff)")
+
+    def test_every_explicitly_listed_text_exists_and_is_in_the_golden_file(self):
+        gold = json.loads(GOLDEN.read_text("utf-8"))
+        for dotted in EXPLICIT:
+            mod_name, attr = dotted.rsplit(".", 1)
+            text = getattr(importlib.import_module(mod_name), attr)
+            self.assertIsInstance(text, str)
+            self.assertTrue(text.strip(), dotted)
+            self.assertEqual(gold.get(f"explicit:{dotted}"), text, dotted)
 
     def test_the_collection_is_not_empty(self):
         self.assertGreater(len(collect()), 15)
