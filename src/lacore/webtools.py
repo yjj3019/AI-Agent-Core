@@ -40,6 +40,13 @@ SEARCH_TOOL = "web_search"          # the names the model calls (pinned in the g
 FETCH_TOOL = "web_fetch"
 WEB_TOOLS = (SEARCH_TOOL, FETCH_TOOL)
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'`]+")
+# an address written without a scheme: a dotted name followed by a path ("example.com/guide"); needs the "/" so that file names
+# and abbreviations ("config.yaml", "e.g.") are not taken for addresses
+_BARE_URL = re.compile(r"(?<![\w@/.:%-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{2,5})?/[^\s<>\"'`]*)", re.I)
+_FILE_EXT = frozenset("conf cfg ini yaml yml json xml txt log md rst py sh js ts c h so a o ko rpm deb service socket timer target "
+                      "mount d repo pem crt key csv html htm css".split())
+_TRACKING = re.compile(r"^(utm_.*|fbclid|gclid|dclid|msclkid|yclid|igshid|mc_cid|mc_eid|_ga|_gl|ref_src)$", re.I)
+_UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 MIN_TERM = 3                       # a one- or two-letter term would blank out every query
 MAX_TERMS = 200
 MAX_TERM_LEN = 80
@@ -175,6 +182,19 @@ def _norm(url: str) -> str:
     return urllib.parse.urlunsplit((u.scheme.lower(), netloc, u.path or "/", u.query, ""))
 
 
+def _same_page_key(url: str) -> str:
+    """What two spellings of one page have in common, for checking a CITATION only (never for deciding what may be opened):
+    scheme (http/https), trailing slash, fragment, tracking parameters, and percent-encoding of ordinary characters do not count."""
+    u = urllib.parse.urlsplit(url.strip())
+    host = (u.hostname or "").rstrip(".").lower()
+    port = u.port if u.port not in (None, 80, 443) else None
+    path = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)) if chr(int(m.group(1), 16)) in _UNRESERVED
+                  else "%" + m.group(1).upper(), u.path)
+    path = path.rstrip("/")
+    query = "&".join(sorted(x for x in u.query.split("&") if x and not _TRACKING.match(x.split("=", 1)[0])))
+    return f"{host}{':' + str(port) if port else ''}{path}" + (f"?{query}" if query else "")
+
+
 class _Session:
     __slots__ = ("seen", "receipts", "searches", "fetches")
 
@@ -238,13 +258,22 @@ class WebTools:
 
     def cited(self, answer: str, session: str = "default") -> dict:
         """Sort the web addresses in an answer: fetched / search_only / failed (this session saw them) and missing (it did not)."""
-        got = {r["url"]: r for r in self.receipts(session)}
+        got: dict = {}
+        for r in self.receipts(session):                                # a page that was read outranks one only seen in results
+            k = _same_page_key(r["url"])
+            if k not in got or (r["state"] == "fetched" and got[k]["state"] != "fetched"):
+                got[k] = r
         out: dict = {"fetched": [], "search_only": [], "failed": [], "missing": []}
-        for raw in dict.fromkeys(_URL_IN_TEXT.findall(answer or "")):
+        found = list(_URL_IN_TEXT.findall(answer or ""))
+        rest = _URL_IN_TEXT.sub(" ", answer or "")
+        found += [m.group(1) for m in _BARE_URL.finditer(rest)
+                  if m.group(1).split("/", 1)[0].rsplit(".", 1)[-1].lower() not in _FILE_EXT]
+        for raw in dict.fromkeys(found):
             url = raw.rstrip(".,;:!?)]}>'\"")
-            if netsafe.url_problem(url) is not None:
+            full = url if "://" in url else "https://" + url
+            if netsafe.url_problem(full) is not None:
                 continue                                                # not an address we would ever open: not a web source
-            r = got.get(_norm(url))
+            r = got.get(_same_page_key(full))
             out[r["state"] if r else "missing"].append(url)
         return out
 

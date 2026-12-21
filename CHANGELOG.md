@@ -20,6 +20,13 @@
   only as a search hit with a note that the page was not opened. It checks where an address came from, not whether the page
   supports the sentence next to it. It is not wired into the web console's loop by default; a host adds it like
   `ground.support_gate`.
+- Citation matching treats other spellings of one page as the same page (trailing `/`, http/https, `#fragment`, tracking
+  parameters such as `utm_*`, percent-encoded ordinary characters, default port, an address written without a scheme such as
+  `example.com/path`); `www.`, path case, `%2F`, other query values and other ports count as different pages. What `web_fetch`
+  may open is still decided by the exact address and is not loosened. If receipts are written to a file, strip or mask the
+  query string of each address first.
+- The gate's retry limit is `VerifiedAgent.max_revisions`; repeating an invented address ends as `rejected` with a
+  `[web-citation] ...` issue.
 - Receipts live in memory per session (at most 500 addresses, 256 sessions) and are lost on restart.
 
 ### Added: public web tools (opt-in, all off by default)
