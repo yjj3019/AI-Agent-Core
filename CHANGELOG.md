@@ -27,6 +27,10 @@
   query string of each address first.
 - The gate's retry limit is `VerifiedAgent.max_revisions`; repeating an invented address ends as `rejected` with a
   `[web-citation] ...` issue.
+- A leading `www.` no longer makes a cited address a different page (the `web_fetch` decision is unchanged and still exact).
+- `final_text(result, web)`: for a `VerifiedAgent` result that ended `rejected` by `web_citation_gate`, returns the answer
+  followed by the unconfirmed addresses and the mark `[검증 안 됨]`; every other result is returned unchanged. Hosts call it;
+  the console does not yet.
 - Receipts live in memory per session (at most 500 addresses, 256 sessions) and are lost on restart.
 
 ### Added: public web tools (opt-in, all off by default)
