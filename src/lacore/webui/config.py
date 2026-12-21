@@ -18,9 +18,10 @@ from ..kbfinder import KbFinder, KbFinderError, kbfinder_tools
 from ..mcp import ServerConfig
 from ..redact import redact
 from ..vectordb import QdrantSearch, VectorDBError, vector_tool
+from ..webtools import WEB_TOOLS, WebTools
 
 VECTOR_TOOL = "search_vector_db"
-SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder")
+SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder", "web")
 KB_TOOLS = ("kb_search", "kb_semantic_search", "kb_read_page", "kb_web_prepare", "kb_web_search")
 KB_WEB_TOOLS = ("kb_web_prepare", "kb_web_search")
 # What the MODEL reads when a KB Finder tool is called after its switch was turned off (a tool result, like the other
@@ -184,6 +185,56 @@ class ConfigMixin:
         except (ValueError, OSError) as e:           # settings are validated before saving; a file edited by hand may still be wrong
             self.notes.append(f"KB Finder 도구를 쓰지 못함: {redact(str(e))[:200]}")
 
+    def web_tools(self, settings: dict) -> list:
+        """The public web tools these settings ask for: none unless `web.enabled`; web_search also needs KB Finder and its
+        web switch (the search goes through it); web_fetch needs `web.fetch`. Every tool checks the CURRENT switches again
+        when it runs, like the KB Finder tools, so a job that waited keeps no permission the page has since taken away."""
+        w, k = settings["web"], settings["kbfinder"]
+        if not w["enabled"]:
+            return []
+        kb = None
+        if k["enabled"] and k["url"] and k["web_search"]:
+            kb = KbFinder(k["url"], token_env=k["api_key_env"] or "LACORE_KBFINDER_TOKEN", timeout=k["timeout"],
+                          ca_file=k["ca_file"] or None)
+        if getattr(self, "_web", None) is None:          # one object, so what a session has seen survives a settings save
+            self._web = WebTools(terms=lambda: tuple(self.settings["web"]["internal_terms"].split("\n")),
+                                 allow_domains=lambda: tuple(self.settings["web"]["allow_domains"].split("\n")),
+                                 on_mask=self.web_mask_log)
+        self._web.kb = kb
+
+        def live(spec):
+            def run(*a, **kw):
+                cur, kcur = self.settings["web"], self.settings["kbfinder"]
+                off = (not cur["enabled"] or (spec.name == "web_fetch" and not cur["fetch"])
+                       or (spec.name == "web_search" and not (kcur["enabled"] and kcur["web_search"])))
+                if off:
+                    raise RuntimeError(KB_SWITCHED_OFF.format(name=spec.name))
+                return spec.fn(*a, **kw)
+            return dataclasses.replace(spec, fn=run)
+        return [live(t) for t in self._web.tools(search=kb is not None, fetch=bool(w["fetch"]))]
+
+    def refresh_web_tools(self) -> None:
+        for name in WEB_TOOLS:
+            self.registry.unregister(name)
+        try:
+            for spec in self.web_tools(self.settings):
+                self.registry.register(spec)
+        except (ValueError, OSError) as e:
+            self.notes.append(f"웹 도구를 쓰지 못함: {redact(str(e))[:200]}")
+
+    def web_mask_log(self, tool: str, counts: dict) -> None:
+        """What was masked before a web call (kinds and counts only, never the text). If it cannot be recorded the call is
+        refused: a query that leaves the machine must leave a trace of what was held back. Memory-only runs keep none."""
+        if self.settings_path:
+            self.append_change_log({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "section": "web", "action": "mask",
+                                    "tool": tool, "counts": counts}, "마스킹 기록을 쓸 수 없어 아무것도 보내지 않았습니다")
+
+    def web_approver(self, spec, args) -> str:
+        """The gate's answer for a call that needs approval: the web tools are answered "once" (audited, never "session") only
+        while the page has both `enabled` and `auto_allow` on, read at the moment of the call; everything else waits for a person."""
+        w = self.settings["web"]
+        return "once" if spec.name in WEB_TOOLS and w["enabled"] and w["auto_allow"] else "pending"
+
     def vector_test(self) -> dict:
         try:
             store = self.vector_store()
@@ -307,6 +358,7 @@ class ConfigMixin:
                 self.catalog = S.catalog(self.settings)
             self.refresh_vector_tool()
             self.refresh_kb_tools()
+            self.refresh_web_tools()
         return self.settings_view()
 
     # -- saved MCP servers --------------------------------------------------------------------------------

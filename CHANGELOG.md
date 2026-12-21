@@ -10,6 +10,27 @@
 - Hosts that do not pass `plan=` are not affected. A host that does pass it sees one more block of text in each
   continuation request, and this can change what the model does next.
 
+### Added: public web tools (opt-in, all off by default)
+- `web_search` and `web_fetch` (`webtools.py`), registered by the web console only when the new settings section `web` is on.
+  `web_search` goes through KB Finder's web search (the service `kb_web_search` uses), so it needs KB Finder and its web
+  switch. `web_fetch` has its own switch.
+- Everything that leaves the machine is masked first: personal data, secrets, private IP addresses, internal host names,
+  file paths, long hex ids and token-like strings, and the operator's own terms (`web.internal_terms`). Nothing is sent when too
+  little of the query is left, when masking is not stable, or when KB Finder's prepared query would still change. What was masked
+  (kinds and counts, never the text) goes to the settings change log; if that cannot be written, nothing is sent.
+- `web_fetch` only opens an address that appeared in the SAME session's search results, or whose host is on `web.allow_domains`.
+  An address the model wrote itself loses its query string and fragment and has its path masked. Links inside fetched pages are
+  never added. Text the user typed into the chat is not visible to a tool, so such an address is opened only if its domain is on the list.
+- `web.auto_allow` lets the console run the two tools without a person approving each call; the gate still records
+  "approved:once" in the audit log, the switch is read at the moment of the call, and the manual `kb_web_prepare` / `kb_web_search`
+  pair keeps asking a person.
+- `netsafe.py`: the address check and pinned connections of the webhook sink moved here (`lacore.notify` still exports the old
+  names), plus refusal of addresses parsers read differently (user info, backslash, numeric hosts, odd ports) and a `fetch` that
+  re-resolves and re-pins every redirect hop, sends no cookies or credentials and stops at a size and time limit.
+- Settings page: a "공개 웹 도구" card with the three switches and two text boxes (allowed domains, internal terms).
+- Not verified here: a live search or fetch from this PC (only fake servers were used), and whether the real KB Finder accepts the
+  masked query. A direct connection ignores a system proxy.
+
 ### Changed
 - 설정 검증 오류 문구 한국어화(CLI 포함): the messages of `settings.py` are now Korean. They are also printed by the
   `accept`, `agentbench` and `bench` command lines, not only by the web console; no code or script matches them by text.

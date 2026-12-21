@@ -71,3 +71,14 @@ The openclaude reading was done through summaries produced by sub-agents; see do
 - Tool guard (`toolguard.py`): short cache, single flight and a circuit breaker with one half-open test call for read tools: the general pattern, written fresh; no code adopted.
 - Per-requirement completion judging (`Contract.requirements`): judging each requirement instead of the goal as a whole, from the general principle that enough documents is not a met requirement; written against this repository's judge structure; no code adopted.
 - Documentation discipline reviewed (commands without a model turn, fail-closed approval, stated known limitations): deepseek-harness (MIT) docs/architecture.md, packages/experimental/webhook/README.md. No code adopted.
+
+## Ideas adopted for the public web tools (2026-12-21; design only, nothing copied)
+
+| Project | License | Ideas informing lacore modules |
+|---|---|---|
+| hermes-agent (NousResearch/hermes-agent, commit 06b6d740e70a81d85aa00f40cf97ad8e4d095fcd) | MIT (Nous Research, 2025) | refusing addresses that parsers read differently and numeric hosts; re-resolving and re-validating at connect time; cutting oversized page text and short-circuiting binary results (`netsafe.py`, `webtools.py`) |
+| oh-my-hermes (rlaope/oh-my-hermes, commit 7dcb0f2177b37b5794c4f8851369edacf283359f) | MIT (oh-my-hermes contributors, 2026) | per-session caps on search and fetch calls; searched-results-are-data fencing (`webtools.py`). Fetch receipts and citation checks were read but are not part of this change |
+| Open WebUI (open-webui/open-webui, commit 8f8ff29b4c6e869049ccc915b2d73ab5ff3f03d4) | custom BSD-3 with a branding clause: design ideas only, no code or branding reused | an agent-callable search tool plus a page-fetch tool whose fetch passes an address-safety check (`webtools.py`) |
+| Orca (stablyai/orca, commit 934270b5e7e6bba8aeb32f9ec92b47cc63bf6016) | MIT (Lovecast Inc., 2026) | the principle that a restriction is enforced where the tool is called and not by asking the model, and that the model is never handed the real credential; bot code was read as file headers only (no code taken) |
+
+The 2026-12-21 reading used sub-agent inventories plus the lead model's own reading of the files named in docs/WEB_TOOLS_2026-12-21.md.

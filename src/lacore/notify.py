@@ -13,11 +13,8 @@ retry could deliver the message twice.
 from __future__ import annotations
 
 import http.client
-import ipaddress
 import json
 import os
-import socket
-import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import pii, textsafe
+from .netsafe import _public, _public_ip, PinnedHTTP as _PinnedHTTP, PinnedHTTPS as _PinnedHTTPS   # noqa: F401  (kept importable from here)
 from .memory import _lock_for, rotate_if_big
 from .redact import redact
 
@@ -63,58 +61,6 @@ class CallableSink:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None
-
-
-def _public(host: str, port: int) -> bool:
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            return False
-    return bool(infos)
-
-
-def _public_ip(host: str, port: int) -> str | None:
-    """Resolve ONCE and return an address only when every answer is public; the caller then connects to exactly that
-    address, so a second DNS answer (rebinding) can never redirect the request to an internal host."""
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return None
-    ips = [i[4][0].split("%")[0] for i in infos]
-    if not ips:
-        return None
-    for ip_text in ips:
-        ip = ipaddress.ip_address(ip_text)
-        if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            return None
-    return ips[0]
-
-
-class _PinnedHTTP(http.client.HTTPConnection):
-    """Connects to a fixed address while the Host header keeps the real name."""
-
-    def __init__(self, host, port=None, timeout=10.0, pinned_ip: str = ""):
-        super().__init__(host, port, timeout=timeout)
-        self._pinned = pinned_ip
-
-    def connect(self):
-        self.sock = socket.create_connection((self._pinned or self.host, self.port), self.timeout)
-
-
-class _PinnedHTTPS(http.client.HTTPSConnection):
-    """Same, with TLS verified against the real host name (not the address)."""
-
-    def __init__(self, host, port=None, timeout=10.0, pinned_ip: str = ""):
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
-        self._pinned = pinned_ip
-
-    def connect(self):
-        raw = socket.create_connection((self._pinned or self.host, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
 
 
 class WebhookSink:

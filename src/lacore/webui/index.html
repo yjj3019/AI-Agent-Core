@@ -81,6 +81,12 @@ details{margin:4px 0}summary{cursor:pointer;color:var(--mute);font-size:12px}
     <p class="mute">'공개 웹 검색'은 따로 켜야 합니다. 켜면 질문에서 내부 용어를 뺀 검색어가 사내 밖으로 나갈 수 있어, 검색어를 보여 주고 사람이 승인해야만 전송됩니다.</p>
     <div id="s_kbfinder"></div>
     <p><button class="b" id="s_kbfinder_go">저장</button> <button class="b sec" id="s_kbtest">저장한 설정으로 연결 시험</button></p><div id="s_kbfinder_out"></div></div>
+  <div class="card"><h2>공개 웹 도구 (web_search, web_fetch)</h2>
+    <p class="mute">켜면 채팅에서 web_search(KB Finder 의 공개 웹 검색을 거침)와 web_fetch(웹 페이지 본문 읽기)를 쓸 수 있습니다. web_search 는 위 KB Finder 와 '공개 웹 검색도 사용'이 모두 켜져 있어야 합니다. 모두 꺼진 상태가 기본입니다.</p>
+    <p class="mute">검색어는 보내기 전에 개인정보·키·사설 IP·사내 호스트·파일 경로·긴 식별자와 아래 사내 용어가 지워집니다. 정규식 기반이라 이름·주소·자유 문장은 못 찾을 수 있습니다. 지운 종류와 건수(내용은 아님)가 설정 변경 기록 파일에 남습니다. '자동 허용'을 켜면 사람이 매번 승인하지 않습니다.</p>
+    <p class="mute">web_fetch 는 이 대화의 검색 결과에 나온 주소와 허용 도메인의 주소만 엽니다. 사용자가 대화에 직접 쓴 주소는 허용 도메인에 없으면 열지 않습니다. 사용자가 쓴 주소를 읽게 하려면 그 도메인을 허용 도메인에 넣으세요.</p>
+    <div id="s_web"></div>
+    <p><button class="b" id="s_web_go">저장</button></p><div id="s_web_out"></div></div>
   <p class="mute" id="s_path"></p>
 </section>
 
@@ -354,6 +360,7 @@ const FIELDS = {
   embedding: [["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "임베딩 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
   rerank: [["enabled", "벡터 DB 결과에 재순위 사용"], ["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "재순위 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
   kbfinder: [["enabled", "채팅에서 KB Finder 사내 검색 사용"], ["url", "KB Finder 주소 (https, 또는 이 PC의 http://127.0.0.1:포트)"], ["api_key_env", "토큰 환경변수 이름"], ["web_search", "공개 웹 검색도 사용 (검색어를 사람이 승인한 뒤에만 전송)"], ["ca_file", "CA 파일 경로"], ["timeout", "응답 대기 시간(초)"]],
+  web: [["enabled", "공개 웹 도구 사용"], ["auto_allow", "자동 허용 (사람 승인 없이 실행. 지운 뒤의 검색어만 나갑니다)"], ["fetch", "web_fetch 도 사용 (페이지 본문 읽기)"], ["allow_domains", "허용 도메인 (한 줄에 하나, 예: docs.example.com)"], ["internal_terms", "사내 용어 (한 줄에 하나, 3자 이상. 검색어에서 지워집니다)"]],
   vectordb: [["enabled", "채팅에서 벡터 DB 검색 사용"], ["url", "Qdrant 주소 (예: http://서버:6333)"], ["collection", "컬렉션 이름"], ["text_field", "본문이 든 payload 필드"], ["source_field", "출처가 든 payload 필드"], ["vector_name", "벡터 이름 (이름 있는 벡터일 때만)"], ["limit", "결과 수"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
 };
 let CFG = null;
@@ -361,7 +368,7 @@ function drawForm(name, values, typed) {
   $("s_" + name).replaceChildren(h("h2", {style: "margin-top:12px"}, name === "embedding" ? "임베딩" : name === "rerank" ? "재순위" : ""), ...FIELDS[name].map(([k, label]) => {
     const id = `f_${name}_${k.replace("#", "")}`, v = k === "#key" ? "" : values[k];
     if (typeof v === "boolean") return h("label", {class: "chk"}, h("input", {type: "checkbox", id, ...(v ? {checked: ""} : {})}), label);
-    const input = h("input", {type: k === "#key" ? "password" : typeof v === "number" ? "number" : "text", id, autocomplete: "off"});
+    const input = ["allow_domains", "internal_terms"].includes(k) ? h("textarea", {id, rows: "4", autocomplete: "off", spellcheck: "false", style: "width:100%"}) : h("input", {type: k === "#key" ? "password" : typeof v === "number" ? "number" : "text", id, autocomplete: "off"});
     input.value = v; if (k === "#key" && typed) input.placeholder = "키가 있음 (비워 두면 그대로 사용)";
     return h("div", {}, h("label", {}, label), input);
   }), ...(typed ? [h("p", {}, h("button", {class: "b", onclick: async () => { try { drawSettings(await api("/api/forget_key", {section: name})); $(`s_${name}_out`).replaceChildren(banner("ok", "키를 삭제했습니다.")); } catch (e) { $(`s_${name}_out`).replaceChildren(banner("bad", e.message)); } }}, "저장된 키 삭제"))] : []));
@@ -392,7 +399,7 @@ function drawSettings(v) {
   $("s_models").replaceChildren(...ids.map(m => { const e = s.models[m] || {}; const w = h("input", {type: "number", "data-m": m, "data-k": "context_window"}); w.value = e.context_window || "";
     const box = k => h("input", {type: "checkbox", "data-m": m, "data-k": k, ...(e[k] ?? (k === "native_tools") ? {checked: ""} : {})});
     return h("tr", {}, h("td", {class: "mono"}, m), h("td", {}, w), h("td", {}, box("vision")), h("td", {}, box("native_tools"))); }));
-  for (const n of ["embedding", "rerank", "vectordb", "kbfinder"]) drawForm(n, s[n], v.typed_keys.includes(n));
+  for (const n of ["embedding", "rerank", "vectordb", "kbfinder", "web"]) drawForm(n, s[n], v.typed_keys.includes(n));
   syncKb(); $("f_kbfinder_enabled").onchange = syncKb;
   $("x_saved").replaceChildren(...Object.entries(s.mcp).map(([name, e]) => { const on = v.mcp_connected.includes(name);
     const act = async (path, body) => { try { const r = await api(path, body); $("x_saved_out").replaceChildren(h("div", {class: "mono"}, (r.report || ["완료"]).join("\n"))); } catch (err) { $("x_saved_out").replaceChildren(banner("bad", err.message)); } loadSettings(); loadTools(); };
@@ -405,7 +412,7 @@ $("s_roles_go").onclick = () => saveSection("roles", {section: "roles", value: O
 $("s_models_go").onclick = () => { const value = {...CFG.settings.models};
   document.querySelectorAll("#s_models input").forEach(i => { const m = i.dataset.m; value[m] = {...(value[m] || {})}; if (i.type === "checkbox") value[m][i.dataset.k] = i.checked; else if (i.value) value[m][i.dataset.k] = +i.value; else delete value[m][i.dataset.k]; });
   saveSection("models", {section: "models", value}); };
-for (const n of ["embedding", "rerank", "vectordb", "kbfinder"]) $(`s_${n}_go`).onclick = () => saveSection(n, readForm(n));
+for (const n of ["embedding", "rerank", "vectordb", "kbfinder", "web"]) $(`s_${n}_go`).onclick = () => saveSection(n, readForm(n));
 $("s_vtest").onclick = async () => {
   $("s_vectordb_out").replaceChildren("시험 중...");
   try { const r = await api("/api/vectordb/test", {}); const out = [banner(r.ok ? "ok" : "bad", r.ok ? "연결과 검색이 됩니다." : r.problems.join(" / "))];
