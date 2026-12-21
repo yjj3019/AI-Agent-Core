@@ -1,4 +1,5 @@
 {
+ "explicit:lacore.budget._ATT_CLOSE": "</attachment>",
  "explicit:lacore.compress._PIN": "Latest request (verbatim): ",
  "explicit:lacore.goal.REQUIREMENTS_HEADER": "Requirements (every one must be met):",
  "explicit:lacore.goal.REQUIREMENTS_UNMET": "requirements not yet met: ",
@@ -6,7 +7,10 @@
  "explicit:lacore.loop.CONTINUE_NEXT_LINE": "Continue with the next line.",
  "explicit:lacore.memory._IMG_PLACEHOLDER": "[image omitted]",
  "explicit:lacore.proactive.SILENT": "NO_REPLY",
+ "explicit:lacore.probe._TOOL_NAME": "probe_ping",
+ "explicit:lacore.textcall.INVALID_CALL": "__invalid_tool_call__",
  "explicit:lacore.webui.config.KB_SWITCHED_OFF": "{name} is switched off on the settings page; nothing was sent",
+ "explicit:lacore.webui.config.VECTOR_TOOL": "search_vector_db",
  "lacore.accept._FILLER": "The quarterly maintenance window covers kernel updates, certificate rotation and capacity review. 분기별 점검 일정은 커널 업데이트, 인증서 교체, 용량 검토를 포함한다. ",
  "lacore.accept:inline:219aeaaf": "Reply with exactly the single word: PONG",
  "lacore.accept:inline:c2c45c4f": "\n\nWhat is the vault access code? Answer with the code only.",

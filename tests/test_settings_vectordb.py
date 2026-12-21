@@ -273,6 +273,28 @@ class Console(unittest.TestCase):
         self.open()                                                           # a restart
         self.assertEqual(self.call("/api/settings")[1]["typed_keys"], [])
 
+class UnknownSectionHint(unittest.TestCase):
+    """A settings file with a section this version does not know is still refused, but the message says which file,
+    which sections, and what to do."""
+
+    def test_the_file_is_refused_and_the_message_names_file_sections_and_the_way_out(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            p = Path(d) / "settings.json"
+            p.write_text(json.dumps({"bench": {}, "limits": {}}), "utf-8")
+            with self.assertRaises(ValueError) as cm:
+                S.load(p)
+        msg = str(cm.exception)
+        self.assertIn(str(p), msg)
+        self.assertIn("bench", msg)
+        self.assertIn("limits", msg)
+        self.assertIn("--settings", msg)
+        self.assertIn("지우거나", msg)
+
+    def test_the_rule_itself_is_unchanged(self):
+        with self.assertRaises(ValueError):
+            S.validate({"bench": {}})
+        self.assertEqual(S.validate({})["kbfinder"]["enabled"], False)          # a clean file still loads
+
 
 if __name__ == "__main__":
     unittest.main()

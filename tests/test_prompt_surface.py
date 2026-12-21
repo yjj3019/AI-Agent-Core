@@ -36,6 +36,10 @@ EXPLICIT = (
     "lacore.loop.CONTINUE_IN_PLACE",                  # the user turn that resumes a cut-off answer
     "lacore.loop.CONTINUE_NEXT_LINE",
     "lacore.memory._IMG_PLACEHOLDER",                 # what an old image becomes in the history
+    "lacore.webui.config.VECTOR_TOOL",                # the name of the vector-search tool in the tool list
+    "lacore.probe._TOOL_NAME",                        # the tool name the capability probe asks the model to call
+    "lacore.budget._ATT_CLOSE",                       # closes an attachment block in the text the model reads
+    "lacore.textcall.INVALID_CALL",                   # name shown in the <tool_result ...> turn after an unusable <tool_call>
 )
 
 _CONSTS: dict[str, str] = {}

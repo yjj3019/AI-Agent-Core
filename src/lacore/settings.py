@@ -120,7 +120,8 @@ def _section(name: str, value) -> dict:
 def validate(data: dict) -> dict:
     """A complete, clean copy. Raises ValueError for anything unknown or anything that looks like a secret."""
     if not isinstance(data, dict) or set(data) - set(DEFAULTS):
-        raise ValueError(f"알 수 없는 설정 구역입니다: {sorted(set(data) - set(DEFAULTS)) if isinstance(data, dict) else data!r}")
+        raise ValueError(f"알 수 없는 설정 구역입니다: {sorted(set(data) - set(DEFAULTS)) if isinstance(data, dict) else data!r}. "
+                         "그 구역을 설정 파일에서 지우거나, --settings 로 다른 설정 파일을 지정하세요")
     out = {n: _section(n, data.get(n, {})) for n in ("model", "embedding", "rerank", "vectordb", "kbfinder")}
     out["roles"] = {}
     for section in ("roles", "models", "mcp"):
