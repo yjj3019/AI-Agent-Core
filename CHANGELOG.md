@@ -10,6 +10,18 @@
 - Hosts that do not pass `plan=` are not affected. A host that does pass it sees one more block of text in each
   continuation request, and this can change what the model does next.
 
+### Added: web fetch receipts and a web-citation gate (opt-in library functions)
+- `WebTools.receipts(session)`: one row per address the session got from `web_search` or tried to open with `web_fetch`:
+  state `search_only`, `fetched` or `failed`, and for a fetch the HTTP status, the number of characters given to the model,
+  whether the page was cut and the SHA-256 of exactly that text. No page text is kept. A later search hit never turns a
+  `fetched` receipt back into `search_only`.
+- `WebTools.cited(answer, session)` and `web_citation_gate(web, session)`: a GoalLoop / VerifiedAgent gate that sends an answer back
+  when it cites a web address this session never got from a search or opened (made up or from memory), and passes an address seen
+  only as a search hit with a note that the page was not opened. It checks where an address came from, not whether the page
+  supports the sentence next to it. It is not wired into the web console's loop by default; a host adds it like
+  `ground.support_gate`.
+- Receipts live in memory per session (at most 500 addresses, 256 sessions) and are lost on restart.
+
 ### Added: public web tools (opt-in, all off by default)
 - `web_search` and `web_fetch` (`webtools.py`), registered by the web console only when the new settings section `web` is on.
   `web_search` goes through KB Finder's web search (the service `kb_web_search` uses), so it needs KB Finder and its web
