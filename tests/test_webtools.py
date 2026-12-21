@@ -309,6 +309,218 @@ class Fetch(Rig):
         self.assertNotIn("pub.example", str(cm.exception))
 
 
+class Receipts(Rig):
+    """What a session searched and opened is kept as metadata only, and an answer's web addresses are checked against it."""
+
+    def search(self, *urls):
+        with self.seed(*urls):
+            self.web.web_search("kdump status page")
+
+    def test_a_search_hit_is_a_search_only_receipt(self):
+        self.search(self.url("/page"))
+        (r,) = self.web.receipts()
+        self.assertEqual((r["url"], r["state"]), (self.url("/page"), "search_only"))
+
+    def test_an_opened_page_gets_a_receipt_with_the_hash_of_what_was_returned_and_no_text(self):
+        import hashlib
+        self.search(self.url("/page"))
+        out = self.web.web_fetch(self.url("/page"))
+        (r,) = self.web.receipts()
+        shown = out.split("title: ", 1)[1].split("\n", 1)[1]
+        self.assertEqual((r["state"], r["http"], r["chars"], r["truncated"]), ("fetched", 200, len(shown), False))
+        self.assertEqual(r["sha256"], hashlib.sha256(shown.encode()).hexdigest())
+        self.assertNotIn("crashkernel", json.dumps(r))
+
+    def test_a_later_search_hit_does_not_downgrade_a_page_that_was_read(self):
+        self.search(self.url("/page"))
+        self.web.web_fetch(self.url("/page"))
+        self.search(self.url("/page"))
+        self.assertEqual(self.web.receipts()[0]["state"], "fetched")
+
+    def test_failed_reads_are_recorded_as_failed(self):
+        self.search(self.url("/gone"), self.url("/bin"))
+        self.web.web_fetch(self.url("/gone"))
+        self.web.web_fetch(self.url("/bin"))
+        self.assertEqual({r["url"]: r["state"] for r in self.web.receipts()}, {self.url("/gone"): "failed", self.url("/bin"): "failed"})
+
+    def test_a_page_cut_by_the_limit_says_so(self):
+        self.search(self.url("/long"))
+        self.web.web_fetch(self.url("/long"))
+        self.assertTrue(self.web.receipts()[0]["truncated"])
+
+    def test_the_hash_is_of_the_text_the_model_was_given_when_the_page_was_cut(self):
+        import hashlib
+        self.search(self.url("/long"))
+        out = self.web.web_fetch(self.url("/long"))
+        shown = out.split("title: ", 1)[1].split("\n", 1)[1].split("\n[the page continues", 1)[0]
+        r = self.web.receipts()[0]
+        self.assertEqual((r["chars"], r["sha256"]), (len(shown), hashlib.sha256(shown.encode()).hexdigest()))
+
+    def test_receipts_belong_to_their_session(self):
+        self.with_session("a")
+        self.search(self.url("/page"))
+        self.assertEqual(len(self.web.receipts("a")), 1)
+        self.assertEqual(self.web.receipts("b"), [])
+
+    def test_an_allowed_host_page_the_model_wrote_is_receipted_without_becoming_openable_by_search_rules(self):
+        self.allow = ("pub.example",)
+        self.web.web_fetch(self.url("/page?x=1"))
+        self.assertEqual([r["url"] for r in self.web.receipts()], [self.url("/page")])
+
+    def test_cited_addresses_are_sorted_by_where_they_came_from(self):
+        self.search(self.url("/page"), self.url("/gone"))
+        self.web.web_fetch(self.url("/page"))
+        ans = f"See ({self.url('/page')}), also {self.url('/gone')}. Invented: http://pub.example/made-up."
+        c = self.web.cited(ans)
+        self.assertEqual((c["fetched"], c["search_only"], c["missing"]), ([self.url("/page")], [self.url("/gone")], ["http://pub.example/made-up"]))
+
+    def test_trailing_punctuation_and_a_fragment_do_not_hide_a_cited_address(self):
+        self.search(self.url("/page"))
+        self.assertEqual(self.web.cited(f"[x]({self.url('/page')}#top).")["search_only"], [self.url("/page") + "#top"])
+
+    def test_an_address_this_session_never_saw_is_missing_even_if_it_is_a_literal_ip_and_names_without_a_dot_are_ignored(self):
+        c = self.web.cited("see http://127.0.0.1/x and http://localhost:9/y and http://a.b/")
+        self.assertEqual(c["missing"], ["http://127.0.0.1/x", "http://a.b/"])
+
+
+class CitationGate(Rig):
+    def gate(self, answer):
+        from lacore.webtools import web_citation_gate
+        return web_citation_gate(self.web)(answer, None)
+
+    def test_an_answer_without_addresses_passes_silently(self):
+        r = self.gate("Use crashkernel=auto.")
+        self.assertEqual((r.ok, r.feedback, r.name), (True, "", "web-citation"))
+
+    def test_an_invented_address_sends_the_answer_back_and_names_it(self):
+        r = self.gate("Documented at https://pub.example/guide/kdump")
+        self.assertFalse(r.ok)
+        self.assertIn("https://pub.example/guide/kdump", r.feedback)
+        self.assertIn("never returned by web_search", r.feedback)
+
+    def test_an_opened_page_passes(self):
+        with self.seed(self.url("/page")):
+            self.web.web_search("kdump status page")
+        self.web.web_fetch(self.url("/page"))
+        self.assertEqual((self.gate(f"per {self.url('/page')}").ok, self.gate(f"per {self.url('/page')}").feedback), (True, ""))
+
+    def test_a_snippet_only_address_passes_with_a_note(self):
+        with self.seed(self.url("/page")):
+            self.web.web_search("kdump status page")
+        r = self.gate(f"per {self.url('/page')}")
+        self.assertTrue(r.ok)
+        self.assertIn("page was not opened", r.feedback)
+
+    def test_a_secret_inside_a_cited_address_is_not_repeated_in_the_feedback(self):
+        r = self.gate("see https://pub.example/x?token=" + "a1b2c3d4" * 4 + "&password=hunter2xyz")
+        self.assertFalse(r.ok)
+        self.assertNotIn("hunter2xyz", r.feedback)
+
+    def test_it_works_as_a_goal_loop_gate_for_a_named_session(self):
+        from lacore.webtools import web_citation_gate
+        self.with_session("s1")
+        with self.seed(self.url("/page")):
+            self.web.web_search("kdump status page")
+        self.web.web_fetch(self.url("/page"))
+        self.assertTrue(web_citation_gate(self.web, "s1")(f"per {self.url('/page')}", None).ok)
+        self.assertFalse(web_citation_gate(self.web, "other")(f"per {self.url('/page')}", None).ok)
+
+
+class CitationSpelling(Rig):
+    """The same page cited in another spelling still counts; a different page does not; the right to OPEN a page stays exact."""
+
+    def setUp(self):
+        super().setUp()
+        with self.seed("https://pub.example/Docs/page"):
+            self.web.web_search("kdump status page")
+
+    def kinds(self, text):
+        return [k for k, v in self.web.cited(text).items() if v]
+
+    def test_other_spellings_of_the_same_page_are_found(self):
+        base = "https://pub.example/Docs/page"
+        for label, cite in (("trailing slash", base + "/"), ("http", "http://pub.example/Docs/page"), ("fragment", base + "#x"),
+                            ("tracking parameters", base + "?utm_source=a&utm_medium=b&fbclid=z"),
+                            ("percent-encoded letter", "https://pub.example/%44ocs/page"), ("host case", "https://PUB.example/Docs/page"),
+                            ("no scheme", "pub.example/Docs/page"), ("no scheme in a sentence", "read pub.example/Docs/page, then"),
+                            ("default port", "https://pub.example:443/Docs/page")):
+            with self.subTest(label):
+                self.assertEqual(self.kinds("see " + cite), ["search_only"])
+
+    def test_a_different_page_is_not_the_same(self):
+        for label, cite in (("other query", "https://pub.example/Docs/page?id=2"), ("path case", "https://pub.example/docs/page"),
+                            ("other host prefix", "https://www.pub.example/Docs/page"), ("encoded slash", "https://pub.example/Docs%2Fpage"),
+                            ("other port", "https://pub.example:8443/Docs/page"), ("deeper path", "https://pub.example/Docs/page/more")):
+            with self.subTest(label):
+                self.assertEqual(self.kinds("see " + cite), ["missing"])
+
+    def test_an_invented_address_without_a_scheme_is_caught(self):
+        self.assertEqual(self.web.cited("see pub.example/made/up and docs.redhat.invalid/x/y")["missing"],
+                         ["pub.example/made/up", "docs.redhat.invalid/x/y"])
+
+    def test_file_names_and_abbreviations_are_not_taken_for_addresses(self):
+        self.assertEqual(self.kinds("edit config.yaml/x, e.g. foo.conf/ and kdump.service/bar, i.e. nothing"), [])
+
+    def test_the_scheme_less_form_of_a_full_address_is_not_counted_twice(self):
+        c = self.web.cited("see https://pub.example/made/up")
+        self.assertEqual(c["missing"], ["https://pub.example/made/up"])
+
+    def test_a_name_inside_another_address_query_is_not_a_second_address(self):
+        c = self.web.cited("see https://pub.example/Docs/page?next=other.example/zz")
+        self.assertEqual((c["search_only"], c["missing"]), ([], ["https://pub.example/Docs/page?next=other.example/zz"]))
+
+    def test_a_looser_citation_never_widens_what_web_fetch_may_open(self):
+        for variant in ("http://pub.example:%d/Docs/page" % self.pages.port, "https://pub.example:%d/Docs/page/" % self.pages.port):
+            with self.assertRaisesRegex(RuntimeError, "not in this session's search results"):
+                self.web.web_fetch(variant)
+        self.assertEqual(self.hosts, [])
+
+    def test_a_read_page_outranks_a_search_hit_spelled_differently(self):
+        with self.seed("https://pub.example/Docs/page/"):
+            self.web.web_search("kdump status page again")
+        self.web._receipt(self.web._state(), "https://pub.example/Docs/page", "fetched", http=200)
+        self.assertEqual(self.kinds("https://pub.example/Docs/page#a"), ["fetched"])
+
+
+class RevisionLimit(Rig):
+    """The gate runs inside VerifiedAgent, so its retry limit is VerifiedAgent.max_revisions."""
+
+    def run_agent(self, replies, max_revisions):
+        from lacore import PolicyGate, ToolRegistry
+        from lacore.goal import VerifiedAgent
+        from lacore.webtools import web_citation_gate
+        from test_goal_bench import Script
+        reg = ToolRegistry(allow_mutating=True)
+        for t in self.web.tools(fetch=False):
+            reg.register(t)
+        router = Script(*replies)
+        agent = VerifiedAgent(router, reg, PolicyGate(approver=lambda spec, args: "once"), verifier_role=None,
+                              gates=[web_citation_gate(self.web)], max_revisions=max_revisions)
+        with self.seed(self.url("/page")):
+            return agent.run("how do I check kdump?"), router
+
+    SEARCH = {"tool": "web_search", "args": {"query": "kdump status page"}}
+    INVENTED = "Per https://pub.example/made-up use crashkernel."
+
+    def test_an_invented_address_repeated_ends_rejected_after_the_allowed_revisions(self):
+        for allowed in (0, 1, 2):
+            with self.subTest(max_revisions=allowed):
+                v, router = self.run_agent([self.SEARCH] + [self.INVENTED] * (allowed + 1), allowed)
+                self.assertEqual((v.status, v.revisions), ("rejected", allowed))
+                self.assertTrue(v.issues and v.issues[0].startswith("[web-citation] "))
+                self.assertIn("https://pub.example/made-up", v.issues[0])
+                self.assertEqual(v.result.final, self.INVENTED)
+
+    def test_a_revision_after_a_web_search_has_no_tools_so_it_can_only_drop_or_qualify_the_address(self):
+        v, router = self.run_agent([self.SEARCH, self.INVENTED, "Use crashkernel; the source is unknown."], 1)
+        self.assertEqual((v.status, v.revisions), ("revised", 1))
+        self.assertIsNone(router.seen[-1]["tools"])
+
+    def test_a_correct_citation_needs_no_revision(self):
+        v, _ = self.run_agent([self.SEARCH, f"Per {self.url('/page')}#top use crashkernel."], 1)
+        self.assertEqual((v.status, v.revisions), ("verified", 0))
+
+
 class PageText(unittest.TestCase):
     def test_html_becomes_lines_without_scripts_or_hidden_blocks(self):
         title, text = webtools.page_text("<title> A  B </title><body><style>x</style><p>one</p><p>two</p><template>hid</template>"
