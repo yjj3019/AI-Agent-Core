@@ -40,6 +40,8 @@ EXPLICIT = (
     "lacore.probe._TOOL_NAME",                        # the tool name the capability probe asks the model to call
     "lacore.budget._ATT_CLOSE",                       # closes an attachment block in the text the model reads
     "lacore.textcall.INVALID_CALL",                   # name shown in the <tool_result ...> turn after an unusable <tool_call>
+    "lacore.webtools.SEARCH_TOOL",                    # the public web tools the model can call
+    "lacore.webtools.FETCH_TOOL",
 )
 
 _CONSTS: dict[str, str] = {}
@@ -102,7 +104,10 @@ def collect() -> dict:
         out[f"explicit:{dotted}"] = getattr(importlib.import_module(mod_name), attr)
     from lacore.context import PlanBoard, ResultVault
     from lacore.tools import ToolRegistry
-    for label, spec in (("recall_result", ResultVault().tool()), ("update_plan", PlanBoard().tool())):
+    from lacore.webtools import WebTools
+    web = {t.name: t for t in WebTools(None).tools()}
+    for label, spec in (("recall_result", ResultVault().tool()), ("update_plan", PlanBoard().tool()),
+                        ("web_search", web["web_search"]), ("web_fetch", web["web_fetch"])):
         out[f"tool:{label}"] = json.dumps({"description": spec.description, "parameters": spec.parameters}, sort_keys=True,
                                           ensure_ascii=False)
     return out

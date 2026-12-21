@@ -132,7 +132,7 @@ class App(ConfigMixin):
         self._demo_tools()
         self.vault = ResultVault()               # tool output too long for the conversation stays readable
         self.registry.register(self.vault.tool())
-        self.gate = PolicyGate(approver=lambda spec, args: "pending",
+        self.gate = PolicyGate(approver=self.web_approver,
                                audit_path=str(beside("audit.jsonl")) if beside else None)
         self.mcp = MCPManager(self.registry)
         self.state_key = secrets.token_bytes(32)
@@ -146,6 +146,7 @@ class App(ConfigMixin):
         self.failover_seq = 0
         self.refresh_vector_tool()
         self.refresh_kb_tools()
+        self.refresh_web_tools()
 
     @property
     def cfg(self) -> dict:

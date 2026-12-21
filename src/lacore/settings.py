@@ -34,6 +34,10 @@ DEFAULTS: dict = {
     # web search tools, and a person approves each public query before it leaves. The token is never stored here.
     "kbfinder": {"enabled": False, "url": "", "api_key_env": "LACORE_KBFINDER_TOKEN", "ca_file": "", "web_search": False,
                  "timeout": 70.0},
+    # Public web tools (web_search through KB Finder's web search, and web_fetch). Everything is off by default. auto_allow lets
+    # the console run them without asking a person each time; what leaves is masked first (see webtools.py). allow_domains and
+    # internal_terms are one entry per line; the terms are never written to the change log or shown in an error.
+    "web": {"enabled": False, "auto_allow": False, "fetch": False, "allow_domains": "", "internal_terms": ""},
 }
 MCP_KEYS = {"url", "command", "env", "bearer_env", "ca_file", "read_tools", "assume_readonly", "allow_write", "verify_tls",
             "timeout", "deferred", "trust_annotations"}
@@ -79,6 +83,44 @@ def _bool(v, what: str) -> bool:
     raise ValueError(f"{what} 은(는) true 또는 false 여야 합니다(받은 값: {v!r})")
 
 
+_DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+
+def _domain_lines(text: str) -> str:
+    from .netsafe import _INTERNAL_SUFFIX
+    out: list[str] = []
+    for n, raw in enumerate(re.split(r"[\n,;]+", str(text or "")), 1):
+        d = raw.strip().lower().rstrip(".")
+        if not d:
+            continue
+        if not _DOMAIN.fullmatch(d) or d.endswith(_INTERNAL_SUFFIX):
+            raise ValueError(f"web.allow_domains 의 {n}번째 항목은 example.com 처럼 공개 도메인 이름이어야 합니다 "
+                             "(주소 전체, 경로, 와일드카드, IP, 사내 이름은 안 됩니다)")
+        if d not in out:
+            out.append(d)
+    if len(out) > 100:
+        raise ValueError("web.allow_domains 는 100개까지입니다")
+    return "\n".join(out)
+
+
+def _term_lines(text: str) -> str:
+    from .webtools import MAX_TERM_LEN, MAX_TERMS, MIN_TERM
+    out: list[str] = []
+    for n, raw in enumerate(str(text or "").split("\n"), 1):
+        t = raw.strip()
+        if not t:
+            continue
+        # never echo the term: it is what the operator wants kept private
+        if len(t) < MIN_TERM or len(t) > MAX_TERM_LEN or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", t):
+            raise ValueError(f"web.internal_terms 의 {n}번째 줄은 {MIN_TERM}~{MAX_TERM_LEN}자여야 하고 제어 문자가 없어야 합니다 "
+                             "(너무 짧은 용어는 모든 검색어를 지워 버립니다)")
+        if t.lower() not in (x.lower() for x in out):
+            out.append(t)
+    if len(out) > MAX_TERMS:
+        raise ValueError(f"web.internal_terms 는 {MAX_TERMS}개까지입니다")
+    return "\n".join(out)
+
+
 def _section(name: str, value) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"{name} 은(는) 객체(JSON 오브젝트)여야 합니다")
@@ -108,6 +150,11 @@ def _section(name: str, value) -> dict:
         # anything else (another service's token, a pasted token) would be sent to that address or echoed in an error.
         raise ValueError("kbfinder.api_key_env 는 LACORE_KBFINDER_ 로 시작하는 변수 이름이어야 합니다 "
                          "(예: LACORE_KBFINDER_TOKEN). 그 밖의 변수는 KB Finder 로 보내지 않습니다")
+    if name == "web":
+        out["allow_domains"] = _domain_lines(out["allow_domains"])
+        out["internal_terms"] = _term_lines(out["internal_terms"])
+        if not out["enabled"]:
+            out["auto_allow"] = out["fetch"] = False         # nothing stays on without the main switch
     if name == "kbfinder" and not out["enabled"]:
         out["web_search"] = False            # public web search never stays on without KB Finder itself
     if name == "kbfinder" and out["url"]:
@@ -122,7 +169,7 @@ def validate(data: dict) -> dict:
     if not isinstance(data, dict) or set(data) - set(DEFAULTS):
         raise ValueError(f"알 수 없는 설정 구역입니다: {sorted(set(data) - set(DEFAULTS)) if isinstance(data, dict) else data!r}. "
                          "그 구역을 설정 파일에서 지우거나, --settings 로 다른 설정 파일을 지정하세요")
-    out = {n: _section(n, data.get(n, {})) for n in ("model", "embedding", "rerank", "vectordb", "kbfinder")}
+    out = {n: _section(n, data.get(n, {})) for n in ("model", "embedding", "rerank", "vectordb", "kbfinder", "web")}
     out["roles"] = {}
     for section in ("roles", "models", "mcp"):
         if not isinstance(data.get(section) or {}, dict):

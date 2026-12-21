@@ -448,7 +448,7 @@ class Page(unittest.TestCase):
         self.assertIn('id="s_kbfinder_go"', html)
         self.assertIn("web.disabled = !on;", html)                  # switch 2 is greyed out while switch 1 is off
         self.assertIn('$("f_kbfinder_enabled").onchange = syncKb', html)
-        self.assertEqual(html.count('["embedding", "rerank", "vectordb", "kbfinder"]'), 2)   # drawn and saved
+        self.assertEqual(html.count('["embedding", "rerank", "vectordb", "kbfinder", "web"]'), 2)   # drawn and saved
 
 
 if __name__ == "__main__":
