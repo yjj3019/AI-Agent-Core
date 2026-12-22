@@ -155,6 +155,9 @@ class ToolRegistry:
     def register(self, spec: ToolSpec, _lint: bool = True) -> None:
         if spec.readonly and spec.kind in _CHANGES_STATE:   # it would skip allow_mutating and the side-effect ledger
             raise RegistryError(f"{spec.name}: kind {spec.kind!r} changes state, so it needs readonly=False")
+        if not spec.readonly and spec.kind == "read":       # the approval rules go by kind: "read" would hide what it changes
+            raise RegistryError(f"{spec.name}: readonly=False needs a kind that says what it changes - declare it with "
+                                f"ToolSpec(..., readonly=False, kind=\"write\") (write | delete | send | pay | exec | publish | share)")
         if not spec.readonly and not self.allow_mutating:
             raise RegistryError(f"{spec.name}: mutating tools need ToolRegistry(allow_mutating=True)")
         with self._rlock:

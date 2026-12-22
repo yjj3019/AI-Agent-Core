@@ -195,6 +195,17 @@ class RobustnessTests(Base):
 
 
 class ToolTests(unittest.TestCase):
+    def test_a_tool_that_changes_something_must_say_what_it_changes(self):
+        reg = ToolRegistry(allow_mutating=True)
+        with self.assertRaises(RegistryError) as cm:
+            reg.register(ToolSpec("w", "d", {"type": "object", "properties": {}}, lambda: "x", readonly=False))      # kind stays "read"
+        self.assertIn('kind="write"', str(cm.exception))                       # the message says how to declare it
+        self.assertEqual(reg.names(), [])
+        for kind in ("write", "exec", "send"):
+            reg.register(ToolSpec(f"w_{kind}", "d", {"type": "object", "properties": {}}, lambda: "x", readonly=False, kind=kind))
+        self.assertEqual(len(reg.names()), 3)
+        reg.register(ToolSpec("r", "d", {"type": "object", "properties": {}}, lambda: "x"))                       # a read tool is untouched
+
     def test_readonly_enforced(self):
         reg = ToolRegistry()
         with self.assertRaises(RegistryError):
