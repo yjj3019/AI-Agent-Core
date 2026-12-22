@@ -183,7 +183,7 @@ class RobustnessTests(Base):
     def test_session_allow_not_shared_across_sessions(self):
         asked = []
         gate = PolicyGate(approver=lambda s, a: asked.append(s.name) or "session")
-        spec = ToolSpec("send_mail", "s", {}, fn=lambda: 1, readonly=False, kind="send")
+        spec = ToolSpec("send_mail", "s", {}, fn=lambda: 1, readonly=False, kind="other")   # a CONFIRM kind is never cached: see test_approval_contract
         gate.check(spec, {}, "alice")
         gate.check(spec, {}, "alice")      # allowed from cache
         gate.check(spec, {}, "bob")        # must ask again

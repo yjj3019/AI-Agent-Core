@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Behaviour change (approved): "allow for this session" is not given to tools that change something
+- Before: one "session" answer for a tool (say `run_command`) allowed every later call of that tool in the conversation,
+  with any arguments, although the tool text says each call is approved by a person.
+- Now: tools of kind exec, write, delete, send, pay, publish or share (`CONFIRM_KINDS`) are asked about on every call.
+  A "session" answer is treated and logged as "once"; a session grant stored earlier is ignored for them; the console's
+  approval card no longer offers the choice for them. Other tools keep the session choice.
+- Fix: when a paused run is resumed, the answer of `gate.record()` is now checked. With `audit_required=True` and an
+  audit file that cannot be written, a resumed call is refused instead of run unrecorded.
+
 ### Behaviour change (approved): `GoalLoop.continue_` with `plan=`
 - Before: a goal continued after a wait or a finished round got only its stored next-step request. The plan board that
   the host passed as `GoalLoop(plan=...)` was not mentioned again.

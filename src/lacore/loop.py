@@ -38,7 +38,7 @@ from .client import Router, HeldDelta
 from .compress import compress
 from .errors import BudgetExceeded, LLMError, Reason
 from .multimodal import caption_images, chain_supports_vision
-from .policy import Decision, PolicyGate
+from .policy import CONFIRM_KINDS, Decision, PolicyGate
 from .textcall import INVALID_CALL, escape_tool_result, extract_text_tool_calls, tools_prompt
 from .tools import ToolRegistry, ToolSpec, coerce_args, parse_args, validate_args
 
@@ -932,11 +932,15 @@ class AgentLoop:
                 self.gate.record(session, spec, args, Decision.DENY, why or "user denied")
                 return ("reply", f"Tool call refused by policy: {why or 'user denied'}", True)
             if override == "pre_ok":                # policy allowed it earlier; no human decided anything here
-                self.gate.record(session, spec, args, Decision.ALLOW, "allowed before the batch stopped (resumed)")
-                return ("run",)
+                d, w = self.gate.record(session, spec, args, Decision.ALLOW, "allowed before the batch stopped (resumed)")
+                return ("run",) if d is Decision.ALLOW else ("reply", f"Tool call refused by policy: {w}", True)
+            if override == "session" and spec.kind in CONFIRM_KINDS:
+                override = "once"                   # same rule as PolicyGate.check: a tool that changes something is asked every time
             if override == "session":
                 self.gate.grant(session, spec.name)
-            self.gate.record(session, spec, args, Decision.ALLOW, f"approved:{override} (resumed)")
+            d, w = self.gate.record(session, spec, args, Decision.ALLOW, f"approved:{override} (resumed)")
+            if d is not Decision.ALLOW:             # the audit trail could not be written: nothing runs unrecorded
+                return ("reply", f"Tool call refused by policy: {w}", True)
             return ("run",)
         decision, why = self.gate.check(spec, args, session)
         if decision is Decision.DENY:
