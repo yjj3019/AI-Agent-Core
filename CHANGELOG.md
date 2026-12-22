@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Behaviour change (approved): a tool with `readonly=False` must declare its kind
+- Before: `ToolSpec(..., readonly=False)` with the default kind `"read"` was accepted. The approval rules go by kind, so
+  such a tool escaped the "asked every time" rule for exec, write, delete, send, pay, publish and share.
+- Now: `ToolRegistry.register` refuses it with an error that shows the declaration:
+  `ToolSpec(..., readonly=False, kind="write")` (write | delete | send | pay | exec | publish | share).
+- Hosts: a host that registers its own `readonly=False` tools without a kind fails at registration, not at the first call.
+  Add the kind that says what the tool changes. Tools shipped in this package, the examples and MCP tools already
+  declare a kind; one test helper that did not was fixed.
+
 ### Behaviour change (approved): "allow for this session" is not given to tools that change something
 - Before: one "session" answer for a tool (say `run_command`) allowed every later call of that tool in the conversation,
   with any arguments, although the tool text says each call is approved by a person.

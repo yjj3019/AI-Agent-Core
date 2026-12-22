@@ -109,7 +109,7 @@ class ResumeFailoverTests(unittest.TestCase):
         self.addCleanup(app.close)
         app.client = client
         app.registry.register(ToolSpec("write_it", "writes", {"type": "object", "properties": {}},
-                                       lambda: ran.append(1) or "ok", readonly=False))
+                                       lambda: ran.append(1) or "ok", readonly=False, kind="write"))
         first = Job("chat")
         app.chat(first, {"message": "write it", "conv": "c"})
         self.assertEqual(first.status, "needs_approval")
