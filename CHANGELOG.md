@@ -10,6 +10,21 @@
 - Hosts that do not pass `plan=` are not affected. A host that does pass it sees one more block of text in each
   continuation request, and this can change what the model does next.
 
+### Added: console option `web.citation_gate` (off by default)
+- New setting `web.citation_gate`. It acts only when `web.enabled` is on (the main switch turns it off again, like `auto_allow`) and
+  only for a request with the "답변 검증" box checked. The console then adds `web_citation_gate` after `promise_gate`. An answer that
+  cites a web address nobody gave the model gets the existing single revision; the model is told which address.
+- An address that was already in the conversation counts as "mentioned" (passes with the snippet-only note, nothing was opened): what
+  the person wrote (earlier turns included) and what tools other than `web_search`/`web_fetch` returned. Revision requests are skipped
+  (`goal.REVISION_ASK_HEAD`), and the set is taken before any revision. Limit: an address planted in a non-web tool result passes.
+- A rejected answer shows its body, then `[검증 안 됨]` and the unconfirmed addresses; the banner shows a fixed sentence without
+  addresses. The stored conversation turns keep the model's own text.
+- New log `<settings stem>.webgate.jsonl`, one line per checked answer while the option is on: time, final status, revisions, whether the
+  gate failed, unconfirmed count at the first failure, model calls, `rejected_by` (gate | verify | none). No addresses, answers, queries or
+  conversation ids. A write failure is noted once and the answer is still shown.
+- Library: `seen_in_messages(messages)`; `cited(..., mentioned=)`, `web_citation_gate(..., mentioned=)`, `final_text(..., mentioned=)`
+  (default: no change for existing callers; `cited()` now also returns a `mentioned` list, empty by default).
+
 ### Added: web fetch receipts and a web-citation gate (opt-in library functions)
 - `WebTools.receipts(session)`: one row per address the session got from `web_search` or tried to open with `web_fetch`:
   state `search_only`, `fetched` or `failed`, and for a fetch the HTTP status, the number of characters given to the model,

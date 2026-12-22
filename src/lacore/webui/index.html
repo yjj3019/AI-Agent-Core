@@ -360,7 +360,7 @@ const FIELDS = {
   embedding: [["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "임베딩 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
   rerank: [["enabled", "벡터 DB 결과에 재순위 사용"], ["base_url", "주소, 끝이 /v1 (비우면 모델 서버)"], ["model", "재순위 모델 이름"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
   kbfinder: [["enabled", "채팅에서 KB Finder 사내 검색 사용"], ["url", "KB Finder 주소 (https, 또는 이 PC의 http://127.0.0.1:포트)"], ["api_key_env", "토큰 환경변수 이름"], ["web_search", "공개 웹 검색도 사용 (검색어를 사람이 승인한 뒤에만 전송)"], ["ca_file", "CA 파일 경로"], ["timeout", "응답 대기 시간(초)"]],
-  web: [["enabled", "공개 웹 도구 사용"], ["auto_allow", "자동 허용 (사람 승인 없이 실행. 지운 뒤의 검색어만 나갑니다)"], ["fetch", "web_fetch 도 사용 (페이지 본문 읽기)"], ["allow_domains", "허용 도메인 (한 줄에 하나, 예: docs.example.com)"], ["internal_terms", "사내 용어 (한 줄에 하나, 3자 이상. 검색어에서 지워집니다)"]],
+  web: [["enabled", "공개 웹 도구 사용"], ["auto_allow", "자동 허용 (사람 승인 없이 실행. 지운 뒤의 검색어만 나갑니다)"], ["fetch", "web_fetch 도 사용 (페이지 본문 읽기)"], ["citation_gate", "인용 주소 검사 (답변 검증을 켠 요청에서, 검색·열람·대화에 없던 웹 주소를 쓰면 한 번 고치게 함. 호출 최대 1회 추가)"], ["allow_domains", "허용 도메인 (한 줄에 하나, 예: docs.example.com)"], ["internal_terms", "사내 용어 (한 줄에 하나, 3자 이상. 검색어에서 지워집니다)"]],
   vectordb: [["enabled", "채팅에서 벡터 DB 검색 사용"], ["url", "Qdrant 주소 (예: http://서버:6333)"], ["collection", "컬렉션 이름"], ["text_field", "본문이 든 payload 필드"], ["source_field", "출처가 든 payload 필드"], ["vector_name", "벡터 이름 (이름 있는 벡터일 때만)"], ["limit", "결과 수"], ["api_key_env", "키 환경변수 이름"], ["#key", "또는 키 직접 입력 (암호화해서 저장)"], ["ca_file", "CA 파일 경로"], ["insecure", "인증서 검증 끄기"]],
 };
 let CFG = null;

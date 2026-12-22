@@ -266,6 +266,9 @@ class VerifiedResult:
         return self.status
 
 
+REVISION_ASK_HEAD = "A check of your answer found problems:"      # starts every revision request (hosts skip such turns when reading addresses)
+
+
 class VerifiedAgent:
     """AgentLoop plus a check of the final answer. A failed check sends the findings back for a revision;
     when revisions run out, the last answer is returned with status `rejected` and the open issues, so the host
@@ -331,7 +334,7 @@ class VerifiedAgent:
             if revisions >= self.max_revisions or (cancel and cancel.is_set()):
                 return VerifiedResult(r, "rejected", issues, revisions, usage)
             revisions += 1
-            ask = ("A check of your answer found problems:\n- " + "\n- ".join(issues) +
+            ask = (REVISION_ASK_HEAD + "\n- " + "\n- ".join(issues) +
                    "\nWrite the corrected, complete answer to the original question. Do not mention this check. "
                    "If something cannot be confirmed, say so instead of guessing.")
             nxt = self._loop(not mutated).run(ask, None, r.messages, session_id, cancel=cancel, limits=limits)

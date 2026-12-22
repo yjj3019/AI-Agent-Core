@@ -16,9 +16,10 @@ from lacore import netsafe, settings as S
 from lacore.kbfinder import KbFinder
 from lacore.policy import Decision
 from lacore.webui import config
-from lacore.webui.server import App
+from lacore.webui.server import App, Job
 from test_kbfinder import TOKEN, Fake
 from test_netsafe import Server
+from test_goal_bench import PASS, REVISE, Script
 
 PRIV_IP = ".".join(("10", "20", "30", "40"))
 TERM = "Codename-Zed"
@@ -227,6 +228,166 @@ class ChangeLog(Base):
         self.assertEqual(self.calls()[0][1], {"query": "kdump status"})
 
 
+class ConsoleGate(Base):
+    """web.citation_gate: an answer that is checked (the "답변 검증" box) is also checked for web addresses nobody gave the model.
+    The model is a script; the web tools and the page server are never reached."""
+
+    INVENTED = "공식 문서: https://pub.example/made-up 를 보세요."
+    CLEAN = "출처를 확인하지 못했습니다. crashkernel 값을 직접 확인하세요."
+
+    def setUp(self):
+        super().setUp()
+        self.kb()
+
+    def on(self, gate=True, **kw):
+        self.web(enabled=True, citation_gate=gate, **kw)
+
+    def checked(self, replies, question="kdump 상태 확인 방법은?", conv="g1", tools=None):
+        """Run the first answer, then the console's own check of it. Returns (result, verification, router)."""
+        from lacore import AgentLoop
+        from lacore.budget import RunBudget
+        router = Script(*replies)
+        reg = tools or self.app.registry
+        with mock.patch.object(App, "router", lambda _self: router):
+            r = AgentLoop(router, reg, self.app.gate, role="general").run(question, session_id=conv)
+            job = Job("chat")
+            job.question, job.registry = question, reg
+            res, ver = self.app._checked(job, r, ["general"], RunBudget(max_calls=100), conv)
+        return res, ver, router
+
+    def gate_log(self) -> list:
+        p = self.path.with_name(f"{self.path.stem}.webgate.jsonl")
+        return [json.loads(x) for x in p.read_text("utf-8").splitlines()] if p.exists() else []
+
+    def test_it_is_off_by_default_and_changes_nothing(self):
+        self.assertFalse(S.validate({})["web"]["citation_gate"])
+        self.on(gate=False)
+        res, ver, router = self.checked([self.INVENTED, PASS])
+        self.assertEqual((ver["status"], ver["revisions"], len(router.seen)), ("verified", 0, 2))
+        self.assertEqual(res.final, self.INVENTED)
+        self.assertEqual(self.gate_log(), [])
+
+    def test_turning_the_main_switch_on_does_not_turn_this_on(self):
+        self.assertFalse(S.validate({"web": {"enabled": True}})["web"]["citation_gate"])
+        self.assertFalse(self.web(enabled=True)["settings"]["web"]["citation_gate"])
+
+    def test_an_address_the_search_returned_in_this_conversation_passes(self):
+        self.on(auto_allow=True)
+        hit = {"status": "ok", "public_query": "q", "sources": [{"title": "t", "url": "https://pub.example/page", "excerpt": "e", "verified_excerpt": True}]}
+        with mock.patch.object(self.app._web.kb, "web_search", return_value=hit):
+            res, ver, _ = self.checked([{"tool": "web_search", "args": {"query": "kdump status page"}},
+                                        "자세한 내용은 https://pub.example/page 입니다.", PASS], conv="s1")
+        self.assertEqual((ver["status"], ver["revisions"]), ("verified", 0))          # the gate looks in THIS conversation's session
+
+    def test_the_note_after_a_rejection_lists_only_what_nobody_gave_the_model(self):
+        self.on()
+        q = "https://pub.example/guide 이 문서가 맞나요?"
+        answer = "https://pub.example/guide 와 https://pub.example/made-up 를 보세요."
+        res, ver, _ = self.checked([answer, answer], question=q)
+        self.assertEqual(ver["status"], "rejected")
+        note = res.final.split("[검증 안 됨]", 1)[1]
+        self.assertIn("made-up", note)
+        self.assertNotIn("/guide", note)
+
+    def test_it_cannot_stay_on_without_the_main_switch(self):
+        w = self.web(enabled=False, citation_gate=True)["settings"]["web"]
+        self.assertFalse(w["citation_gate"])
+        self.on()
+        self.app.settings["web"]["enabled"] = False                      # turned off between two requests: read at that moment
+        self.assertIsNone(self.app.citation_check("g1", mock.Mock(messages=[])))
+
+    def test_an_invented_address_gets_one_revision_and_a_clean_answer_is_then_checked_as_usual(self):
+        self.on()
+        res, ver, router = self.checked([self.INVENTED, self.CLEAN, PASS])
+        self.assertEqual((ver["status"], ver["revisions"], res.final, len(router.seen)), ("revised", 1, self.CLEAN, 3))
+        self.assertIn("pub.example/made-up", router.seen[1]["messages"][-1]["content"])      # the model is told which address
+        (line,) = self.gate_log()
+        self.assertEqual((line["status"], line["revisions"], line["gate_fired"], line["missing"], line["rejected_by"]),
+                         ("revised", 1, True, 1, "none"))
+        self.assertGreaterEqual(line["calls"], 1)                       # the model calls of the whole run, from the usage totals
+
+    def test_a_repeated_invented_address_is_rejected_with_the_note_and_without_the_address_in_the_banner(self):
+        from lacore.webtools import CITE_SCREEN, UNVERIFIED_MARK
+        self.on()
+        res, ver, router = self.checked([self.INVENTED, self.INVENTED])
+        self.assertEqual((ver["status"], ver["revisions"], len(router.seen)), ("rejected", 1, 2))        # no verifier call after a gate failure
+        self.assertTrue(res.final.startswith(self.INVENTED))
+        self.assertIn(UNVERIFIED_MARK, res.final)
+        self.assertIn("pub.example/made-up", res.final.split(UNVERIFIED_MARK, 1)[1])
+        self.assertEqual(ver["issues"], [CITE_SCREEN])
+        self.assertNotIn("pub.example", json.dumps(ver, ensure_ascii=False))
+        self.assertEqual(res.messages[-1]["content"], self.INVENTED)          # the stored turn keeps the model's own words
+        self.assertEqual(self.gate_log()[0]["rejected_by"], "gate")
+
+    def test_an_address_the_person_typed_passes_with_no_revision(self):
+        self.on()
+        q = "https://pub.example/guide 이 문서가 맞나요?"
+        res, ver, router = self.checked(["네, https://pub.example/guide 에 나온 대로입니다.", PASS], question=q)
+        self.assertEqual((ver["status"], ver["revisions"], len(router.seen)), ("verified", 0, 2))
+        self.assertNotIn("[검증 안 됨]", res.final)
+        self.assertFalse(self.gate_log()[0]["gate_fired"])
+
+    def test_an_address_a_tool_returned_passes_but_one_nobody_gave_is_still_blocked(self):
+        from lacore import ToolRegistry, ToolSpec
+        reg = ToolRegistry()
+        reg.register(ToolSpec("kb_page", "reads a page", {"type": "object", "properties": {}},
+                              lambda: "see https://kb.example/doc/1 for details", readonly=True, kind="read"))
+        self.on()
+        call = {"tool": "kb_page"}
+        _, ver, _ = self.checked([call, "자세한 내용은 https://kb.example/doc/1 입니다.", PASS], tools=reg)
+        self.assertEqual((ver["status"], ver["revisions"]), ("verified", 0))
+        _, ver, _ = self.checked([call, "자세한 내용은 https://kb.example/doc/2 입니다.", self.CLEAN, PASS], tools=reg, conv="g2")
+        self.assertEqual((ver["status"], ver["revisions"]), ("revised", 1))
+
+    def test_the_person_naming_one_address_does_not_open_another(self):
+        self.on()
+        q = "https://pub.example/guide 이 문서가 맞나요?"
+        _, ver, _ = self.checked(["이쪽이 맞습니다: https://pub.example/other", self.INVENTED], question=q)
+        self.assertEqual((ver["status"], ver["issues"]), ("rejected", [__import__("lacore.webtools", fromlist=["x"]).CITE_SCREEN]))
+
+    def test_a_rejection_by_the_checking_model_is_logged_as_verify(self):
+        self.on()
+        _, ver, _ = self.checked([self.CLEAN, REVISE, self.CLEAN, REVISE])
+        self.assertEqual(ver["status"], "rejected")
+        line = self.gate_log()[0]
+        self.assertEqual((line["rejected_by"], line["gate_fired"], line["missing"]), ("verify", False, 0))
+
+    def test_the_log_holds_numbers_and_fixed_words_only(self):
+        self.on()
+        self.checked([self.INVENTED, self.INVENTED], question="비밀질문-마커 kdump?", conv="대화-마커")
+        raw = self.path.with_name(f"{self.path.stem}.webgate.jsonl").read_text("utf-8")
+        for secret in ("pub.example", "made-up", "비밀질문", "대화-마커", "공식 문서", "http"):
+            self.assertNotIn(secret, raw)
+        (line,) = self.gate_log()
+        self.assertEqual(set(line), {"ts", "status", "revisions", "gate_fired", "missing", "calls", "rejected_by"})
+        self.assertTrue(all(isinstance(line[k], (bool, int)) for k in ("revisions", "gate_fired", "missing", "calls")))
+
+    def test_a_log_that_cannot_be_written_does_not_stop_the_answer(self):
+        self.on()
+        self.path.with_name(f"{self.path.stem}.webgate.jsonl").mkdir()          # a directory where the file should be
+        for conv in ("w1", "w2"):
+            res, ver, _ = self.checked([self.INVENTED, self.CLEAN, PASS], conv=conv)
+            self.assertEqual((ver["status"], res.final), ("revised", self.CLEAN))
+        self.assertEqual(sum("인용 검사 기록" in n for n in self.app.notes), 1)      # noted once
+
+    def test_a_memory_only_console_keeps_no_log_and_still_checks(self):
+        app = App()
+        try:
+            app.settings["web"].update(enabled=True, citation_gate=True)
+            app.refresh_web_tools()
+            router = Script(self.INVENTED, self.CLEAN, PASS)
+            from lacore import AgentLoop
+            from lacore.budget import RunBudget
+            with mock.patch.object(App, "router", lambda _self: router):
+                r = AgentLoop(router, app.registry, app.gate, role="general").run("q?", session_id="m1")
+                job = Job("chat")
+                job.question, job.registry = "q?", app.registry
+                _, ver = app._checked(job, r, ["general"], RunBudget(max_calls=100), "m1")
+            self.assertEqual((ver["status"], ver["revisions"]), ("revised", 1))
+        finally:
+            app.close()
+
+
 class Validation(unittest.TestCase):
     def test_the_domain_list_is_cleaned_and_a_bad_line_is_refused_without_echoing_it(self):
         w = S.validate({"web": {"allow_domains": "Docs.Example.com\n\nexample.org;kernel.org"}})["web"]
@@ -260,7 +421,7 @@ class Page(unittest.TestCase):
         html = (Path(config.__file__).with_name("index.html")).read_text("utf-8")
         self.assertIn('id="s_web"', html)
         self.assertIn('id="s_web_go"', html)
-        for k in ("enabled", "auto_allow", "fetch", "allow_domains", "internal_terms"):
+        for k in ("enabled", "auto_allow", "fetch", "citation_gate", "allow_domains", "internal_terms"):
             self.assertIn(f'["{k}",', html)
         self.assertIn('"web"]', html)
 

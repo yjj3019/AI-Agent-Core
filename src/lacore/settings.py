@@ -37,7 +37,7 @@ DEFAULTS: dict = {
     # Public web tools (web_search through KB Finder's web search, and web_fetch). Everything is off by default. auto_allow lets
     # the console run them without asking a person each time; what leaves is masked first (see webtools.py). allow_domains and
     # internal_terms are one entry per line; the terms are never written to the change log or shown in an error.
-    "web": {"enabled": False, "auto_allow": False, "fetch": False, "allow_domains": "", "internal_terms": ""},
+    "web": {"enabled": False, "auto_allow": False, "fetch": False, "citation_gate": False, "allow_domains": "", "internal_terms": ""},
 }
 MCP_KEYS = {"url", "command", "env", "bearer_env", "ca_file", "read_tools", "assume_readonly", "allow_write", "verify_tls",
             "timeout", "deferred", "trust_annotations"}
@@ -154,7 +154,7 @@ def _section(name: str, value) -> dict:
         out["allow_domains"] = _domain_lines(out["allow_domains"])
         out["internal_terms"] = _term_lines(out["internal_terms"])
         if not out["enabled"]:
-            out["auto_allow"] = out["fetch"] = False         # nothing stays on without the main switch
+            out["auto_allow"] = out["fetch"] = out["citation_gate"] = False         # nothing stays on without the main switch
     if name == "kbfinder" and not out["enabled"]:
         out["web_search"] = False            # public web search never stays on without KB Finder itself
     if name == "kbfinder" and out["url"]:

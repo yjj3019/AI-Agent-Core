@@ -531,6 +531,77 @@ class RevisionLimit(Rig):
         self.assertEqual((v.status, v.revisions), ("verified", 0))
 
 
+class SeenInMessages(Rig):
+    """Which addresses in a conversation did not come from the model: the person's words and non-web tool results."""
+
+    @staticmethod
+    def tool_round(name, text, cid="c1"):
+        return [{"role": "assistant", "content": None, "tool_calls": [{"id": cid, "type": "function", "function": {"name": name, "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": cid, "content": text}]
+
+    def keys(self, messages):
+        return webtools.seen_in_messages(messages)
+
+    def key(self, url):
+        return webtools._same_page_key(url)
+
+    def test_the_persons_words_and_a_non_web_tool_result_count(self):
+        msgs = [{"role": "user", "content": "see https://a.example/x and docs.example.org/guide"}] + self.tool_round("kb_search", "hit https://kb.example/p")
+        got = self.keys(msgs)
+        for u in ("https://a.example/x", "https://docs.example.org/guide", "https://kb.example/p"):
+            self.assertIn(self.key(u), got)
+
+    def test_the_two_web_tools_results_do_not_count(self):
+        for name in ("web_search", "web_fetch"):
+            got = self.keys(self.tool_round(name, "page says https://planted.example/x"))
+            self.assertNotIn(self.key("https://planted.example/x"), got, name)
+
+    def test_the_text_protocol_is_read_the_same_way(self):
+        block = ("<tool_result id=1 name=web_fetch>\nhttps://planted.example/x\n</tool_result>\n\n"
+                 "<tool_result id=2 name=kb_search>\nhttps://kb.example/p\n</tool_result>")
+        got = self.keys([{"role": "user", "content": block}])
+        self.assertIn(self.key("https://kb.example/p"), got)
+        self.assertNotIn(self.key("https://planted.example/x"), got)
+
+    def test_a_revision_request_cannot_make_the_addresses_it_repeats_pass(self):
+        from lacore.goal import REVISION_ASK_HEAD
+        ask = REVISION_ASK_HEAD + "\n- [web-citation] These web addresses were never returned: https://invented.example/a"
+        self.assertNotIn(self.key("https://invented.example/a"), self.keys([{"role": "user", "content": ask}]))
+
+    def test_an_assistant_turn_never_counts(self):
+        self.assertEqual(self.keys([{"role": "assistant", "content": "https://made.example/up"}]), frozenset())
+
+    def test_a_single_label_host_is_not_a_web_address(self):
+        self.assertEqual(self.keys([{"role": "user", "content": "http://intranet/x"}]), frozenset())
+
+    def test_cited_sorts_a_mentioned_address_apart_from_a_missing_one(self):
+        mentioned = self.keys([{"role": "user", "content": "https://a.example/x"}])
+        c = self.web.cited("https://a.example/x and https://b.example/y", "s", mentioned)
+        self.assertEqual((c["mentioned"], c["missing"]), (["https://a.example/x"], ["https://b.example/y"]))
+
+    def test_the_gate_passes_a_mentioned_address_with_the_snippet_note_and_still_stops_an_invented_one(self):
+        mentioned = self.keys([{"role": "user", "content": "https://a.example/x"}])
+        gate = webtools.web_citation_gate(self.web, "s", mentioned)
+        ok = gate("per https://a.example/x", None)
+        self.assertTrue(ok.ok)
+        self.assertIn("https://a.example/x", ok.feedback)
+        bad = gate("per https://a.example/x and https://b.example/y", None)
+        self.assertFalse(bad.ok)
+        self.assertIn("https://b.example/y", bad.feedback)
+        self.assertNotIn("https://a.example/x", bad.feedback)
+        self.assertFalse(webtools.web_citation_gate(self.web, "s")("per https://a.example/x", None).ok)       # without the set: as before
+
+    def test_the_final_note_does_not_list_a_mentioned_address(self):
+        from types import SimpleNamespace
+        mentioned = self.keys([{"role": "user", "content": "https://a.example/x"}])
+        v = SimpleNamespace(status="rejected", issues=["[web-citation] x"],
+                            result=SimpleNamespace(final="per https://a.example/x and https://b.example/y"))
+        out = webtools.final_text(v, self.web, "s", mentioned)
+        note = out.split(webtools.UNVERIFIED_MARK, 1)[1]
+        self.assertIn("https://b.example/y", note)
+        self.assertNotIn("a.example", note)
+
+
 class FinalText(Rig):
     SEARCH = RevisionLimit.SEARCH
     INVENTED = RevisionLimit.INVENTED
