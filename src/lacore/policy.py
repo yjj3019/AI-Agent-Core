@@ -118,8 +118,8 @@ class PolicyGate:
                 ok, why = False, f"reviewer failed: {type(e).__name__}"
             if not ok:
                 return self._rec(session, spec, args, Decision.DENY, f"auto review: {why}")
-        with self._lock:
-            allowed = (session, spec.name) in self._session_allowed
+        with self._lock:                   # a confirm-kind tool is asked every time: a grant kept from before is ignored for it
+            allowed = spec.kind not in CONFIRM_KINDS and (session, spec.name) in self._session_allowed
         if allowed:
             return self._rec(session, spec, args, Decision.ALLOW, "session-allowed")
         if spec.readonly is False or spec.kind in CONFIRM_KINDS:
@@ -131,6 +131,8 @@ class PolicyGate:
                 return self._rec(session, spec, args, Decision.DENY, f"approver failed: {type(e).__name__}")
             if ans == "pending":
                 return self._rec(session, spec, args, Decision.PENDING, "awaiting human approval")
+            if ans == "session" and spec.kind in CONFIRM_KINDS:
+                ans = "once"                       # "for this session" is never given to a tool that changes something
             if ans == "session":
                 self.grant(session, spec.name)
             if ans in ("once", "session"):

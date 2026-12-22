@@ -183,8 +183,8 @@ class StaleApproval(unittest.TestCase):
         return [c[0] for c in self.fake.calls if c[0].startswith("/api/v1/web/")]
 
     def approve_and_run(self):
-        self.app.gate.grant("t", "kb_web_search")                       # the person pressed approve
-        d, _ = self.app.gate.check(self.held, self.args, session="t")
+        # the person pressed approve: what a resumed run records (a "session" grant is no longer given to a send-kind tool)
+        d, _ = self.app.gate.record("t", self.held, self.args, Decision.ALLOW, "approved:once (resumed)")
         self.assertIs(d, Decision.ALLOW)
         return self.app.registry.call(self.held, self.args, 2000)
 
