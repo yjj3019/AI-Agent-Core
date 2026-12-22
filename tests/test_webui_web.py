@@ -259,6 +259,34 @@ class ConsoleGate(Base):
         p = self.path.with_name(f"{self.path.stem}.webgate.jsonl")
         return [json.loads(x) for x in p.read_text("utf-8").splitlines()] if p.exists() else []
 
+    def test_the_unfinished_promise_check_stays_in_the_console_with_the_gate_off_and_on(self):
+        """The citation gate is added to the console's gates, not put in their place."""
+        for gate in (False, True):
+            with self.subTest(citation_gate=gate):
+                self.on(gate=gate)
+                res, ver, _ = self.checked(["결과를 확인하겠습니다.", self.CLEAN, PASS])
+                self.assertEqual((ver["status"], ver["revisions"]), ("revised", 1))
+                self.assertEqual(res.final, self.CLEAN)
+
+    def test_resuming_after_an_approval_is_checked_by_the_same_gate(self):
+        """approve() hands the resumed run to _checked; a variant that skipped it would show the invented address unchecked."""
+        from types import SimpleNamespace
+        from lacore import AgentLoop
+        from lacore.budget import RunBudget
+        self.on()
+        router = Script(self.INVENTED, self.INVENTED)
+        with mock.patch.object(App, "router", lambda _self: router):
+            r = AgentLoop(router, self.app.registry, self.app.gate, role="general").run("kdump 상태 확인 방법은?", session_id="g1")
+            src = Job("chat")
+            src.conv, src.question, src.registry = "g1", "kdump 상태 확인 방법은?", self.app.registry
+            src.adaptive = SimpleNamespace(result=SimpleNamespace(stop_reason="needs_approval"), tiers=["general"], reasons=[], note="", limits=RunBudget(max_calls=100))
+            job = Job("chat")
+            with mock.patch.object(App, "_agent", return_value=mock.Mock(resume=mock.Mock(return_value=r))):
+                self.app.approve(job, src, {})
+        ver = job.result["verification"]
+        self.assertEqual((ver["status"], ver["revisions"]), ("rejected", 1))
+        self.assertEqual(self.gate_log()[0]["rejected_by"], "gate")
+
     def test_it_is_off_by_default_and_changes_nothing(self):
         self.assertFalse(S.validate({})["web"]["citation_gate"])
         self.on(gate=False)
