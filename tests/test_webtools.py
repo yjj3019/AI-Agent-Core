@@ -443,13 +443,13 @@ class CitationSpelling(Rig):
                             ("tracking parameters", base + "?utm_source=a&utm_medium=b&fbclid=z"),
                             ("percent-encoded letter", "https://pub.example/%44ocs/page"), ("host case", "https://PUB.example/Docs/page"),
                             ("no scheme", "pub.example/Docs/page"), ("no scheme in a sentence", "read pub.example/Docs/page, then"),
-                            ("default port", "https://pub.example:443/Docs/page")):
+                            ("default port", "https://pub.example:443/Docs/page"), ("www prefix", "https://www.pub.example/Docs/page")):
             with self.subTest(label):
                 self.assertEqual(self.kinds("see " + cite), ["search_only"])
 
     def test_a_different_page_is_not_the_same(self):
         for label, cite in (("other query", "https://pub.example/Docs/page?id=2"), ("path case", "https://pub.example/docs/page"),
-                            ("other host prefix", "https://www.pub.example/Docs/page"), ("encoded slash", "https://pub.example/Docs%2Fpage"),
+                            ("other subdomain", "https://docs.pub.example/Docs/page"), ("encoded slash", "https://pub.example/Docs%2Fpage"),
                             ("other port", "https://pub.example:8443/Docs/page"), ("deeper path", "https://pub.example/Docs/page/more")):
             with self.subTest(label):
                 self.assertEqual(self.kinds("see " + cite), ["missing"])
@@ -465,12 +465,22 @@ class CitationSpelling(Rig):
         c = self.web.cited("see https://pub.example/made/up")
         self.assertEqual(c["missing"], ["https://pub.example/made/up"])
 
+    def test_www_on_the_receipt_side_matches_a_citation_without_it(self):
+        with self.seed("https://www.other.example/a/b"):
+            self.web.web_search("kdump status page again")
+        self.assertEqual(self.kinds("see https://other.example/a/b and other.example/a/b"), ["search_only"])
+
+    def test_a_two_label_name_that_starts_with_www_is_not_stripped_to_a_bare_tld(self):
+        from lacore.webtools import _same_page_key
+        self.assertEqual(_same_page_key("https://www.example/x"), "www.example/x")
+
     def test_a_name_inside_another_address_query_is_not_a_second_address(self):
         c = self.web.cited("see https://pub.example/Docs/page?next=other.example/zz")
         self.assertEqual((c["search_only"], c["missing"]), ([], ["https://pub.example/Docs/page?next=other.example/zz"]))
 
     def test_a_looser_citation_never_widens_what_web_fetch_may_open(self):
-        for variant in ("http://pub.example:%d/Docs/page" % self.pages.port, "https://pub.example:%d/Docs/page/" % self.pages.port):
+        for variant in ("http://pub.example:%d/Docs/page" % self.pages.port, "https://pub.example:%d/Docs/page/" % self.pages.port,
+                        "https://www.pub.example/Docs/page"):
             with self.assertRaisesRegex(RuntimeError, "not in this session's search results"):
                 self.web.web_fetch(variant)
         self.assertEqual(self.hosts, [])
@@ -519,6 +529,58 @@ class RevisionLimit(Rig):
     def test_a_correct_citation_needs_no_revision(self):
         v, _ = self.run_agent([self.SEARCH, f"Per {self.url('/page')}#top use crashkernel."], 1)
         self.assertEqual((v.status, v.revisions), ("verified", 0))
+
+
+class FinalText(Rig):
+    SEARCH = RevisionLimit.SEARCH
+    INVENTED = RevisionLimit.INVENTED
+    run_agent = RevisionLimit.run_agent
+
+    def test_a_rejected_answer_is_passed_on_with_the_unconfirmed_addresses_and_the_mark(self):
+        from lacore.webtools import final_text
+        v, _ = self.run_agent([self.SEARCH, self.INVENTED, self.INVENTED], 1)
+        self.assertEqual(v.status, "rejected")
+        out = final_text(v, self.web)
+        self.assertTrue(out.startswith(self.INVENTED))
+        self.assertIn("[검증 안 됨]", out)
+        self.assertIn("https://pub.example/made-up", out.split(self.INVENTED, 1)[1])
+
+    def test_every_other_result_is_returned_unchanged(self):
+        from lacore.webtools import final_text
+        v, _ = self.run_agent([self.SEARCH, f"Per {self.url('/page')} use crashkernel."], 1)
+        self.assertEqual((v.status, final_text(v, self.web)), ("verified", v.result.final))
+
+    def _with_final(self, status, issues, final):
+        import dataclasses
+        from lacore.goal import VerifiedResult
+        base, _ = self.run_agent([self.SEARCH, "plain answer"], 0)
+        return VerifiedResult(dataclasses.replace(base.result, final=final), status, issues, 0, {})
+
+    def test_other_statuses_are_unchanged_even_if_the_text_has_an_unseen_address(self):
+        from lacore.webtools import final_text
+        for status in ("verified", "revised", "unverified", "not_run"):
+            with self.subTest(status):
+                v = self._with_final(status, ["[web-citation] x"], self.INVENTED)
+                self.assertEqual(final_text(v, self.web), self.INVENTED)
+
+    def test_a_rejection_only_by_another_gate_is_unchanged_even_with_an_unseen_address(self):
+        from lacore.webtools import final_text
+        v = self._with_final("rejected", ["[support] claims without a citation: x"], self.INVENTED)
+        self.assertEqual(final_text(v, self.web), self.INVENTED)
+
+    def test_a_secret_in_an_unconfirmed_address_is_not_repeated(self):
+        from lacore.webtools import final_text
+        v = self._with_final("rejected", ["[web-citation] x"], "see https://pub.example/x?password=hunter2xyz")
+        out = final_text(v, self.web)
+        self.assertIn("[검증 안 됨]", out)
+        self.assertNotIn("hunter2xyz", out.split("[검증 안 됨]", 1)[1])
+
+    def test_a_rejection_by_some_other_gate_is_not_touched(self):
+        from lacore.goal import VerifiedResult
+        from lacore.webtools import final_text
+        base, _ = self.run_agent([self.SEARCH, "plain answer"], 0)
+        v = VerifiedResult(base.result, "rejected", ["[support] claims without a citation: x"], 0, {})
+        self.assertEqual(final_text(v, self.web), "plain answer")
 
 
 class PageText(unittest.TestCase):
