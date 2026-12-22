@@ -81,6 +81,7 @@
  "lacore.tools.RECOVERY_HINT": "[recovery: this call {what}. Do not repeat it unchanged. Tools that may answer instead: {names}]",
  "lacore.webtools.CALL_LIMIT": "nothing was sent: this session already made {n} {what} calls",
  "lacore.webtools.CITE_INVENTED": "These web addresses were never returned by web_search or opened with web_fetch in this session, so they cannot be cited: {urls}. Search for them or open them first, or remove them and say the source is unknown.",
+ "lacore.webtools.CITE_SCREEN": "[web-citation] 이 답변이 인용한 웹 주소 중 이 세션에서 확인되지 않은 것이 있습니다. 주소는 답변 아래에 표시했습니다.",
  "lacore.webtools.CITE_SNIPPET": "Cited from a search snippet only, the page was not opened: {urls}",
  "lacore.webtools.NOTHING_LEFT": "nothing was sent: after removing sensitive-looking text too little of the query was left to search",
  "lacore.webtools.NOT_TEXT": "the page is not text ({kind}); nothing was read",

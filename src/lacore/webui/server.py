@@ -41,7 +41,7 @@ from ..client import ChatClient, Router, held_until_done
 from ..errors import LLMError
 from ..budget import RunBudget, content_text
 from ..delegate import Delegator
-from ..goal import VerifiedAgent, conversation_of
+from ..goal import VerifiedAgent, conversation_of, promise_gate
 from ..mcp import MCPManager, ServerConfig
 from ..models import Catalog
 from ..multimodal import user_content
@@ -55,6 +55,7 @@ from ..probe import probe_catalog
 from ..redact import redact
 from ..routing import AdaptiveAgent, AdaptiveResult, assess
 from ..tools import ToolRegistry, ToolSpec
+from ..webtools import CITE_SCREEN, final_text
 from .config import ConfigMixin
 
 MAX_BODY = 45 * 1024 * 1024          # base64 uploads are a third larger than the files
@@ -371,13 +372,20 @@ class App(ConfigMixin):
     def _checked(self, job: Job, r, tiers: list, limits, conv: str):
         if job.question is None or not r.ok:
             return r, None
-        checker = VerifiedAgent(self.router(), job.registry, self.gate,
+        cc = self.citation_check(conv, r)                 # None unless web.enabled and web.citation_gate (default off)
+        checker = VerifiedAgent(self.router(), job.registry, self.gate, gates=(promise_gate,) + ((cc[0],) if cc else ()),
                                 role=tiers[-1], state_key=self.state_key, vision_fallback_role="fast", vault=self.vault,
                                 conversation=True)    # without the earlier turns, correct follow-up answers were rejected
         job.emit({"t": "stage", "text": "답변 검증 중"})
         v = checker.check(job.question, r, session_id=conv, cancel=job.cancel, limits=limits)
         v.result.usage = v.usage
-        return v.result, {"status": v.status, "issues": v.issues, "revisions": v.revisions, "why": v.why}
+        issues = list(v.issues)
+        if cc:
+            _, tally, web, mentioned = cc
+            v.result.final = final_text(v, web, conv, mentioned)       # shown text only: the stored turns (r.messages) keep the model's own words
+            issues = [CITE_SCREEN if str(i).startswith("[web-citation]") else i for i in issues]    # the addresses are in the note, not here
+            self.webgate_record(v, tally)
+        return v.result, {"status": v.status, "issues": issues, "revisions": v.revisions, "why": v.why}
 
     def approve(self, job: Job, src: Job, decisions: dict) -> None:
         if src.adaptive is None or src.adaptive.result.stop_reason != "needs_approval":

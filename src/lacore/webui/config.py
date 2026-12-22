@@ -18,7 +18,7 @@ from ..kbfinder import KbFinder, KbFinderError, kbfinder_tools
 from ..mcp import ServerConfig
 from ..redact import redact
 from ..vectordb import QdrantSearch, VectorDBError, vector_tool
-from ..webtools import WEB_TOOLS, WebTools
+from ..webtools import WEB_TOOLS, WebTools, seen_in_messages, web_citation_gate
 
 VECTOR_TOOL = "search_vector_db"
 SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder", "web")
@@ -234,6 +234,45 @@ class ConfigMixin:
         while the page has both `enabled` and `auto_allow` on, read at the moment of the call; everything else waits for a person."""
         w = self.settings["web"]
         return "once" if spec.name in WEB_TOOLS and w["enabled"] and w["auto_allow"] else "pending"
+
+    def citation_check(self, conv: str, r):
+        """For a checked answer: None unless `web.enabled` and `web.citation_gate` are both on (read now) and the web tools exist.
+        Otherwise (gate, tally, web, mentioned). `mentioned` is taken from the run as it stands BEFORE any revision, so the addresses
+        a revision request repeats cannot make themselves pass. `tally` fills in when the gate fails (counts only)."""
+        w, web = self.settings["web"], getattr(self, "_web", None)
+        if not (w["enabled"] and w["citation_gate"]) or web is None:
+            return None
+        mentioned = seen_in_messages(r.messages)
+        inner = web_citation_gate(web, conv, mentioned)
+        tally = {"fired": False, "missing": 0}
+
+        def gate(answer, result):
+            g = inner(answer, result)
+            if not g.ok and not tally["fired"]:
+                tally["fired"], tally["missing"] = True, len(web.cited(answer, conv, mentioned)["missing"])
+            return g
+        gate.__name__ = "web_citation_gate"
+        return gate, tally, web, mentioned
+
+    def webgate_record(self, v, tally: dict) -> None:
+        """One line per checked answer, beside the settings file, for the revision rate: when, the final status, how many
+        revisions, whether the address gate ever failed, how many addresses were unconfirmed at the first failure, model calls,
+        and who rejected (gate | verify | none). Numbers, booleans and fixed words only: never an address, an answer, a query or a
+        conversation id. Statistics, not an outbound record, so a write failure is noted once and the answer is still shown."""
+        if not self.settings_path:
+            return
+        status = v.status if v.status in ("verified", "revised", "unverified", "rejected", "not_run") else "other"
+        by = "none" if status != "rejected" else "gate" if any(str(i).startswith(("[web-citation]", "[unfinished]")) for i in v.issues) else "verify"
+        line = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "status": status, "revisions": int(v.revisions),
+                "gate_fired": bool(tally["fired"]), "missing": int(tally["missing"]),
+                "calls": int((v.usage or {}).get("calls", 0)), "rejected_by": by}
+        try:
+            with open(self.settings_path.with_name(f"{self.settings_path.stem}.webgate.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(line) + "\n")
+        except OSError:
+            note = "인용 검사 기록을 쓰지 못함 (답변은 그대로 표시됨)"
+            if note not in self.notes:
+                self.notes.append(note)
 
     def vector_test(self) -> dict:
         try:
