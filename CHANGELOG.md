@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fix: stopping a process tree really stops it, and the answer claims no more than was confirmed
+- Windows, when a process cannot be put into a job object: `job_cancel` answered "stopped" while the supervisor, the
+  command and its children all ran on; `run_command` (time limit, output limit) and isolated tools stopped only the direct
+  child and still said the tree was killed. Now `taskkill /T` is used instead. It cannot find a process whose parent had
+  already ended, and the message says so. If neither way reports success the message says the stop is NOT confirmed.
+- `JobManager.cancel` records `cancelled` only when the supervisor is seen to be gone. If it is still there the job stays
+  `running` with the reason, keeps its slot and its time limit, and can be cancelled again; if it is gone but the stop
+  reported an error the job is `lost`. In both cases `cancel` returns `False` and the `job_cancel` tool reports an error.
+  The manager's own time-limit check follows the same rule and tries again at the next look.
+- The supervisor stops the tree at the time limit even if the `.timeout` marker or the exit file cannot be written (for
+  example a full disk). Before, the command then ran on. Without an exit file the job is recorded as `lost`.
+- `JobManager.clean_workdir` records `removed` and returns `True` only when the folder is gone. Before, a failed removal
+  was recorded as `removed`. Now it stays `kept` with the files that are left, returns `False` and can be asked for again.
+
 ### Behaviour change (approved): background jobs and commands are limited while they run
 - Time limit of a job: `JobManager(lifetime=...)` (seconds, default 24 h; a constructor argument, not a settings-file
   value). Before, it was checked only when someone asked about the job, so an unobserved job ran on. Now the job's own

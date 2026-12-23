@@ -324,6 +324,22 @@ class ToolRegistry:
         return ToolResult(True, truncate_to_tokens(text, max_tokens))
 
 
+# What `_ProcessTree.kill` can honestly say. The texts go into messages as they are.
+TREE_KILLED = "the process tree was killed"
+TREE_REACHED = ("the processes still linked to it were killed with taskkill; one whose parent had already ended would not "
+                "have been found")
+TREE_UNSURE = "it is NOT confirmed that it was stopped: it, or something it started, may still be running"
+
+
+def _taskkill(pid: int) -> str:
+    """Windows without a job object: stop `pid` and what is still linked to it by parent process id."""
+    try:
+        done = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return TREE_UNSURE
+    return TREE_REACHED if done.returncode == 0 else TREE_UNSURE
+
+
 class _ProcessTree:
     """An isolated call and whatever it started, so that stopping the call stops those too. A process that moves
     itself out (its own session on POSIX, job breakaway on Windows) is not reached."""
@@ -350,12 +366,19 @@ class _ProcessTree:
             if process:
                 k.CloseHandle(process)
 
-    def kill(self) -> None:
+    def kill(self) -> str:
+        """Stop the tree and say how sure that is: TREE_KILLED, TREE_REACHED or TREE_UNSURE."""
         if os.name != "nt":
-            with contextlib.suppress(OSError):
+            try:
                 os.killpg(self.pid, signal.SIGKILL)
-        elif self.job:
-            self.k.TerminateJobObject(self.job, 1)
+            except ProcessLookupError:                # nothing is left in the group
+                pass
+            except OSError:
+                return TREE_UNSURE
+            return TREE_KILLED
+        if self.job and self.k.TerminateJobObject(self.job, 1):
+            return TREE_KILLED
+        return _taskkill(self.pid)                    # the process could not be put into a job object
 
     def close(self) -> None:
         if self.job:                                  # not kill-on-close: what a finished tool started keeps running
@@ -393,7 +416,7 @@ def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
     proc = ctx.Process(target=_isolated_child, args=(child, spec.fn, args), daemon=True)
     proc.start()
     child.close()
-    tree, answered = None, False
+    tree, answered, killed = None, False, False
     try:
         tree = _ProcessTree(proc.pid)
         with contextlib.suppress(OSError):
@@ -408,13 +431,15 @@ def _run_isolated(spec: ToolSpec, args: dict, limit: float | None):
                     raise RuntimeError(f"{spec.name}: the isolated process stopped before the tool was called") from None
                 raise _unsure(RuntimeError(f"{spec.name}: the isolated process gave no readable answer")) from None
             if msg is None:
-                raise TimeoutError(f"{spec.name} did not finish within {limit:g}s and was stopped (its process was killed)")
+                how, killed = tree.kill(), True
+                raise TimeoutError(f"{spec.name} did not finish within {limit:g}s" + (
+                    f"; {how}" if how == TREE_UNSURE else f" and was stopped ({how})"))
             if msg[0] != "started":
                 break
             started = True
         answered = True
     finally:
-        if tree and not answered and proc.is_alive():     # stopped by us: timeout or interrupt
+        if tree and not answered and not killed and proc.is_alive():     # stopped by us: an interrupt
             tree.kill()
         if proc.is_alive():
             proc.kill()

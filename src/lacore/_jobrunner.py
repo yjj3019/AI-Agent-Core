@@ -4,10 +4,11 @@ past `cap` bytes (the newest half is kept when it does), and writes the exit cod
 command has ended - so a restarted host can tell "finished with code N" from "gone without a trace".
 
 It also enforces the time limit itself: `limit` seconds after it started (monotonic clock) it writes the `.timeout`
-marker and the exit file, then stops the command and everything the command started. That does not depend on the host
-being alive or on anyone asking for the job's status.
+marker and the exit file, then stops the command and everything the command started, also when neither file could be
+written. That does not depend on the host being alive or on anyone asking for the job's status.
 
 Usage: _jobrunner.py <out> <exit> <cap> <limit seconds, 0 = none> <work folder> <command...>"""
+import contextlib
 import os
 import signal
 import subprocess
@@ -48,9 +49,13 @@ class _Outcome:
             if self.over:
                 return False
             self.over = True
-            with open(self.marker, "w") as f:                        # first the evidence, then (the caller) the stop
-                f.write("limit")
-            _write_exit(self.exit_path, TIMED_OUT)
+            # First the evidence, then (the caller) the stop. Neither file may stand in the way of the stop: with a full
+            # disk the record is poorer (the host may read the job as lost), but the command does not run on.
+            with contextlib.suppress(OSError):
+                with open(self.marker, "w") as f:
+                    f.write("limit")
+            with contextlib.suppress(OSError):
+                _write_exit(self.exit_path, TIMED_OUT)
             return True
 
 
