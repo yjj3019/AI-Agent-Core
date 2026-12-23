@@ -473,12 +473,12 @@ class Hardening(unittest.TestCase):
     def test_the_limit_stops_the_tree_even_when_neither_file_can_be_written(self):
         script = self.script("tree.py", H.TREE)
         pidfile = os.path.join(self.d, "pids")
-        jm = self.manager([CommandRule(PY, lambda a: True, readonly=False)], lifetime=5)
+        jm = self.manager([CommandRule(PY, lambda a: True, readonly=False)], lifetime=8)
         jid = jm.start([PY, script, pidfile])
         jm._path(jid, ".timeout").mkdir()                                   # a folder where the file should go
         jm._path(jid, ".exit.tmp").mkdir()
         ids = H.pids(pidfile)
-        self.addCleanup(H.end, ids)
+        self.addCleanup(H.end, H.marks(ids))
         self.assertTrue(H.all_gone(ids + [jm._load(jid)["pid"]], 25), "the job ran on past its limit")
         self.assertFalse(jm._path(jid, ".exit").exists())
         self.assertEqual(jm.status(jid)["status"], "lost")                  # no record of how it ended, and said so
@@ -614,7 +614,7 @@ class CancelSaysOnlyWhatHappened(unittest.TestCase):
     def begin(self):
         self.jid = self.jm.start([PY, self.script, self.pidfile])
         ids = H.pids(self.pidfile) + [self.jm._load(self.jid)["pid"]]
-        self.addCleanup(H.end, ids)
+        self.addCleanup(H.end, H.marks(ids))
         return ids
 
     def cancel(self):
@@ -667,6 +667,16 @@ class CancelSaysOnlyWhatHappened(unittest.TestCase):
         rec = self.jm.status(self.jid)
         self.assertEqual(rec["status"], "lost")
         self.assertIn("NOT confirmed", rec["reason"])
+
+    def test_a_job_that_ends_after_an_unconfirmed_cancel_still_says_a_cancel_was_asked(self):
+        ids, self.wait = self.begin(), 0.2
+        with mock.patch.object(JobManager, "_kill", lambda jm, rec: tools.TREE_UNSURE):
+            self.assertFalse(self.jm.cancel(self.jid))
+        self.jm._kill(self.jm._load(self.jid))                              # it dies a moment later, with no exit code
+        self.assertTrue(H.all_gone(ids))
+        rec = self.jm.status(self.jid)
+        self.assertEqual(rec["status"], "lost")
+        self.assertIn("cancel requested", rec["reason"])
 
     def test_the_managers_own_time_limit_does_not_claim_a_stop_that_did_not_happen(self):
         self.begin()

@@ -176,7 +176,8 @@ class JobManager:
             if code is not None:
                 self._finish_with_code(rec, code)
             else:
-                self._finish(rec, "lost", None, "the process is gone and left no exit code")
+                asked = "cancel requested; " if rec.get("reason") == CANCEL_UNSURE else ""    # it ended after that, or by it
+                self._finish(rec, "lost", None, asked + "the process is gone and left no exit code")
         elif self.clock() - float(rec["started"]) > self.lifetime:
             how, gone = self._stop(rec)
             if gone:

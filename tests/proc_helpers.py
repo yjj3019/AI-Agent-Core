@@ -45,10 +45,15 @@ def all_gone(ids, seconds=15.0):
     return bool(until(lambda: all(process_identity(p) is None for p in ids), seconds))
 
 
-def end(ids):
-    """Clean up after a test that failed: these are processes the test itself started."""
-    for p in ids:
-        if process_identity(p) is not None:
+def marks(ids):
+    """What `end` needs to know a process again: its pid alone may belong to another program by then."""
+    return [(p, process_identity(p)) for p in ids]
+
+
+def end(marked):
+    """Clean up after a test that failed: only processes the test itself started, never one that reuses their pid."""
+    for p, identity in marked:
+        if identity is not None and process_identity(p) == identity:
             with contextlib.suppress(OSError):
                 os.kill(p, 9)
 

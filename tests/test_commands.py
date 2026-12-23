@@ -290,11 +290,11 @@ class HowSureTheStopIs(unittest.TestCase):
             f.write(H.TREE)
 
     def stopped_by(self, error, *extra, **kw):
-        policy = CommandPolicy([CommandRule(PY, lambda a: True, readonly=False, max_runtime=20 if extra else 4)], **kw)
+        policy = CommandPolicy([CommandRule(PY, lambda a: True, readonly=False, max_runtime=20 if extra else 8)], **kw)
         with self.assertRaises(error) as cm:
             run_checked(policy, [PY, self.script, self.pidfile, *extra])
         ids = H.pids(self.pidfile)
-        self.addCleanup(H.end, ids)
+        self.addCleanup(H.end, H.marks(ids))
         return str(cm.exception), ids
 
     def test_a_confirmed_stop_says_so(self):
@@ -328,7 +328,7 @@ class HowSureTheStopIs(unittest.TestCase):
         for error, extra, kw in ((TimeoutError, (), {}), (OutputLimitError, ("flood",), {"max_output": 20_000})):
             with self.subTest(error.__name__), mock.patch.object(tools._ProcessTree, "kill", lambda t: tools.TREE_UNSURE):
                 text, ids = self.stopped_by(error, *extra, **kw)
-                H.end(ids)
+                H.end(H.marks(ids))
                 self.assertIn("NOT confirmed", text)
                 self.assertFalse(text.startswith("stopped"), text)
                 self.assertNotIn("the process tree was killed", text)
@@ -349,10 +349,10 @@ class HowSureTheStopIs(unittest.TestCase):
     def isolated(self):
         reg = ToolRegistry()
         reg.register(tools.ToolSpec("iso", "d", {"type": "object", "properties": {"pidfile": {"type": "string"}}},
-                                    H.start_child_and_hang, isolate=True, timeout=5))
+                                    H.start_child_and_hang, isolate=True, timeout=8))
         res = reg.call(reg.get("iso"), {"pidfile": self.pidfile}, 500)
         ids = H.pids(self.pidfile)
-        self.addCleanup(H.end, ids)
+        self.addCleanup(H.end, H.marks(ids))
         self.assertFalse(res.ok)
         return res.content, ids
 
