@@ -8,9 +8,10 @@
   person or another tool, and how many searches, results and pages this answer rests on. It does not need "answer check" or
   `web.citation_gate`, asks no model and is not stored in the conversation. Before, an answer that passed showed nothing.
 - `WebTools.mark(session)` and `WebTools.scope(session, since)`: the counts for one answer (numbers only).
-- Changed for `web_citation_gate` too: an address with a Korean particle, `**` or a remark stuck to its end, or written as
-  `[address](address)`, is recognised when the address without that is a known one. Before, an opened page written that way
-  counted as made up. `[known](other)` is now two addresses, so the second one is checked by itself.
+- Changed for `web_citation_gate` too: an address with a Korean particle (from a fixed list, nothing else) or `**` stuck to its
+  end, or written as `[address](address)`, is recognised when the address without that is a known one, and a non-ASCII path is
+  the same page written out or percent-encoded. Before, an opened page written that way counted as made up. What `web_fetch`
+  may open is unchanged. `[known](other)` is now two addresses, so the second one is checked by itself.
 
 ### Fix: stopping a process tree really stops it, and the answer claims no more than was confirmed
 - Windows, when a process cannot be put into a job object: `job_cancel` answered "stopped" while the supervisor, the

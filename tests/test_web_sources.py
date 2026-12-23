@@ -4,12 +4,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from lacore.webtools import WebTools
+from lacore.webtools import URL_NOT_ALLOWED, WebTools, _norm, seen_in_messages
 from lacore.webui import config
 from lacore.webui.server import App, Job
 from test_goal_bench import PASS, Script
 from test_webui_web import Base
 
+SEOUL = "https://pub.example/wiki/%EC%84%9C%EC%9A%B8"
 SEARCH = {"tool": "web_search", "args": {"query": "kdump status page"}}
 
 
@@ -168,17 +169,58 @@ class Recognised(unittest.TestCase):
         return {k: v for k, v in self.web.cited(text, "default", mentioned).items() if v}
 
     def test_what_a_sentence_sticks_to_the_end_does_not_make_it_unknown(self):
-        for text in ("https://pub.example/page를 보세요", "https://pub.example/page에서", "**https://pub.example/page**",
-                     "https://pub.example/page(공식)", "[https://pub.example/page](https://pub.example/page)"):
+        for text in ("https://pub.example/page를 보세요", "https://pub.example/page에서", "https://pub.example/page에서는", "https://pub.example/page로",
+                     "https://pub.example/page입니다", "**https://pub.example/page**", "[https://pub.example/page](https://pub.example/page)"):
             self.assertEqual(self.kinds(text), {"fetched": ["https://pub.example/page"]}, text)
 
     def test_an_unknown_address_stays_unknown(self):
-        for text in ("https://pub.example/pages를", "https://pub.example/page/more를", "https://pub.example/한글문서"):
+        for text in ("https://pub.example/pages를", "https://pub.example/page/more를", "https://pub.example/한글문서",
+                     "https://pub.example/page가이드", "https://pub.example/page도로", "https://pub.example/page를위한",
+                     "https://pub.example/page(공식)"):
             self.assertEqual(list(self.kinds(text)), ["missing"], text)
 
     def test_an_address_behind_a_known_link_text_is_looked_at_by_itself(self):
         self.assertEqual(self.kinds("[https://pub.example/page](https://evil.example/x)"),
                          {"fetched": ["https://pub.example/page"], "missing": ["https://evil.example/x"]})
+
+    def opened(self, url):
+        self.web = WebTools()
+        self.web._receipt(self.web._state(), url, "fetched")
+
+    def test_a_longer_name_is_another_page(self):
+        self.opened("https://pub.example/v2")
+        self.assertEqual(list(self.kinds("https://pub.example/v2가이드")), ["missing"])
+        for known in ("https://pub.example/wiki/서울", SEOUL):
+            self.opened(known)
+            self.assertEqual(list(self.kinds("https://pub.example/wiki/서울특별시")), ["missing"], known)
+            for tail in ("을", "의", "과", "도", "에서는", "입니다"):
+                self.assertEqual(list(self.kinds(known + tail)), ["fetched"], known + tail)
+        self.opened("https://pub.example/wiki/한글로")                    # the shortest particle that leads to a known page
+        self.assertEqual(self.kinds("https://pub.example/wiki/한글로는"), {"fetched": ["https://pub.example/wiki/한글로"]})
+
+    def test_a_korean_path_is_the_same_page_written_out_or_percent_encoded(self):
+        plain = "https://pub.example/wiki/서울"
+        for known, cited in ((SEOUL, plain), (plain, SEOUL), (SEOUL, SEOUL.replace("%EC", "%ec")), (SEOUL, plain + "을"),
+                             (plain, SEOUL + "에서는")):
+            self.opened(known)
+            self.assertEqual(list(self.kinds(cited)), ["fetched"], (known, cited))
+        self.opened("https://pub.example/a%2F서울")
+        self.assertEqual(list(self.kinds("https://pub.example/a/서울")), ["missing"])
+        self.opened("https://pub.example/wiki/%BC%AD%BF%EF")            # another encoding: not known to be the same name
+        self.assertEqual(list(self.kinds(plain)), ["missing"])
+
+    def test_what_may_be_opened_is_still_decided_by_the_exact_address(self):
+        self.web._state().seen[_norm(SEOUL)] = None
+        with mock.patch("lacore.webtools.netsafe.fetch", side_effect=AssertionError("must not be asked")):
+            for url in ("https://pub.example/wiki/서울", SEOUL + "을"):
+                with self.assertRaises(RuntimeError) as e:
+                    self.web.web_fetch(url)
+                self.assertIn(URL_NOT_ALLOWED, str(e.exception))
+
+    def test_a_typed_address_is_remembered_without_its_particle_only(self):
+        seen = seen_in_messages([{"role": "user", "content": "https://pub.example/a를 보고 https://pub.example/v2가이드 도"}])
+        self.assertEqual(self.kinds("https://pub.example/a", seen), {"mentioned": ["https://pub.example/a"]})
+        self.assertEqual(list(self.kinds("https://pub.example/v2", seen)), ["missing"])
 
 
 if __name__ == "__main__":

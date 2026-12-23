@@ -45,8 +45,11 @@ _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'`]+")
 _BARE_URL = re.compile(r"(?<![\w@/.:%-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{2,5})?/[^\s<>\"'`]*)", re.I)
 _FILE_EXT = frozenset("conf cfg ini yaml yml json xml txt log md rst py sh js ts c h so a o ko rpm deb service socket timer target "
                       "mount d repo pem crt key csv html htm css".split())
-# an address with something of the sentence stuck to it: a Korean particle ("/page를"), a remark ("/page(official)"), CJK punctuation
-_GLUED = re.compile(r"(?<=[A-Za-z0-9])[\uac00-\ud7a3(\u3001\u3002\uff0c].*$", re.S)
+# Korean particles that a sentence sticks to an address ("/page를"). Only a tail that is one of these as a whole is taken off:
+# "/v2가이드" is another page than "/v2".
+_PARTICLES = frozenset("을 를 은 는 이 가 의 도 만 과 와 에 에서 로 으로 까지 부터 입니다 이다 이며 이고".split()) | frozenset(
+    a + b for a in ("에", "에서", "로", "으로", "과", "와", "까지", "부터") for b in "는도만의")
+_NOT_ASCII = re.compile(r"[^\x00-\x7f]+")
 _TRACKING = re.compile(r"^(utm_.*|fbclid|gclid|dclid|msclkid|yclid|igshid|mc_cid|mc_eid|_ga|_gl|ref_src)$", re.I)
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 MIN_TERM = 3                       # a one- or two-letter term would blank out every query
@@ -190,13 +193,14 @@ def _norm(url: str) -> str:
 def _same_page_key(url: str) -> str:
     """What two spellings of one page have in common, for checking a CITATION only (never for deciding what may be opened):
     scheme (http/https), a leading "www.", trailing slash, fragment, tracking parameters and percent-encoding of ordinary
-    characters do not count."""
+    or non-ASCII (UTF-8) characters in the path do not count. "%2F" stays different from "/"."""
     u = urllib.parse.urlsplit(url.strip())
     host = (u.hostname or "").rstrip(".").lower()
     host = host[4:] if host.startswith("www.") and host.count(".") >= 2 else host        # "www." only for the citation check
     port = u.port if u.port not in (None, 80, 443) else None
     path = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)) if chr(int(m.group(1), 16)) in _UNRESERVED
                   else "%" + m.group(1).upper(), u.path)
+    path = _NOT_ASCII.sub(lambda m: urllib.parse.quote(m.group(0), errors="replace"), path)
     path = path.rstrip("/")
     query = "&".join(sorted(x for x in u.query.split("&") if x and not _TRACKING.match(x.split("=", 1)[0])))
     return f"{host}{':' + str(port) if port else ''}{path}" + (f"?{query}" if query else "")
@@ -278,10 +282,12 @@ class WebTools:
         for url, full in _addresses(answer):
             key = _same_page_key(full)
             r = got.get(key)
-            if r is None and key not in mentioned and (bare := _unglued(full)):      # only when that finds a known address
-                k = _same_page_key(bare)
-                if k in got or k in mentioned:
-                    r, key, url = got.get(k), k, _unglued(url)
+            if r is None and key not in mentioned:
+                for bare in _unglued(full):                             # only when that finds a known address
+                    k = _same_page_key(bare)
+                    if k in got or k in mentioned:
+                        r, key, url = got.get(k), k, url[:len(bare) - len(full)]
+                        break
             if key not in done:                                         # one page, however often and however it is written
                 done.add(key)
                 out[r["state"] if r else "mentioned" if key in mentioned else "missing"].append(url)
@@ -432,10 +438,10 @@ class WebTools:
         return out
 
 
-def _unglued(url: str) -> str:
-    """The address without what a sentence stuck to its end, or "" when nothing is."""
-    short = _GLUED.sub("", url)
-    return short if short != url else ""
+def _unglued(url: str) -> list:
+    """The address without the Korean particle stuck to its end, for each way to read one there, the shortest particle first
+    ("/a에서는": "/a에서", "/a"). Empty when there is none."""
+    return [url[:-n] for n in range(1, 4) if url[-n:] in _PARTICLES and url[:-n][-1:].isalnum()]
 
 
 def _addresses(text: str) -> list:
@@ -483,7 +489,7 @@ def seen_in_messages(messages) -> frozenset:
             texts += [body for name, body in _TEXT_RESULT.findall(c) if name not in WEB_TOOLS]
         elif role == "user" and not c.startswith(REVISION_ASK_HEAD):
             texts.append(c)
-    return frozenset(_same_page_key(u) for t in texts for _, full in _addresses(t) for u in (full, _unglued(full)) if u)
+    return frozenset(_same_page_key(u) for t in texts for _, full in _addresses(t) for u in (full, *_unglued(full)))
 
 
 def web_citation_gate(web: WebTools, session: str = "default", mentioned=frozenset()):
