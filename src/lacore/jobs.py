@@ -98,13 +98,14 @@ def process_identity(pid: int) -> str | None:
         return None
 
 
-def _resume_process(proc: subprocess.Popen) -> None:
-    """Let a process that was created suspended run (Windows)."""
+def _resume_process(proc: subprocess.Popen) -> bool:
+    """Let a process that was created suspended run (Windows). False: it is still suspended."""
     import ctypes
     from ctypes import wintypes
     nt = ctypes.WinDLL("ntdll")
     nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
-    nt.NtResumeProcess(int(proc._handle))
+    nt.NtResumeProcess.restype = ctypes.c_long
+    return nt.NtResumeProcess(int(proc._handle)) >= 0               # NTSTATUS: negative is a failure
 
 
 class JobManager:
@@ -294,18 +295,27 @@ class JobManager:
             # Windows: the supervisor is created suspended, put into the host's job object, then resumed, so that
             # nothing it starts can be missed by the job object.
             kw = ({"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000200 | 0x00000004})
+            proc = tree = None
             try:
                 proc = subprocess.Popen([sys.executable, "-I", str(RUNNER), str(out_path), str(self._path(jid, ".exit")),
                                          str(self.max_output), f"{self.lifetime:.3f}", workdir, *exe_argv],
                                         shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, env=env, cwd=str(self.dir), **kw)
+                tree = _ProcessTree(proc.pid)
+                if os.name == "nt" and not _resume_process(proc):
+                    raise RuntimeError("could not start the job: its supervisor could not be resumed")
             except BaseException:
+                if proc is not None:                                # still suspended or unaccounted for: end it
+                    proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+                if tree is not None:
+                    tree.close()
                 shutil.rmtree(workdir, ignore_errors=True)
+                out_path.unlink(missing_ok=True)
                 raise
             self._procs[jid] = proc
-            self._trees[jid] = _ProcessTree(proc.pid)
-            if os.name == "nt":
-                _resume_process(proc)
+            self._trees[jid] = tree
             rec = {"id": jid, "task_key": str(task_key), "argv": list(argv), "readonly": rule.readonly, "pid": proc.pid,
                    "identity": process_identity(proc.pid), "started": self.clock(), "status": "running",
                    "exit_code": None, "ended": None, "reason": "", "seen": False,

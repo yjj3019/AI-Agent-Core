@@ -26,6 +26,40 @@ def _write_exit(exit_path: str, code: int) -> None:
     os.replace(tmp, exit_path)
 
 
+class _Outcome:
+    """Which of the two ends gets recorded: the command's own, or the time limit. The first one wins and the other
+    changes nothing, so a job that ended well can never be turned into a timed-out one, nor the other way round."""
+
+    def __init__(self, exit_path: str):
+        self.exit_path = exit_path
+        self.marker = os.path.splitext(exit_path)[0] + ".timeout"
+        self.lock, self.over = threading.Lock(), False
+
+    def finish(self, code: int) -> bool:
+        with self.lock:
+            if self.over:
+                return False
+            self.over = True
+            _write_exit(self.exit_path, code)
+            return True
+
+    def time_out(self) -> bool:
+        with self.lock:
+            if self.over:
+                return False
+            self.over = True
+            with open(self.marker, "w") as f:                        # first the evidence, then (the caller) the stop
+                f.write("limit")
+            _write_exit(self.exit_path, TIMED_OUT)
+            return True
+
+
+def _start_failed(out_path: str, outcome: _Outcome, why: str) -> None:
+    with open(out_path, "ab") as f:
+        f.write(f"could not start: {why}\n".encode())
+    outcome.finish(127)
+
+
 class _WinJob:
     """A Job Object that holds the command and whatever it starts. The command is created suspended, put into the job,
     and only then resumed, so it cannot start a child before the job knows it."""
@@ -40,13 +74,14 @@ class _WinJob:
         k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         self.nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        self.nt.NtResumeProcess.restype = ctypes.c_long
         self.job = k.CreateJobObjectW(None, None)
 
     def adopt(self, proc) -> bool:
         return bool(self.job) and bool(self.k.AssignProcessToJobObject(self.job, int(proc._handle)))
 
-    def resume(self, proc) -> None:
-        self.nt.NtResumeProcess(int(proc._handle))
+    def resume(self, proc) -> bool:
+        return self.nt.NtResumeProcess(int(proc._handle)) >= 0       # NTSTATUS: negative is a failure
 
     def kill(self) -> bool:
         return bool(self.job) and bool(self.k.TerminateJobObject(self.job, 1))
@@ -55,47 +90,48 @@ class _WinJob:
 def main(argv) -> int:
     out_path, exit_path, cap, limit = argv[0], argv[1], int(argv[2]), float(argv[3])
     workdir, cmd = argv[4], argv[5:]                                # the command runs in `workdir`; this process does not
-    marker = os.path.splitext(exit_path)[0] + ".timeout"
+    outcome = _Outcome(exit_path)
     suspended = 0x00000004 if os.name == "nt" else 0               # CREATE_SUSPENDED
     winjob = _WinJob() if os.name == "nt" else None
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 cwd=workdir, creationflags=suspended)
     except OSError as e:
-        with open(out_path, "ab") as f:
-            f.write(f"could not start: {type(e).__name__}\n".encode())
-        _write_exit(exit_path, 127)
+        _start_failed(out_path, outcome, type(e).__name__)
         return 0
     job_ok = False
     if winjob is not None:
-        job_ok = winjob.adopt(proc)
-        winjob.resume(proc)                                         # never leave it suspended, whatever the result
+        try:
+            job_ok = winjob.adopt(proc)
+            resumed = winjob.resume(proc)
+        except Exception:
+            resumed = False
+        if not resumed:                                             # never leave a suspended process behind
+            proc.kill()
+            proc.wait()
+            _start_failed(out_path, outcome, "the process could not be resumed")
+            return 0
         if not job_ok:
             with open(out_path, "ab") as f:
-                f.write(b"[supervisor: the command could not be put into a job object; its children may outlive the time limit]\n")
-
-    lock = threading.Lock()
-    state = {"over": False}
+                f.write(b"[supervisor: the command could not be put into a job object; at the time limit its tree is stopped "
+                        b"with taskkill, which cannot reach a child whose parent has already ended]\n")
 
     def stop_tree() -> None:
         if winjob is not None:
-            if not winjob.kill():                                   # no job object: ask Windows for the tree
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20)
-            proc.kill()
+            try:
+                # an empty job object "terminates" successfully, so whether the command is in it has to be asked first
+                if not (job_ok and winjob.kill()):
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20)
+            finally:
+                proc.kill()
         elif os.getpgrp() == os.getpid():                           # the host made this supervisor a session leader
             os.killpg(os.getpgrp(), signal.SIGKILL)                 # the command, its children and this process
         else:
             proc.kill()
 
     def on_limit() -> None:
-        with lock:
-            if state["over"]:
-                return
-            state["over"] = True
-            with open(marker, "w") as f:            # first the evidence, then the stop
-                f.write("limit")
-            _write_exit(exit_path, TIMED_OUT)
-        stop_tree()
+        if outcome.time_out():
+            stop_tree()
 
     timer = None
     if limit > 0:
@@ -129,10 +165,7 @@ def main(argv) -> int:
     code = proc.wait()
     if timer is not None:
         timer.cancel()
-    with lock:
-        if not state["over"]:
-            state["over"] = True
-            _write_exit(exit_path, code)
+    outcome.finish(code)
     return 0
 
 

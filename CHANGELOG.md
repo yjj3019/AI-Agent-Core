@@ -12,10 +12,16 @@
   suspended, put into the supervisor's job object and resumed. A grandchild cannot be started before the job object
   knows its parent. If the command cannot be put into a job object (for example a job object that forbids nesting), the
   supervisor says so in the job output and falls back to `taskkill /T`, which can miss a child whose parent already ended.
+  A process that cannot be resumed is killed, never left suspended: a command is recorded as not started (exit 127), and
+  a supervisor that cannot be resumed makes `start` raise `RuntimeError`.
+- When the time limit and the command's own end come together, whichever is recorded first stays. A command that ends in
+  the same instant as the limit, before its exit code is written, is recorded as timed out.
 - Work folder: every job runs in its own folder made with `tempfile.mkdtemp` (`JobManager(workdir_root=...)` chooses
   where), outside the state folder. When the job ends an empty folder is removed; a folder with files is kept and the
   record shows `leftover` (path, file count); `JobManager.clean_workdir(job_id)` removes it on request. Nothing is
   removed silently. Before, jobs ran inside the state folder (`jobs/`), next to their own `.json`, `.exit` and `.out`.
+  Limit: an empty folder that something still holds when the job ends is recorded as `busy`; it is not tried again and
+  `clean_workdir` does not remove it.
 - A path-shaped argument (or the value of `--x=value`) that points into the jobs folder is refused when the job is
   started: absolute, relative with `..`, through a link, and with another letter case on Windows. This is a check on
   arguments, not a sandbox: an allowed program that builds a path itself is not stopped by it.

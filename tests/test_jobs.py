@@ -1,4 +1,5 @@
 """Background jobs (lacore.jobs): real short processes, a restarted manager, and a waiting task woken by a job."""
+import importlib.util
 import os
 import pathlib
 import subprocess
@@ -12,7 +13,7 @@ from unittest import mock
 
 from lacore import PolicyGate, ToolRegistry
 from lacore.commands import CommandPolicy, CommandRule
-from lacore.jobs import JobManager, job_tools, process_identity
+from lacore.jobs import RUNNER, JobManager, job_tools, process_identity
 from test_taskbot import Base, Model, dm, reply, verdict          # helpers only; Base has no tests of its own
 
 PY = sys.executable
@@ -502,6 +503,136 @@ class Hardening(unittest.TestCase):
         self.assertEqual(second["status"], "lost")
         self.assertNotIn("workdir_state", first)
         wait_for(lambda: sleeper.poll() is not None, 20)
+
+
+def load_runner():
+    """The supervisor as a module, to call its pieces directly (it is normally only started as a script)."""
+    spec = importlib.util.spec_from_file_location("lacore_jobrunner_under_test", str(RUNNER))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DeadlineAgainstNormalEnd(unittest.TestCase):
+    """The limit and the command's own end can come together: whichever is recorded first must stay."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="lacore-race-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.jm = JobManager(self.d, CommandPolicy([]))
+        self.jm.dir.mkdir(parents=True)
+        self.jid = "cccccccccccc"
+        self.outcome = load_runner()._Outcome(str(self.jm._path(self.jid, ".exit")))
+
+    def as_the_host_sees_it(self):
+        self.jm._save({"id": self.jid, "task_key": "", "argv": ["x"], "readonly": True, "pid": os.getpid(),
+                       "identity": process_identity(os.getpid()), "started": time.time(), "status": "running",
+                       "exit_code": None, "ended": None, "reason": "", "seen": False})
+        return self.jm.status(self.jid)
+
+    def test_the_limit_changes_nothing_after_the_command_has_ended(self):
+        self.assertTrue(self.outcome.finish(0))
+        self.assertFalse(self.outcome.time_out())
+        self.assertFalse(self.jm._path(self.jid, ".timeout").exists())
+        self.assertEqual(self.jm._path(self.jid, ".exit").read_text(), "0")
+        rec = self.as_the_host_sees_it()
+        self.assertEqual((rec["status"], rec["exit_code"]), ("done", 0))
+
+    def test_the_commands_end_changes_nothing_after_the_limit(self):
+        self.assertTrue(self.outcome.time_out())
+        self.assertFalse(self.outcome.finish(0))
+        self.assertTrue(self.jm._path(self.jid, ".timeout").exists())
+        self.assertEqual(self.jm._path(self.jid, ".exit").read_text(), "124")
+        rec = self.as_the_host_sees_it()
+        self.assertEqual((rec["status"], rec["exit_code"]), ("failed", None))
+        self.assertIn("lifetime", rec["reason"])
+
+
+@unittest.skipUnless(os.name == "nt", "job objects and suspended processes are Windows only")
+class WindowsStartFailures(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="lacore-winfail-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.out = os.path.join(self.d, "job.out")
+        self.exit = os.path.join(self.d, "job.exit")
+        self.pidfile = os.path.join(self.d, "pid.txt")
+
+    def script(self, name, body):
+        path = os.path.join(self.d, name)
+        with open(path, "w") as f:
+            f.write(body)
+        return path
+
+    def supervise(self, sabotage, limit, command):
+        """Run the real supervisor with one Windows call made to fail."""
+        driver = self.script("driver.py", "import importlib.util, sys\n"
+                             f"spec = importlib.util.spec_from_file_location('jr', {str(RUNNER)!r})\n"
+                             "jr = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(jr)\n"
+                             + sabotage + "sys.exit(jr.main(sys.argv[1:]))\n")
+        sup = subprocess.Popen([PY, driver, self.out, self.exit, "100000", str(limit), self.d, *command])
+        self.addCleanup(sup.kill)
+        return sup
+
+    def kill_later(self, pid):
+        self.addCleanup(subprocess.run, ["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+
+    def test_a_failed_job_object_assignment_still_stops_the_grandchild(self):
+        tree = self.script("tree.py", "import subprocess, sys, time\n"
+                           "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                           f"open({self.pidfile!r}, 'w').write(str(p.pid))\ntime.sleep(120)\n")
+        sup = self.supervise("jr._WinJob.adopt = lambda self, proc: False\n", 5, [PY, tree])     # the job stays empty
+        grandchild = int(wait_for(lambda: os.path.exists(self.pidfile) and pathlib.Path(self.pidfile).read_text().strip()
+                                  or None))
+        self.kill_later(grandchild)
+        wait_for(lambda: os.path.exists(self.exit), 30)
+        wait_for(lambda: process_identity(grandchild) is None, 20)
+        sup.wait(timeout=30)
+        self.assertIn("could not be put into a job object", pathlib.Path(self.out).read_text())
+
+    def test_a_command_that_cannot_be_resumed_is_killed_and_reported_as_not_started(self):
+        sabotage = ("import types\nreal_init = jr._WinJob.__init__\n"
+                    "def init(self):\n    real_init(self)\n"
+                    "    self.nt = types.SimpleNamespace(NtResumeProcess=lambda handle: -1073741790)\n"
+                    "jr._WinJob.__init__ = init\n"
+                    "real = jr.subprocess.Popen\n"
+                    "class Spy(real):\n    def __init__(self, *a, **k):\n        super().__init__(*a, **k)\n"
+                    f"        open({self.pidfile!r}, 'w').write(str(self.pid))\n"
+                    "jr.subprocess.Popen = Spy\n")
+        sup = self.supervise(sabotage, 8, [PY, "-c", "print('ran')"])
+        sup.wait(timeout=60)
+        pid = int(pathlib.Path(self.pidfile).read_text())
+        self.kill_later(pid)
+        self.assertEqual(pathlib.Path(self.exit).read_text(), "127")
+        self.assertIn("could not start: the process could not be resumed", pathlib.Path(self.out).read_text())
+        self.assertIsNone(process_identity(pid), "the suspended process was left behind")
+
+    def test_a_supervisor_that_cannot_be_resumed_is_killed_and_the_start_fails(self):
+        import ctypes
+        import types
+        real_dll, real_popen, started = ctypes.WinDLL, subprocess.Popen, []
+
+        class Spy(real_popen):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                if "_jobrunner" in str(a[0]):
+                    started.append(self)
+
+        def dll(name, *a, **k):
+            if name != "ntdll":
+                return real_dll(name, *a, **k)
+            return types.SimpleNamespace(NtResumeProcess=lambda handle: -1073741790)
+
+        root = os.path.join(self.d, "work")
+        os.mkdir(root)
+        jm = JobManager(self.d, CommandPolicy([CommandRule(PY, lambda a: True, readonly=False)]), workdir_root=root)
+        self.addCleanup(lambda: [p.kill() for p in started])               # even when an assertion below fails
+        with mock.patch.object(ctypes, "WinDLL", dll), mock.patch("lacore.jobs.subprocess.Popen", Spy):
+            with self.assertRaises(RuntimeError):
+                jm.start([PY, "-c", "pass"])
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].poll(), "the suspended supervisor was left behind")
+        self.assertEqual(os.listdir(root), [])
+        self.assertEqual(list(jm.dir.iterdir()), [])
 
 
 def jobs_describe(rec):
