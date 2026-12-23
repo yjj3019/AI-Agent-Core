@@ -48,6 +48,7 @@
  "lacore.ground._PRODUCT_VER": "(?:OpenShift Container Platform|OpenShift|OCP|RHEL|Red Hat Enterprise Linux|Kubernetes|etcd|kubelet|버전|version|v)",
  "lacore.jobs.CANCEL_TEXT": "Stop a running background job and everything it started. A person approves it.",
  "lacore.jobs.CANCEL_UNSURE": "cancel requested; it is NOT confirmed that it was stopped: it, or something it started, may still be running",
+ "lacore.jobs.OUTPUT_PARTIAL": "some of its output could not be saved and is missing",
  "lacore.jobs.OUTPUT_TEXT": "Read the last lines of a background job's output.",
  "lacore.jobs.START_READ_TEXT": "Start a read-only command in the background (a long scan or listing) and return at once with a job id.",
  "lacore.jobs.START_TEXT": "Start a command in the background that may change something (restart, install, long job) and return at once with a job id. A person approves each start.",

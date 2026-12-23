@@ -691,6 +691,257 @@ class CancelSaysOnlyWhatHappened(unittest.TestCase):
         self.assertEqual((rec["status"], rec["reason"]), ("failed", "stopped: the lifetime limit was reached"))
 
 
+    def test_the_request_is_on_record_before_the_stop_is_tried(self):
+        self.begin()
+        real, seen = JobManager._kill, []
+        with mock.patch.object(JobManager, "_kill", lambda jm, rec: seen.append(jm._load(rec["id"])) or real(jm, rec)):
+            self.assertTrue(self.jm.cancel(self.jid))
+        self.assertEqual(seen[0]["status"], "running")
+        self.assertTrue(seen[0]["cancel_requested"])
+        self.assertEqual(self.jm.status(self.jid)["status"], "cancelled")
+
+    def test_a_host_that_dies_during_the_stop_leaves_the_request_on_record(self):
+        class HostDied(BaseException):
+            pass
+        for killed_first in (False, True):
+            with self.subTest(killed_first=killed_first):
+                if os.path.exists(self.pidfile):
+                    os.unlink(self.pidfile)
+                ids, real = self.begin(), JobManager._kill
+
+                def dies(jm, rec):
+                    if killed_first:
+                        real(jm, rec)
+                    raise HostDied
+                with mock.patch.object(JobManager, "_kill", dies), self.assertRaises(HostDied):
+                    self.jm.cancel(self.jid)
+                after = JobManager(self.d, self.jm.policy, workdir_root=self.d)      # the restarted host
+                if not killed_first:
+                    rec = after.status(self.jid)
+                    self.assertEqual(rec["status"], "running")
+                    self.assertTrue(rec["cancel_requested"])
+                    self.assertIn("cancel requested", jobs_describe(rec))
+                    real(self.jm, rec)
+                self.assertTrue(H.all_gone(ids))
+                rec = after.status(self.jid)
+                self.assertNotIn(rec["status"], ("running", "cancelled"))
+                self.assertIn("cancel requested", rec["reason"])
+
+    def test_a_request_that_cannot_be_saved_does_not_hold_up_the_stop(self):
+        ids, real, calls = self.begin(), JobManager._save, []
+
+        def save(jm, rec):
+            calls.append(rec["status"])
+            if len(calls) == 1:
+                raise OSError(28, "No space left on device")
+            real(jm, rec)
+        with mock.patch.object(JobManager, "_save", save):
+            self.assertTrue(self.jm.cancel(self.jid))
+        self.assertEqual(calls[0], "running")
+        self.assertTrue(H.all_gone(ids))
+
+    def test_a_job_that_ended_by_itself_after_the_request_says_both(self):
+        for code, status in ((0, "done"), (1, "failed")):
+            jid = f"eeeeeeeeeee{code}"
+            self.jm.dir.mkdir(parents=True, exist_ok=True)
+            self.jm._path(jid, ".exit").write_text(str(code))
+            self.jm._save({"id": jid, "task_key": "", "argv": ["x"], "readonly": True, "pid": 1, "identity": "x", "started": time.time(),
+                           "status": "running", "exit_code": None, "ended": None, "reason": "", "seen": False, "cancel_requested": 1.0})
+            rec = self.jm.status(jid)
+            self.assertEqual((rec["status"], rec["exit_code"], rec["reason"]), (status, code, "cancel requested"))
+
+
+class OutputThatCannotBeSaved(unittest.TestCase):
+    """The output file is the least important of what the supervisor does: whatever goes wrong with it, the command is
+    still read, limited and its end recorded."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="lacore-out-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.out, self.exit, self.pidfile = (os.path.join(self.d, n) for n in ("job.out", "job.exit", "pids"))
+        self.tree = os.path.join(self.d, "tree.py")
+        with open(self.tree, "w") as f:
+            f.write(H.TREE)
+
+    def supervise(self, limit, *command, sabotage=""):
+        driver = os.path.join(self.d, "driver.py")
+        with open(driver, "w") as f:
+            f.write(f"import importlib.util, sys\nspec = importlib.util.spec_from_file_location('jr', {str(RUNNER)!r})\n"
+                    "jr = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(jr)\n" + sabotage
+                    + "sys.exit(jr.main(sys.argv[1:]))\n")
+        sup = subprocess.Popen([PY, driver, self.out, self.exit, "100000", str(limit), self.d, *command],
+                               stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
+        self.addCleanup(sup.wait, 30)
+        self.addCleanup(sup.kill)
+        return sup
+
+    def spoil(self, how):
+        os.symlink("/dev/full", self.out) if how == "full" else os.mkdir(self.out)
+
+    WAYS = ("folder", "full") if os.path.exists("/dev/full") else ("folder",)       # opening fails; writing fails
+
+    def again(self):
+        for name in os.listdir(self.d):
+            path = os.path.join(self.d, name)
+            if path != self.tree:
+                os.rmdir(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
+
+    def test_the_limit_still_stops_the_tree_and_is_recorded(self):
+        for how in self.WAYS:
+            with self.subTest(how=how):
+                self.again()
+                self.spoil(how)
+                sup = self.supervise(5, PY, self.tree, self.pidfile, "talk")            # it writes all the time
+                ids = H.pids(self.pidfile)
+                self.addCleanup(H.end, H.marks(ids))
+                self.assertIsNone(sup.poll(), "the supervisor ended before the command")
+                self.assertTrue(H.all_gone(ids, 25), "the job ran on past its limit")
+                sup.wait(30)
+                self.assertEqual(pathlib.Path(self.exit).read_text(), "124")
+                self.assertTrue(os.path.exists(os.path.join(self.d, "job.timeout")))
+                self.assertTrue(os.path.exists(os.path.join(self.d, "job.partial")))
+
+    def test_the_command_is_not_blocked_and_its_exit_code_is_kept(self):
+        for how in self.WAYS:
+            with self.subTest(how=how):
+                self.again()
+                self.spoil(how)
+                self.supervise(20, PY, "-c", "import sys\nfor i in range(300): print('x' * 1000)\nsys.exit(3)").wait(30)
+                self.assertEqual(pathlib.Path(self.exit).read_text(), "3")
+                self.assertTrue(os.path.exists(os.path.join(self.d, "job.partial")))
+
+    def test_a_command_that_cannot_start_is_recorded_without_the_file(self):
+        self.spoil("folder")
+        self.supervise(20, os.path.join(self.d, "no-such-program")).wait(30)
+        self.assertEqual(pathlib.Path(self.exit).read_text(), "127")
+
+    def test_an_exit_code_that_cannot_be_recorded_is_not_an_unexpected_error(self):
+        os.mkdir(self.exit + ".tmp")
+        self.assertEqual(self.supervise(20, PY, "-c", "print('hi')").wait(30), 0)
+        self.assertFalse(os.path.exists(self.exit))
+        self.assertEqual(pathlib.Path(self.out).read_text().strip(), "hi")
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows only")
+    def test_the_note_about_the_job_object_does_not_stand_in_the_way_of_the_limit(self):
+        self.spoil("folder")
+        self.supervise(5, PY, self.tree, self.pidfile, sabotage="jr._WinJob.adopt = lambda self, proc: False\n")
+        ids = H.pids(self.pidfile)
+        self.addCleanup(H.end, H.marks(ids))
+        self.assertTrue(H.all_gone(ids, 25))
+
+    def test_an_error_nobody_expected_stops_the_tree_before_the_supervisor_ends(self):
+        wait = f"import os, time\ndef boom(*a):\n    while not os.path.exists({self.pidfile!r}): time.sleep(0.05)\n    raise RuntimeError\n"
+        sup = self.supervise(0, PY, self.tree, self.pidfile, "talk", sabotage=wait + "jr._Output.add = boom\n")
+        ids = H.pids(self.pidfile)
+        self.addCleanup(H.end, H.marks(ids))
+        self.assertTrue(H.all_gone(ids, 20), "the command runs on with nobody to limit it")
+        self.assertNotEqual(sup.wait(30), 0)
+        self.assertFalse(os.path.exists(self.exit))                         # no made-up exit code
+
+    # -- the file by itself --------------------------------------------------------------------------------------
+    def output(self, cap=100):
+        self.jr = load_runner()
+        return self.jr._Output(self.out, cap)
+
+    def partial(self):
+        return os.path.exists(os.path.join(self.d, "job.partial"))
+
+    def opening(self, fails):
+        """The runner's `open`, failing when `fails(mode)` says so."""
+        def fake(path, mode="r", **kw):
+            if fails(mode):
+                raise PermissionError(13, "held by a reader")
+            return open(path, mode, **kw)
+        return mock.patch.object(self.jr, "open", fake, create=True)
+
+    def test_saving_goes_on_when_it_works_again(self):
+        o = self.output()
+        o.add(b"one ")
+        o.close()
+        with self.opening(lambda mode: mode == "ab"):
+            o.add(b"two ")
+        o.add(b"three")
+        o.close()
+        self.assertEqual(pathlib.Path(self.out).read_bytes(), b"one three")
+        self.assertTrue(self.partial())
+
+    def test_trimming_keeps_the_newest_and_is_not_called_a_loss(self):
+        o = self.output()
+        for i in range(60):
+            o.add(b"%04d" % i)
+        o.close()
+        data = pathlib.Path(self.out).read_bytes()
+        self.assertLessEqual(len(data), 100)
+        self.assertTrue(data.endswith(b"0059"))
+        self.assertFalse(self.partial())
+
+    def test_a_file_that_cannot_be_trimmed_does_not_grow_without_end(self):
+        for mode in ("rb", "wb"):
+            with self.subTest(mode=mode):
+                self.again()
+                o = self.output()
+                with self.opening(lambda m: m == mode):
+                    for _ in range(100):
+                        o.add(b"0123456789")
+                    self.assertLessEqual(os.path.getsize(self.out), 220)
+                    self.assertTrue(self.partial())
+                o.add(b"lost")                                              # trims again, now that it can
+                o.add(b"END")
+                o.close()
+                self.assertLessEqual(os.path.getsize(self.out), 100)
+                self.assertTrue(pathlib.Path(self.out).read_bytes().endswith(b"END"))
+
+    def failing(self, name):
+        class Bad:
+            got = b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.close()
+
+            def write(self, data):
+                if name == "write":
+                    raise OSError(28, "No space left on device")
+                self.got += bytes(data[:3])                                 # a short write is not a failure
+                return min(3, len(data))
+
+            def close(self):
+                if name == "close":
+                    raise OSError(5, "late error")
+        return Bad()
+
+    def test_a_failure_while_trimming_or_closing_is_only_a_loss(self):
+        o = self.output()
+        o.add(b"x" * 90)
+        with mock.patch.object(self.jr, "open", lambda p, m="r", **kw: self.failing("write") if m == "wb" else open(p, m, **kw), create=True):
+            o.add(b"y" * 90)
+        self.assertTrue(self.partial())
+        self.again()
+        o = self.output()
+        o.f = self.failing("close")
+        o.add(b"abcdefgh")
+        self.assertEqual(o.f.got, b"abcdefgh")
+        self.assertFalse(self.partial())
+        o.close()
+        self.assertTrue(self.partial())
+
+    def test_the_host_says_that_output_is_missing(self):
+        jm = JobManager(self.d, CommandPolicy([]))
+        jm.dir.mkdir()
+        jid = "ffffffffffff"
+        for suffix, text in ((".exit", "0"), (".partial", ""), (".out", "the rest\n")):
+            jm._path(jid, suffix).write_text(text)
+        jm._save({"id": jid, "task_key": "", "argv": ["x"], "readonly": True, "pid": 1, "identity": "x", "started": time.time(),
+                  "status": "running", "exit_code": None, "ended": None, "reason": "", "seen": False})
+        rec = jm.status(jid)
+        self.assertEqual((rec["status"], rec["exit_code"]), ("done", 0))
+        self.assertIn("could not be saved", jobs_describe(rec))
+        self.assertIn("could not be saved", jm.output(jid))
+        self.assertIn("the rest", jm.output(jid))
+
+
 @unittest.skipUnless(os.name == "nt", "job objects and suspended processes are Windows only")
 class WindowsStartFailures(unittest.TestCase):
     def setUp(self):

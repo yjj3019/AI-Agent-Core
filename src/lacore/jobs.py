@@ -14,6 +14,11 @@ A job is never started a second time by this module, whatever state a restart fi
 Stopping: a job is recorded as cancelled only when its supervisor is seen to be gone. If it is still there the job stays
 `running` (that is what it is), the reason says the stop is not confirmed, its time limit still applies and the cancel
 can be asked for again. If the supervisor is gone but stopping what it started reported an error, the job is `lost`.
+The request itself is saved before the stop is tried (`cancel_requested`, the time of the request; the status stays
+`running`), so it is still known when the host dies half-way; a job that then ends in another way says so in its reason.
+
+Output that could not be saved (a full disk) is dropped: the command, its time limit and its exit code are not affected,
+and the reason and `output` say that something is missing.
 
 Time limit: `lifetime` (seconds, default 24 h) is a constructor argument of `JobManager`; no settings file changes it.
 The supervisor enforces it itself, from the moment it starts, whether or not anyone asks about the job. (A rule's
@@ -56,6 +61,7 @@ RUNNER = Path(__file__).resolve().with_name("_jobrunner.py")     # a Path, not a
 OUTPUT_CHARS = 6000
 FINISHED = ("done", "failed", "cancelled", "lost")
 CANCEL_UNSURE = f"cancel requested; {TREE_UNSURE}"
+OUTPUT_PARTIAL = "some of its output could not be saved and is missing"
 START_TEXT = ("Start a command in the background that may change something (restart, install, long job) and return at "
               "once with a job id. A person approves each start.")
 START_READ_TEXT = "Start a read-only command in the background (a long scan or listing) and return at once with a job id."
@@ -151,7 +157,9 @@ class JobManager:
             return None
 
     def _finish(self, rec: dict, status: str, exit_code: int | None, reason: str = "") -> None:
-        rec.update(status=status, exit_code=exit_code, ended=self.clock(), reason=reason)
+        asked = "cancel requested" if rec.get("cancel_requested") and status != "cancelled" else ""     # it ended after that, or by it
+        partial = OUTPUT_PARTIAL if self._path(rec["id"], ".partial").exists() else ""
+        rec.update(status=status, exit_code=exit_code, ended=self.clock(), reason="; ".join(x for x in (asked, reason, partial) if x))
         self._save(rec)
 
     def _finish_with_code(self, rec: dict, code: int) -> None:
@@ -176,8 +184,7 @@ class JobManager:
             if code is not None:
                 self._finish_with_code(rec, code)
             else:
-                asked = "cancel requested; " if rec.get("reason") == CANCEL_UNSURE else ""    # it ended after that, or by it
-                self._finish(rec, "lost", None, asked + "the process is gone and left no exit code")
+                self._finish(rec, "lost", None, "the process is gone and left no exit code")
         elif self.clock() - float(rec["started"]) > self.lifetime:
             how, gone = self._stop(rec)
             if gone:
@@ -386,6 +393,8 @@ class JobManager:
         text = "\n".join(data.splitlines()[-max(1, int(tail_lines)):])
         if len(text) > OUTPUT_CHARS:
             text = "[... cut ...]\n" + text[-OUTPUT_CHARS:]
+        if self._path(job_id, ".partial").exists():
+            text = f"[{OUTPUT_PARTIAL}]\n{text}"
         return redact(text)
 
     def cancel(self, job_id: str, task_key: str | None = None) -> bool:
@@ -395,13 +404,16 @@ class JobManager:
             rec = self.status(job_id, task_key)
             if rec is None or rec["status"] != "running":
                 return False
+            rec["cancel_requested"], rec["reason"] = self.clock(), "cancel requested"
+            with contextlib.suppress(OSError):                      # a full disk must not stand in the way of the stop
+                self._save(rec)
             how, gone = self._stop(rec)
             if not gone:
                 rec["reason"] = CANCEL_UNSURE
                 self._save(rec)
                 return False
             if how == TREE_UNSURE:
-                self._finish(rec, "lost", None, CANCEL_UNSURE)
+                self._finish(rec, "lost", None, TREE_UNSURE)
             else:                                                   # a late exit file changes nothing: the record is final
                 self._finish(rec, "cancelled", None, "cancelled on request" + (f"; {how}" if how == TREE_REACHED else ""))
             self._release(job_id)
@@ -460,7 +472,7 @@ def job_tools(jobs: JobManager, task_key: str = "") -> list[ToolSpec]:
         rec = jobs.status(job_id, task_key)
         if stopped:
             return f"job {job_id} stopped" + (f" ({TREE_REACHED})" if TREE_REACHED in rec["reason"] else "")
-        if rec and rec["reason"] == CANCEL_UNSURE:                  # an error, but one after which asking again is right
+        if rec and rec["reason"].startswith(CANCEL_UNSURE):                  # an error, but one after which asking again is right
             raise RuntimeError(f"job {job_id}: {CANCEL_UNSURE}; its status is {rec['status']!r}")
         return f"no running job {job_id} in this task"
     pol = jobs.policy
