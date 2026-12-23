@@ -27,7 +27,7 @@ import re
 import threading
 import time
 import urllib.parse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from typing import Callable
 
 from . import netsafe, pii, textsafe
@@ -45,6 +45,8 @@ _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'`]+")
 _BARE_URL = re.compile(r"(?<![\w@/.:%-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{2,5})?/[^\s<>\"'`]*)", re.I)
 _FILE_EXT = frozenset("conf cfg ini yaml yml json xml txt log md rst py sh js ts c h so a o ko rpm deb service socket timer target "
                       "mount d repo pem crt key csv html htm css".split())
+# an address with something of the sentence stuck to it: a Korean particle ("/page를"), a remark ("/page(official)"), CJK punctuation
+_GLUED = re.compile(r"(?<=[A-Za-z0-9])[\uac00-\ud7a3(\u3001\u3002\uff0c].*$", re.S)
 _TRACKING = re.compile(r"^(utm_.*|fbclid|gclid|dclid|msclkid|yclid|igshid|mc_cid|mc_eid|_ga|_gl|ref_src)$", re.I)
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 MIN_TERM = 3                       # a one- or two-letter term would blank out every query
@@ -201,12 +203,14 @@ def _same_page_key(url: str) -> str:
 
 
 class _Session:
-    __slots__ = ("seen", "receipts", "searches", "fetches")
+    __slots__ = ("seen", "receipts", "searches", "fetches", "calls", "made")
 
     def __init__(self):
         self.seen: "OrderedDict[str, None]" = OrderedDict()
         self.receipts: "OrderedDict[str, dict]" = OrderedDict()      # metadata only, never page text
         self.searches = self.fetches = 0
+        self.calls: deque = deque(maxlen=1000)                       # one entry per call, for `scope`: numbers and page keys only
+        self.made = 0
 
 
 class WebTools:
@@ -270,17 +274,53 @@ class WebTools:
             if k not in got or (r["state"] == "fetched" and got[k]["state"] != "fetched"):
                 got[k] = r
         out: dict = {"fetched": [], "search_only": [], "failed": [], "mentioned": [], "missing": []}
+        done: set = set()
         for url, full in _addresses(answer):
             key = _same_page_key(full)
             r = got.get(key)
-            out[r["state"] if r else "mentioned" if key in mentioned else "missing"].append(url)
+            if r is None and key not in mentioned and (bare := _unglued(full)):      # only when that finds a known address
+                k = _same_page_key(bare)
+                if k in got or k in mentioned:
+                    r, key, url = got.get(k), k, _unglued(url)
+            if key not in done:                                         # one page, however often and however it is written
+                done.add(key)
+                out[r["state"] if r else "mentioned" if key in mentioned else "missing"].append(url)
         return out
+
+    # -- scope: what was looked at for one answer -----------------------------------------------------------
+    def mark(self, session: str = "default") -> int:
+        """Where the session's calls stand now. Taken when a question arrives and handed to `scope` for its answer."""
+        with self._lock:
+            st = self._sessions.get(str(session))
+            return st.made if st else 0
+
+    def scope(self, session: str = "default", since: int = 0) -> dict:
+        """What the calls after `since` did: searches (sent to the web), searches_failed (of those), results and opened
+        (different pages), failed (pages that could not be read) and not_sent (calls refused before anything left)."""
+        with self._lock:
+            st = self._sessions.get(str(session))
+            calls = [dict(c) for c in st.calls if c["n"] >= since] if st else []
+        searches = [c for c in calls if c["tool"] == SEARCH_TOOL and c["state"] != "not_sent"]
+        pages = [c for c in calls if c["tool"] == FETCH_TOOL and c["state"] != "not_sent"]
+        opened = {k for c in pages if c["state"] == "ok" for k in c["pages"]}
+        return {"searches": len(searches), "searches_failed": sum(c["state"] == "failed" for c in searches),
+                "results": len({k for c in searches for k in c["pages"]}), "opened": len(opened),
+                "failed": len({k for c in pages for k in c["pages"]} - opened),
+                "not_sent": sum(c["state"] == "not_sent" for c in calls)}
+
+    def _call(self, tool: str) -> dict:
+        st = self._state()
+        with self._lock:
+            call = {"n": st.made, "tool": tool, "state": "not_sent", "pages": ()}      # until something really leaves
+            st.made += 1
+            st.calls.append(call)
+        return call
 
     # -- web_search ----------------------------------------------------------------------------------------
     def web_search(self, query: str) -> str:
         if self.kb is None:
             raise RuntimeError("web search needs KB Finder, which is not set up")
-        st = self._state()
+        st, call = self._state(), self._call(SEARCH_TOOL)
         if st.searches >= self.max_searches:
             raise RuntimeError(CALL_LIMIT.format(n=self.max_searches, what="search"))
         masked, counts = self.masker.mask(query)
@@ -300,9 +340,12 @@ class WebTools:
         if again:
             self._report("web_search", again)
             raise RuntimeError(PREPARED_DIRTY.format(kinds=_kinds(again)))
+        call["state"] = "failed"                                        # unless an answer comes back
         r = self.kb.web_search(q, confirmed=prepared)
         if r.get("status") == "review_required":
+            call["state"] = "not_sent"
             return _fence("not sent: KB Finder changed the public query after it was checked; try again with a shorter query")
+        call["state"] = "ok"
         rows = []
         for s in r.get("sources") or []:
             if not isinstance(s, dict):
@@ -314,6 +357,7 @@ class WebTools:
                     while len(st.seen) > 500:
                         st.seen.popitem(last=False)
                 self._receipt(st, url, "search_only")
+                call["pages"] += (_same_page_key(url),)
             rows.append(f"- {s.get('title', '')} | {url} | "
                         f"{'excerpt checked' if s.get('verified_excerpt') else 'search snippet only'}\n  {str(s.get('excerpt') or '')[:400]}")
         return _fence(f"status {r.get('status')}; sent: {r.get('public_query') or prepared}\n" + "\n".join(rows) +
@@ -325,6 +369,7 @@ class WebTools:
         return any(host == d or host.endswith("." + d) for d in (str(x).strip().lower() for x in self.allow_domains()) if d)
 
     def web_fetch(self, url: str) -> str:
+        call = self._call(FETCH_TOOL)
         why = netsafe.url_problem(url)
         if why:
             raise RuntimeError(f"nothing was fetched: {why}")
@@ -344,6 +389,7 @@ class WebTools:
         if st.fetches >= self.max_fetches:
             raise RuntimeError(CALL_LIMIT.format(n=self.max_fetches, what="fetch"))
         st.fetches += 1
+        call["state"], call["pages"] = "failed", (_same_page_key(url),)       # unless text comes back
         try:
             page = netsafe.fetch(url, max_bytes=self.max_bytes, timeout=self.timeout, _resolve=self._resolve)
         except netsafe.FetchError as e:
@@ -358,6 +404,7 @@ class WebTools:
             return f"{PAGE_FENCE}\n" + NOT_TEXT.format(kind=page.content_type or "unknown")
         title, text = page_text(page.body.decode(page.charset or "utf-8", "replace"), page.content_type)
         text = redact(textsafe.strip(text))
+        call["state"] = "ok"
         cut = len(text) > self.max_chars
         shown = text[:self.max_chars]
         self._receipt(st, url, "fetched", http=page.status, chars=len(shown), truncated=bool(cut or page.truncated),
@@ -385,16 +432,22 @@ class WebTools:
         return out
 
 
+def _unglued(url: str) -> str:
+    """The address without what a sentence stuck to its end, or "" when nothing is."""
+    short = _GLUED.sub("", url)
+    return short if short != url else ""
+
+
 def _addresses(text: str) -> list:
     """(as written, with a scheme) for each web address in a text: `https://...` ones and scheme-less `host.tld/path` ones.
     Anything netsafe cannot make sense of as an address (for example a single-label host) is not a web source and is left out."""
-    found = list(_URL_IN_TEXT.findall(text or ""))
+    found = [part for raw in _URL_IN_TEXT.findall(text or "") for part in raw.split("](")]       # [address](address) is two
     rest = _URL_IN_TEXT.sub(" ", text or "")
     found += [m.group(1) for m in _BARE_URL.finditer(rest)
               if m.group(1).split("/", 1)[0].rsplit(".", 1)[-1].lower() not in _FILE_EXT]
     out = []
     for raw in dict.fromkeys(found):
-        url = raw.rstrip(".,;:!?)]}>'\"")
+        url = raw.rstrip(".,;:!?)]}>'\"*")
         full = url if "://" in url else "https://" + url
         if netsafe.url_problem(full) is None:
             out.append((url, full))
@@ -430,7 +483,7 @@ def seen_in_messages(messages) -> frozenset:
             texts += [body for name, body in _TEXT_RESULT.findall(c) if name not in WEB_TOOLS]
         elif role == "user" and not c.startswith(REVISION_ASK_HEAD):
             texts.append(c)
-    return frozenset(_same_page_key(full) for t in texts for _, full in _addresses(t))
+    return frozenset(_same_page_key(u) for t in texts for _, full in _addresses(t) for u in (full, _unglued(full)) if u)
 
 
 def web_citation_gate(web: WebTools, session: str = "default", mentioned=frozenset()):

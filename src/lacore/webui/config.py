@@ -21,6 +21,23 @@ from ..vectordb import QdrantSearch, VectorDBError, vector_tool
 from ..webtools import WEB_TOOLS, WebTools, seen_in_messages, web_citation_gate
 
 VECTOR_TOOL = "search_vector_db"
+# Shown to the person under an answer; the model never reads these.
+SOURCE_MISSING = "출처를 알 수 없는 주소: 이 대화의 검색·열람 기록에도, 받은 글에도 없습니다. 지어낸 주소일 수 있습니다: "
+SOURCE_MISSING_TEAM = ("출처를 확인하지 못한 주소: 지어낸 것일 수도 있고, 팀의 하위 작업이 다른 도구에서 받은 것일 수도 있습니다"
+                       "(하위 작업의 도구 결과는 여기서 볼 수 없음): ")
+SOURCE_SNIPPET = "검색 결과에서만 본 주소(페이지를 열지 않음): "
+SOURCE_FAILED = "열려고 했지만 읽지 못한 주소: "
+SOURCE_MENTIONED = "사용자나 다른 도구가 준 주소(페이지를 열지 않음): "
+SOURCE_ALL_OPENED = "인용한 주소 {n}개는 모두 이 대화에서 연 페이지입니다. 내용이 답변과 맞는지는 확인하지 않았습니다."
+SCOPE = "이번 답변의 웹 확인 범위: 검색 {searches}회{bad}, 결과 {results}건, 연 페이지 {opened}개, 열지 못한 페이지 {failed}개"
+SCOPE_NONE = "이번 답변에서는 웹 검색도 페이지 열기도 하지 않았습니다."
+
+
+def _shown(urls: list) -> str:
+    """At most five addresses, secrets masked, 120 characters each."""
+    return ", ".join(redact(u)[:120] for u in urls[:5]) + (f" 외 {len(urls) - 5}건" if len(urls) > 5 else "")
+
+
 SECTIONS = ("roles", "models", "embedding", "rerank", "vectordb", "kbfinder", "web")
 KB_TOOLS = ("kb_search", "kb_semantic_search", "kb_read_page", "kb_web_prepare", "kb_web_search")
 KB_WEB_TOOLS = ("kb_web_prepare", "kb_web_search")
@@ -253,6 +270,39 @@ class ConfigMixin:
             return g
         gate.__name__ = "web_citation_gate"
         return gate, tally, web, mentioned
+
+    def web_mark(self, conv: str) -> int:
+        web = getattr(self, "_web", None)
+        return web.mark(conv) if web is not None else 0
+
+    def source_report(self, job, conv: str, answer: str, mentioned, noted: bool = False, team: bool = False):
+        """What to show under an answer about its web sources: {"warn", "lines", "scope", "cited"}, or None when the web tools
+        are off, or when this answer neither used them nor names a web address. No model is asked and nothing is stored.
+        `answer` is the model's own text, before final_text adds its note (whose shortened addresses would be counted as well).
+        `mentioned` is taken before any revision (see citation_check). noted=True: that note already lists the missing ones."""
+        web = getattr(self, "_web", None)
+        reg = job.registry or self.registry
+        if web is None or not self.settings["web"]["enabled"] or not any(reg.get(n) for n in WEB_TOOLS):
+            return None
+        scope, cited = web.scope(conv, job.web_mark), web.cited(answer, conv, mentioned)
+        total = sum(len(v) for v in cited.values())
+        if not total and not any(scope.values()):
+            return None
+        lines = []
+        if cited["missing"] and not noted:
+            lines.append((SOURCE_MISSING_TEAM if team else SOURCE_MISSING) + _shown(cited["missing"]))
+        for kind, text in (("search_only", SOURCE_SNIPPET), ("failed", SOURCE_FAILED), ("mentioned", SOURCE_MENTIONED)):
+            if cited[kind]:
+                lines.append(text + _shown(cited[kind]))
+        if total and total == len(cited["fetched"]):
+            lines.append(SOURCE_ALL_OPENED.format(n=total))
+        if not any(scope.values()):
+            lines.append(SCOPE_NONE)
+        else:
+            lines.append(SCOPE.format(**scope, bad=f"(실패 {scope['searches_failed']}회)" if scope["searches_failed"] else "")
+                         + (f", 보내지 않은 요청 {scope['not_sent']}건" if scope["not_sent"] else ""))
+        return {"warn": bool((cited["missing"] and not noted) or cited["search_only"] or cited["failed"]), "lines": lines,
+                "scope": scope, "cited": {k: len(v) for k, v in cited.items()}}
 
     def webgate_record(self, v, tally: dict) -> None:
         """One line per checked answer, beside the settings file, for the revision rate: when, the final status, how many

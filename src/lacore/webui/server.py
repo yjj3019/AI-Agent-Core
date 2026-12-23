@@ -55,7 +55,7 @@ from ..probe import probe_catalog
 from ..redact import redact
 from ..routing import AdaptiveAgent, AdaptiveResult, assess
 from ..tools import ToolRegistry, ToolSpec
-from ..webtools import CITE_SCREEN, final_text
+from ..webtools import CITE_SCREEN, final_text, seen_in_messages
 from .config import ConfigMixin
 
 MAX_BODY = 45 * 1024 * 1024          # base64 uploads are a third larger than the files
@@ -74,6 +74,8 @@ class Job:
         self.failover_mark = 0                         # model failures after this one belong to this run
         self.question: str | None = None               # set when the person asked for the answer to be checked
         self.registry: ToolRegistry | None = None      # the tools this run saw: a resume must use the same ones
+        self.web_mark = 0                              # web calls of this conversation made before this question
+        self.web_sources: dict | None = None           # what to show about the answer's web sources
         self.lock = threading.Lock()
 
     def emit(self, ev: dict) -> None:
@@ -295,7 +297,7 @@ class App(ConfigMixin):
                       "reasons": ad.reasons if ad else [], "pending": r.pending,
                       "error_reason": r.error_reason.value if r.error_reason else None,
                       "trace": _trace(r.messages, start), "conv": conv,
-                      "failovers": self.failovers_since(job.failover_mark)}
+                      "failovers": self.failovers_since(job.failover_mark), "web_sources": job.web_sources}
         with job.lock:
             job.status = "needs_approval" if r.stop_reason == "needs_approval" else "done"
 
@@ -323,6 +325,7 @@ class App(ConfigMixin):
         start = len(history or [])
         job.registry = self.registry_for(conv)
         job.question = text if body.get("verify") else None
+        job.web_mark = self.web_mark(conv)
         if team:
             self._team(job, text, task, str(body.get("system") or ""), conv)
             job.result["attachment_notes"] = notes
@@ -366,11 +369,16 @@ class App(ConfigMixin):
             stop = "cancelled" if job.cancel.is_set() else "degraded" if mode == "degraded" or not final.strip() else "done"
         messages = history + [{"role": "user", "content": task}, {"role": "assistant", "content": final or "(no answer)"}]
         r = RunResult(final, messages, len(plan), stop, usage)
+        job.web_sources = self.source_report(job, conv, final, seen_in_messages(messages), team=True)
         self._finish_run(job, None, r, conv, len(history))
         job.result.update(verification=None, team={"mode": mode, "plan": plan, "workers": workers, "notes": team_notes})
 
     def _checked(self, job: Job, r, tiers: list, limits, conv: str):
+        if r.stop_reason == "needs_approval":
+            return r, None                                # no answer yet: the resumed run reports on all of it
+        mentioned = seen_in_messages(r.messages)          # before a revision request can repeat an address
         if job.question is None or not r.ok:
+            job.web_sources = self.source_report(job, conv, r.final, mentioned)
             return r, None
         cc = self.citation_check(conv, r)                 # None unless web.enabled and web.citation_gate (default off)
         checker = VerifiedAgent(self.router(), job.registry, self.gate, gates=(promise_gate,) + ((cc[0],) if cc else ()),
@@ -380,11 +388,13 @@ class App(ConfigMixin):
         v = checker.check(job.question, r, session_id=conv, cancel=job.cancel, limits=limits)
         v.result.usage = v.usage
         issues = list(v.issues)
+        own = v.result.final                              # what the model wrote: the note below would be read as more addresses
         if cc:
             _, tally, web, mentioned = cc
             v.result.final = final_text(v, web, conv, mentioned)       # shown text only: the stored turns (r.messages) keep the model's own words
             issues = [CITE_SCREEN if str(i).startswith("[web-citation]") else i for i in issues]    # the addresses are in the note, not here
             self.webgate_record(v, tally)
+        job.web_sources = self.source_report(job, conv, own, mentioned, noted=v.result.final != own)
         return v.result, {"status": v.status, "issues": issues, "revisions": v.revisions, "why": v.why}
 
     def approve(self, job: Job, src: Job, decisions: dict) -> None:
@@ -392,7 +402,7 @@ class App(ConfigMixin):
             raise ValueError("그 작업은 승인을 기다리고 있지 않습니다")
         conv = src.conv or "default"
         start = len(self.convs.get(conv, []))
-        job.registry, job.question = src.registry, src.question
+        job.registry, job.question, job.web_mark = src.registry, src.question, src.web_mark
         agent = self._agent(src.registry)
         r = agent.resume(src.adaptive, decisions, conv, cancel=job.cancel, on_delta=self._stream(job))
         r, verification = self._checked(job, r, src.adaptive.tiers, src.adaptive.limits, conv)
