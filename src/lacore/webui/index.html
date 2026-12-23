@@ -285,6 +285,7 @@ async function runChat(startFn) {
       if ((r.attachment_notes || []).length) box.append(h("div", {class: "banner warn"}, r.attachment_notes.join("\n")));
       if (r.verification) { const v = r.verification; const label = {verified: "검증 통과", revised: "검증 후 수정됨", rejected: "검증 실패 - 아래 문제가 남아 있음", unverified: "검증하지 못함", not_run: "검증 미실행"}[v.status] || v.status;
         box.append(h("div", {class: v.status === "verified" || v.status === "revised" ? "mute" : "banner warn"}, label + (v.why ? " (" + v.why + ")" : "") + (v.issues.length ? ": " + v.issues.join(" / ") : ""))); }
+      if (r.web_sources) box.append(h("div", {class: r.web_sources.warn ? "banner warn" : "mute", "data-web-sources": "1", style: "white-space:pre-wrap;overflow-wrap:anywhere"}, r.web_sources.lines.join("\n")));
       if (r.team) { const t = r.team; if (t.mode === "degraded" || r.stop_reason !== "done") box.append(h("div", {class: "banner warn"}, "팀 실행이 끝까지 되지 않았습니다: " + (t.notes.join(" / ") || r.stop_reason)));
         box.append(h("details", {}, h("summary", {}, `팀 하위 작업 ${t.plan.length}개`), h("div", {class: "mono"}, t.plan.map((p, i) => `${i + 1}. [${t.workers[i] || "-"}] ${p}`).concat(t.notes).join("\n")))); }
       if ((r.failovers || []).length) box.append(h("details", {}, h("summary", {}, `모델 전환 ${r.failovers.length}건`), h("div", {class: "mono"}, r.failovers.map(f => `${f.role} · ${f.model} · ${f.kind === "skipped" ? "건너뜀" : "실패"} (${f.reason}${f.status ? " " + f.status : ""}) → ${f.next || "대안 없음"}\n  ${f.message}`).join("\n"))));

@@ -32,7 +32,8 @@ def web_names(app) -> set:
 class Base(unittest.TestCase):
     def setUp(self):
         self.fake = Fake()
-        self.pages = Server({"/page": (200, {"Content-Type": "text/plain"}, b"crashkernel=auto")})
+        self.pages = Server({"/page": (200, {"Content-Type": "text/plain"}, b"crashkernel=auto"),
+                             "/gone": (404, {"Content-Type": "text/plain"}, b"no")})
         self.ports = mock.patch.object(netsafe, "PORTS", netsafe.PORTS + (self.pages.port,))
         self.ports.start()
         self.env = mock.patch.dict(os.environ, {"LACORE_KBFINDER_TOKEN": TOKEN})

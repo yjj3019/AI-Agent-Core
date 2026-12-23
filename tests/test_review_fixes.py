@@ -83,7 +83,7 @@ class ConsoleVerifierTests(unittest.TestCase):
                 return VerifiedResult(r, "verified", [], 0, {})
         job = Job("chat")
         job.question, job.registry = "q", ToolRegistry()
-        run = type("R", (), {"ok": True, "usage": {}})()
+        run = type("R", (), {"ok": True, "usage": {}, "messages": [], "stop_reason": "done", "final": ""})()
         original, server.VerifiedAgent = server.VerifiedAgent, Spy
         self.addCleanup(setattr, server, "VerifiedAgent", original)
         app._checked(job, run, ["general"], None, "c")
