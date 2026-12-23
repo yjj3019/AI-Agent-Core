@@ -446,7 +446,7 @@ def _unglued(url: str) -> list:
         rest = url[:-n]
         if url[-n:] in _PARTICLES and (rest[-1:].isalnum() or rest.endswith((")", "]", "}", "*"))):
             out.append(rest if rest[-1:].isalnum() else _trimmed(rest))
-    return [u for u in out if netsafe.url_problem(u if "://" in u else "https://" + u) is None]
+    return out
 
 
 def _trimmed(raw: str) -> str:
