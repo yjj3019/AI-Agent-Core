@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from lacore import PolicyGate, ToolRegistry
-from lacore.commands import CommandPolicy, CommandRule, clean_env, command_tools, run_checked
+from lacore.commands import CommandPolicy, CommandRule, OutputLimitError, clean_env, command_tools, run_checked
 
 PY = sys.executable
 PRINT_OK = r"print\('ok'\)"
@@ -204,6 +204,75 @@ class Timeout(unittest.TestCase):
             res = reg.call(reg.get("run_command"), {"argv": [PY, script]}, 1000)
             self.assertFalse(res.ok)
             self.assertEqual(len(led.unknown()), 1)
+
+
+class OutputLimit(unittest.TestCase):
+    def test_a_command_that_floods_its_output_is_stopped_while_it_runs(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            script = os.path.join(d, "flood.py")
+            pidfile = os.path.join(d, "pid.txt")
+            with open(script, "w") as f:
+                f.write("import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                        "line = 'x' * 999 + '\\n'\nfor _ in range(200000):\n    sys.stdout.write(line)\n"
+                        "    sys.stdout.flush()\ntime.sleep(60)\n")
+            rule = CommandRule(PY, (re.escape(script), re.escape(pidfile)), readonly=False, max_runtime=20)
+            policy = CommandPolicy([rule], max_output=300_000)
+            started = time.monotonic()
+            with self.assertRaises(OutputLimitError) as cm:
+                run_checked(policy, [PY, script, pidfile])
+            self.assertLess(time.monotonic() - started, 19, "it ran into the time limit instead")
+            self.assertTrue(cm.exception.outcome_unknown)
+            self.assertIn("300000", str(cm.exception))
+            with open(pidfile) as pf:
+                pid = int(pf.read())
+            for _ in range(30):
+                if not alive(pid):
+                    break
+                time.sleep(0.1)
+            self.assertFalse(alive(pid), "the process is still running")
+
+    def test_the_end_of_a_big_output_is_read_without_reading_the_middle(self):
+        from lacore import commands
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            path = os.path.join(d, "out")
+            with open(path, "wb") as f:
+                f.write(b"a" * 3_000_000 + b"END")
+            got = []
+
+            class Spy:
+                def __init__(self, f):
+                    self.f = f
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    self.f.close()
+
+                def read(self, n=-1):
+                    data = self.f.read(n)
+                    got.append(len(data))
+                    return data
+
+                def seek(self, *a):
+                    return self.f.seek(*a)
+            real = open
+            with mock.patch.object(commands, "open", lambda p, m="r": Spy(real(p, m)), create=True):
+                text, cut = commands._head_and_tail(path)
+        self.assertTrue(cut)
+        self.assertTrue(text.endswith("END"))
+        self.assertLess(sum(got), 8 * (commands.OUTPUT_HEAD + commands.OUTPUT_TAIL))
+
+    def test_the_end_of_a_large_output_is_the_real_end(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            script = os.path.join(d, "big.py")
+            with open(script, "w") as f:
+                f.write("import sys\nsys.stdout.write(('x' * 999 + '\\n') * 6000)\nprint('END-MARKER')\n")
+            rule = CommandRule(PY, (re.escape(script),), readonly=True, max_runtime=30)
+            out = run_checked(CommandPolicy([rule]), [PY, script])                # 6 MB: more than the old 4 MB read
+        self.assertIn("END-MARKER", out)
+        self.assertIn("bytes cut", out)
+        self.assertLess(len(out), 7000)
 
 
 if __name__ == "__main__":

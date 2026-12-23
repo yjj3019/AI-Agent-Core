@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Behaviour change (approved): background jobs and commands are limited while they run
+- Time limit of a job: `JobManager(lifetime=...)` (seconds, default 24 h; a constructor argument, not a settings-file
+  value). Before, it was checked only when someone asked about the job, so an unobserved job ran on. Now the job's own
+  supervisor enforces it from the start: at the limit it writes the `.timeout` marker and the exit file, then stops the
+  command and what the command started. The record ends as `failed` with "the lifetime limit was reached". The manager's
+  own check stays as a second line for a dead supervisor. `CommandRule.max_runtime` still applies to `run_command` only.
+- Windows: the supervisor is created suspended, put into the host's job object and resumed; the command is created
+  suspended, put into the supervisor's job object and resumed. A grandchild cannot be started before the job object
+  knows its parent. If the command cannot be put into a job object (for example a job object that forbids nesting), the
+  supervisor says so in the job output and falls back to `taskkill /T`, which can miss a child whose parent already ended.
+- Work folder: every job runs in its own folder made with `tempfile.mkdtemp` (`JobManager(workdir_root=...)` chooses
+  where), outside the state folder. When the job ends an empty folder is removed; a folder with files is kept and the
+  record shows `leftover` (path, file count); `JobManager.clean_workdir(job_id)` removes it on request. Nothing is
+  removed silently. Before, jobs ran inside the state folder (`jobs/`), next to their own `.json`, `.exit` and `.out`.
+- A path-shaped argument (or the value of `--x=value`) that points into the jobs folder is refused when the job is
+  started: absolute, relative with `..`, through a link, and with another letter case on Windows. This is a check on
+  arguments, not a sandbox: an allowed program that builds a path itself is not stopped by it.
+- Jobs started before this change keep running as they were: their folder is the old one (inside the state folder),
+  their supervisor has no limit of its own, so the manager's check is what stops them. A restart still marks a job whose
+  process is gone as `lost`; nothing starts a job a second time.
+- `run_command` / `run_command_read`: output is no longer limited only after the command ends. The size of the output
+  file is looked at every 25 ms; past `CommandPolicy(max_output=...)` (default 16 MiB) the process tree is stopped and
+  `OutputLimitError` is raised (the effect of a command that is not read-only is then unknown, like after a timeout).
+  Before, such a command ran to its end or its time limit and the result was cut. Hosts that print more than 16 MiB from
+  a read-only command now get an error: raise `max_output` or narrow the command. The size is looked at between polls, so
+  a fast writer can pass the limit by what it writes in 25 ms.
+- Fix: the end of a large output is the real end (before, only the first 4 MiB were read, so the tail of a bigger output
+  was not the tail).
+
 ### Behaviour change (approved): a tool with `readonly=False` must declare its kind
 - Before: `ToolSpec(..., readonly=False)` with the default kind `"read"` was accepted. The approval rules go by kind, so
   such a tool escaped the "asked every time" rule for exec, write, delete, send, pay, publish and share.

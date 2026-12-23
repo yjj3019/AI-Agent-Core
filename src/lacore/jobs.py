@@ -11,6 +11,16 @@ under `directory/jobs`, so a restarted host still knows what it started:
 
 A job is never started a second time by this module, whatever state a restart finds it in.
 
+Time limit: `lifetime` (seconds, default 24 h) is a constructor argument of `JobManager`; no settings file changes it.
+The supervisor enforces it itself, from the moment it starts, whether or not anyone asks about the job. (A rule's
+`CommandRule.max_runtime` is the limit of a command that runs to its end inside one call; it is not used for jobs.)
+
+Work folder: every job runs in a folder of its own made with `tempfile.mkdtemp` (owner only), outside the state folder.
+When the job ends an empty folder is removed; one that still holds files is kept and its location and file count are
+written to the job record (`leftover`). Nothing is removed silently. A path-shaped argument that points into the jobs
+folder is refused at start. That is a check on arguments, not a sandbox: an allowed program that builds a path itself
+is not stopped by it.
+
 Tools (`job_tools`) are bound to one task key, so a task sees only its own jobs. `JobManager.pop_finished(key)` hands
 a finished job to the task that started it once; `TaskAgent.due()` uses it to wake a task that is waiting.
 
@@ -23,8 +33,10 @@ import contextlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -86,10 +98,20 @@ def process_identity(pid: int) -> str | None:
         return None
 
 
+def _resume_process(proc: subprocess.Popen) -> None:
+    """Let a process that was created suspended run (Windows)."""
+    import ctypes
+    from ctypes import wintypes
+    nt = ctypes.WinDLL("ntdll")
+    nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    nt.NtResumeProcess(int(proc._handle))
+
+
 class JobManager:
     def __init__(self, directory, policy: CommandPolicy, max_jobs: int = 4, lifetime: float = 24 * 3600,
-                 max_output: int = 8 << 20, clock: Callable[[], float] = time.time):
+                 max_output: int = 8 << 20, clock: Callable[[], float] = time.time, workdir_root=None):
         self.dir = Path(directory) / "jobs"
+        self.workdir_root = None if workdir_root is None else str(workdir_root)
         self.policy, self.max_jobs, self.lifetime = policy, max(1, int(max_jobs)), float(lifetime)
         self.max_output, self.clock = int(max_output), clock
         self._lock = threading.RLock()
@@ -125,6 +147,12 @@ class JobManager:
         rec.update(status=status, exit_code=exit_code, ended=self.clock(), reason=reason)
         self._save(rec)
 
+    def _finish_with_code(self, rec: dict, code: int) -> None:
+        if self._path(rec["id"], ".timeout").exists():              # the supervisor stopped it at the time limit
+            self._finish(rec, "failed", None, "stopped: the lifetime limit was reached")
+        else:
+            self._finish(rec, "done" if code == 0 else "failed", code)
+
     def _refresh(self, rec: dict) -> dict:
         """Bring a running record up to date. Never starts anything."""
         if rec.get("status") != "running":
@@ -135,17 +163,19 @@ class JobManager:
             proc.poll()                                             # reaps the supervisor when it has ended
         code = self._exit_code(jid)
         if code is not None:
-            self._finish(rec, "done" if code == 0 else "failed", code)
+            self._finish_with_code(rec, code)
         elif rec.get("identity") is None or process_identity(rec["pid"]) != rec["identity"]:
             code = self._exit_code(jid)                             # it may have ended between the two looks
             if code is not None:
-                self._finish(rec, "done" if code == 0 else "failed", code)
+                self._finish_with_code(rec, code)
             else:
                 self._finish(rec, "lost", None, "the process is gone and left no exit code")
         elif self.clock() - float(rec["started"]) > self.lifetime:
             self._kill(rec)
             self._finish(rec, "failed", None, "stopped: the lifetime limit was reached")
         if rec["status"] != "running":
+            self._settle_workdir(rec)
+            self._save(rec)
             self._release(jid)
         return rec
 
@@ -170,6 +200,65 @@ class JobManager:
             with contextlib.suppress(OSError):
                 os.kill(rec["pid"], 9)
 
+    # ---- work folder -------------------------------------------------------------------------------------------
+    def _screen_args(self, argv, workdir: str) -> None:
+        """Refuse a path-shaped argument (or the value of `--x=value`) that points into the jobs folder, whatever the
+        way it is written: absolute, relative to the job's folder, with `..`, or through a link."""
+        guard = os.path.normcase(os.path.realpath(self.dir))
+        for arg in list(argv)[1:]:
+            parts = [arg]
+            if "=" in arg:
+                parts.append(arg.split("=", 1)[1])
+            for part in parts:
+                if not part or not (os.sep in part or "/" in part or "\\" in part or part == ".." or os.path.isabs(part)):
+                    continue                                        # not shaped like a path: "--level=3", "1.5", "-v"
+                target = os.path.normcase(os.path.realpath(os.path.join(workdir, part)))
+                try:
+                    inside = os.path.commonpath([target, guard]) == guard
+                except ValueError:                                  # another drive
+                    inside = False
+                if inside:
+                    raise PermissionError("an argument points into the folder where the job files are kept")
+
+    def _make_workdir(self, jid: str) -> str:
+        path = tempfile.mkdtemp(prefix=f"lacore-job-{jid}-", dir=self.workdir_root)     # owner only on POSIX
+        restrict_to_owner(Path(path))
+        return path
+
+    def _settle_workdir(self, rec: dict) -> None:
+        """When a job is over: remove its folder if it is empty; keep it, and say where and how many files, if not."""
+        path = rec.get("workdir")
+        if not path or rec.get("workdir_state"):
+            return
+        try:
+            names = os.listdir(path)
+        except OSError:
+            rec["workdir_state"] = "gone"
+            return
+        if not names:
+            try:
+                os.rmdir(path)
+                rec["workdir_state"] = "removed"
+                return
+            except OSError:
+                pass                                                # still in use (Windows): treat it as kept
+        count = sum(len(f) for _, _, f in os.walk(path))
+        rec["workdir_state"] = "kept" if count else "busy"
+        rec["leftover"] = {"path": path, "files": count}
+
+    def clean_workdir(self, job_id: str, task_key: str | None = None) -> bool:
+        """Remove a kept work folder of a finished job, on request. The record says what was removed."""
+        with self._lock:
+            rec = self.status(job_id, task_key)
+            if rec is None or rec["status"] not in FINISHED or rec.get("workdir_state") != "kept":
+                return False
+            left = rec.get("leftover") or {}
+            shutil.rmtree(left.get("path", ""), ignore_errors=True)
+            rec["workdir_state"] = "removed"
+            rec["leftover"] = {"path": left.get("path", ""), "files": 0, "removed_files": left.get("files", 0)}
+            self._save(rec)
+            return True
+
     # ---- public ------------------------------------------------------------------------------------------------
     def running(self) -> int:
         return sum(1 for r in self._all() if self._refresh(r)["status"] == "running")
@@ -190,19 +279,34 @@ class JobManager:
             if self.running() >= self.max_jobs:
                 raise RuntimeError(f"too many jobs are running ({self.max_jobs}); wait for one to end or cancel it")
             jid = secrets.token_hex(6)
+            workdir = self._make_workdir(jid)
+            try:
+                self._screen_args(argv, workdir)
+            except PermissionError:
+                shutil.rmtree(workdir, ignore_errors=True)
+                raise
             out_path = self._path(jid, ".out")
             out_path.touch()
             restrict_to_owner(out_path)
-            kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000200}   # CREATE_NEW_PROCESS_GROUP
-            proc = subprocess.Popen([sys.executable, "-I", str(RUNNER), str(out_path), str(self._path(jid, ".exit")),
-                                     str(self.max_output), *exe_argv],
-                                    shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, env=env, cwd=str(self.dir), **kw)
+            # Windows: the supervisor is created suspended, put into the host's job object, then resumed, so that
+            # nothing it starts can be missed by the job object.
+            kw = ({"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000200 | 0x00000004})
+            try:
+                proc = subprocess.Popen([sys.executable, "-I", str(RUNNER), str(out_path), str(self._path(jid, ".exit")),
+                                         str(self.max_output), f"{self.lifetime:.3f}", workdir, *exe_argv],
+                                        shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, env=env, cwd=str(self.dir), **kw)
+            except BaseException:
+                shutil.rmtree(workdir, ignore_errors=True)
+                raise
             self._procs[jid] = proc
             self._trees[jid] = _ProcessTree(proc.pid)
+            if os.name == "nt":
+                _resume_process(proc)
             rec = {"id": jid, "task_key": str(task_key), "argv": list(argv), "readonly": rule.readonly, "pid": proc.pid,
                    "identity": process_identity(proc.pid), "started": self.clock(), "status": "running",
-                   "exit_code": None, "ended": None, "reason": "", "seen": False}
+                   "exit_code": None, "ended": None, "reason": "", "seen": False,
+                   "workdir": workdir, "deadline": self.clock() + self.lifetime}
             self._save(rec)
             return jid
 
@@ -245,6 +349,8 @@ class JobManager:
             self._save(rec)                                         # first: the supervisor's late exit file must not win
             self._kill(rec)
             self._release(job_id)
+            self._settle_workdir(rec)
+            self._save(rec)
             return True
 
     def pop_finished(self, task_key: str) -> list[dict]:
@@ -265,6 +371,9 @@ class JobManager:
 def _describe(rec: dict) -> str:
     state = rec["status"] + (f", exit code {rec['exit_code']}" if rec.get("exit_code") is not None else "")
     note = f" ({rec['reason']})" if rec.get("reason") else ""
+    left = rec.get("leftover") or {}
+    if left.get("files"):
+        note += f" [{left['files']} file(s) left in {left['path']}]"
     return f"job {rec['id']}: {state}{note}; command: {' '.join(rec['argv'])[:200]}"
 
 
