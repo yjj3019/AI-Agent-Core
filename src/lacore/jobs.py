@@ -221,8 +221,11 @@ class JobManager:
                     raise PermissionError("an argument points into the folder where the job files are kept")
 
     def _make_workdir(self, jid: str) -> str:
-        path = tempfile.mkdtemp(prefix=f"lacore-job-{jid}-", dir=self.workdir_root)     # owner only on POSIX
-        restrict_to_owner(Path(path))
+        path = tempfile.mkdtemp(prefix=f"lacore-job-{jid}-", dir=self.workdir_root)     # mode 0700 on POSIX
+        if os.name == "nt" and os.environ.get("USERNAME"):          # owner only, and what the job creates inside inherits it
+            with contextlib.suppress(Exception):
+                subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{os.environ['USERNAME']}:(OI)(CI)F"],
+                               capture_output=True, timeout=15, check=False)
         return path
 
     def _settle_workdir(self, rec: dict) -> None:
