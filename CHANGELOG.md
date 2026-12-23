@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fix: a job whose output cannot be saved keeps its time limit, and a cancel request is on record before the stop
+- When the output file of a background job could not be opened, written, trimmed or closed (a full disk), the supervisor
+  ended at once: the command ran on without its time limit and without an exit code. Now such output is dropped, the command
+  is still read, limited and its end recorded, and the job's reason and `job_output` say that some output is missing (an
+  empty `<job>.partial` file marks it). A file that cannot be trimmed stops growing at about twice `max_output`.
+- If the supervisor itself fails in a way nobody expected, it stops the command and its children before it ends. No exit
+  code is made up: the job is `lost`.
+- `JobManager.cancel` saves `cancel_requested` (the time) before it tries to stop the job; the status stays `running` until
+  the end is confirmed. A host that dies half-way leaves the request on record, and a job that then ends as `done`,
+  `failed` or `lost` has "cancel requested" in its reason.
+
 ### Console: what an answer's web sources are worth, and how far the search went
 - When the public web tools are on and an answer used them or names a web address, a separate line block under the answer
   says which addresses nobody gave the model, which were only seen in search results, could not be read, or came from the
