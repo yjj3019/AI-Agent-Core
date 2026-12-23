@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
@@ -38,6 +39,13 @@ SECRET_NAME = re.compile(
 SECRET_ENV = re.compile(r"(?i)(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)")
 OUTPUT_HEAD = 3000
 OUTPUT_TAIL = 3000
+POLL = 0.025                                                    # how often a running command's output size is looked at
+
+
+class OutputLimitError(RuntimeError):
+    """A command wrote more than the policy's `max_output`; its process tree was stopped. What a command that is not
+    read-only had already done is unknown."""
+    outcome_unknown = True
 
 
 def clean_env(env: dict | None = None) -> dict[str, str]:
@@ -76,6 +84,7 @@ class CommandPolicy:
     rules: Sequence[CommandRule] = field(default_factory=tuple)
     max_args: int = 32
     max_len: int = 400
+    max_output: int = 16 << 20            # bytes a command may write before its process tree is stopped (run_checked)
 
     def check(self, argv) -> "tuple[bool, str, CommandRule | None]":
         """(ok, reason, rule). Not sure means no."""
@@ -119,9 +128,23 @@ def _squeeze(text: str) -> str:
     return redact(text)
 
 
+def _head_and_tail(path: str) -> "tuple[str, bool]":
+    """(text, cut): the real beginning and the real end of the output file, whatever its size (the middle is never
+    read). `cut` says the middle was left out and the text already says so."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if size <= 4 * (OUTPUT_HEAD + OUTPUT_TAIL):
+            return f.read().decode("utf-8", "replace"), False
+        head = f.read(OUTPUT_HEAD * 4).decode("utf-8", "replace")
+        f.seek(size - OUTPUT_TAIL * 4)
+        tail = f.read().decode("utf-8", "replace")
+    return f"{head[:OUTPUT_HEAD]}\n[... {size - len(head[:OUTPUT_HEAD].encode()) - len(tail[-OUTPUT_TAIL:].encode())} bytes cut ...]\n{tail[-OUTPUT_TAIL:]}", True
+
+
 def run_checked(policy: CommandPolicy, argv, readonly: bool | None = None) -> str:
     """Run an allowed vector to its end and describe the result. A timeout stops the whole process tree and raises
-    TimeoutError (the effect of a non-read-only command is then unknown). Output goes through a private temp file."""
+    TimeoutError (the effect of a non-read-only command is then unknown); so does output past `policy.max_output`
+    (OutputLimitError). Output goes through a private temp file whose size is looked at while the command runs."""
     exe_argv, env, rule = policy.prepare(argv, readonly)
     popen_kw = {"start_new_session": True} if os.name != "nt" else {}
     with tempfile.TemporaryDirectory(prefix="lacore-cmd-", ignore_cleanup_errors=True) as d:   # a killed child may hold the file a moment longer; that must not replace the real error
@@ -130,18 +153,31 @@ def run_checked(policy: CommandPolicy, argv, readonly: bool | None = None) -> st
             proc = subprocess.Popen(exe_argv, shell=False, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                     env=env, cwd=d, **popen_kw)
             tree = _ProcessTree(proc.pid)
+            end = time.monotonic() + rule.max_runtime
             try:
-                proc.wait(timeout=rule.max_runtime)
-            except subprocess.TimeoutExpired:
-                tree.kill()
-                proc.kill()
-                proc.wait()
-                raise TimeoutError(f"stopped after {rule.max_runtime:g} s (the process tree was killed)") from None
+                while True:
+                    try:
+                        proc.wait(timeout=max(0.0, min(POLL, end - time.monotonic())))
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    size = os.path.getsize(out_path)
+                    if size > policy.max_output:
+                        tree.kill()
+                        proc.kill()
+                        proc.wait()
+                        raise OutputLimitError(f"stopped: the output passed {policy.max_output} bytes ({size} written; "
+                                               f"the process tree was killed). A command that is not read-only may "
+                                               f"already have had its effect.") from None
+                    if time.monotonic() >= end:
+                        tree.kill()
+                        proc.kill()
+                        proc.wait()
+                        raise TimeoutError(f"stopped after {rule.max_runtime:g} s (the process tree was killed)") from None
             finally:
                 tree.close()
-        with open(out_path, "rb") as f:
-            text = f.read(4 << 20).decode("utf-8", "replace")
-    return f"exit code: {proc.returncode}\n{_squeeze(text)}".rstrip()
+        text, cut = _head_and_tail(out_path)
+    return f"exit code: {proc.returncode}\n{redact(text) if cut else _squeeze(text)}".rstrip()
 
 
 RUN_READ_TEXT = ("Inspect the system with an allowed read-only command (status, list, show), given as an argument list; "
