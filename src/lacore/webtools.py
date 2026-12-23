@@ -440,8 +440,26 @@ class WebTools:
 
 def _unglued(url: str) -> list:
     """The address without the Korean particle stuck to its end, for each way to read one there, the shortest particle first
-    ("/a에서는": "/a에서", "/a"). Empty when there is none."""
-    return [url[:-n] for n in range(1, 4) if url[-n:] in _PARTICLES and url[:-n][-1:].isalnum()]
+    ("/a에서는": "/a에서", "/a"). Closing marks before the particle go too: "[title](/a)를", "**/a**를". Empty when there is none."""
+    out = []
+    for n in range(1, 4):
+        rest = url[:-n]
+        if url[-n:] in _PARTICLES and (rest[-1:].isalnum() or rest.endswith((")", "]", "}", "*"))):
+            out.append(rest if rest[-1:].isalnum() else _trimmed(rest))
+    return [u for u in out if netsafe.url_problem(u if "://" in u else "https://" + u) is None]
+
+
+def _trimmed(raw: str) -> str:
+    """Without the punctuation and closing marks of the sentence around it. A ")" that closes a "(" of the address itself
+    ("/wiki/Seoul_(disambiguation)") belongs to the address."""
+    end, extra = len(raw), raw.count(")") - raw.count("(")
+    while end and raw[end - 1] in ".,;:!?)]}>'\"*":
+        if raw[end - 1] == ")":
+            if extra <= 0:
+                break
+            extra -= 1
+        end -= 1
+    return raw[:end]
 
 
 def _addresses(text: str) -> list:
@@ -453,7 +471,7 @@ def _addresses(text: str) -> list:
               if m.group(1).split("/", 1)[0].rsplit(".", 1)[-1].lower() not in _FILE_EXT]
     out = []
     for raw in dict.fromkeys(found):
-        url = raw.rstrip(".,;:!?)]}>'\"*")
+        url = _trimmed(raw)
         full = url if "://" in url else "https://" + url
         if netsafe.url_problem(full) is None:
             out.append((url, full))

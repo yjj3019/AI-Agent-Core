@@ -1,5 +1,6 @@
 """What the console shows under an answer about its web sources. The whole chat path runs with a scripted model, a fake KB
 Finder and a local page server: nothing leaves the machine."""
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -186,6 +187,40 @@ class Recognised(unittest.TestCase):
     def opened(self, url):
         self.web = WebTools()
         self.web._receipt(self.web._state(), url, "fetched")
+
+    def test_a_particle_after_a_closing_mark_does_not_make_it_unknown(self):
+        for text in ("[제목](https://pub.example/page)를", "**https://pub.example/page**를", "(https://pub.example/page)에서",
+                     "**[제목](https://pub.example/page)**에서는", "[https://pub.example/page](https://pub.example/page)로",
+                     "(pub.example/page)를", "[제목](https://pub.example/page/)를"):
+            self.assertEqual(list(self.kinds(text)), ["fetched"], text)
+            self.assertEqual(len(self.kinds(text)["fetched"]), 1, text)
+        self.assertEqual(self.kinds("[제목](https://pub.example/page)를"), {"fetched": ["https://pub.example/page"]})
+
+    def test_a_closing_mark_does_not_let_anything_else_through(self):
+        for text in ("[제목](https://pub.example/page)가이드", "**https://pub.example/page**를위한", "[제목](https://pub.example/other)를",
+                     "[제목](https://pub.example/page가이드)를", "https://pub.example/page/를", "https://pub.example/page-를"):
+            self.assertEqual(list(self.kinds(text)), ["missing"], text)
+        self.assertEqual(self.kinds("[https://pub.example/page](https://evil.example/x)를"),
+                         {"fetched": ["https://pub.example/page"], "missing": ["https://evil.example/x)를"]})
+
+    def test_a_bracket_that_belongs_to_the_address_stays(self):
+        page = "https://pub.example/wiki/Seoul_(disambiguation)"
+        self.opened(page)
+        for text in (page, page + ".", page + "를", f"({page})", f"[제목]({page})", f"[제목]({page})를", f"**{page}**에서", f"[{page}]({page})"):
+            self.assertEqual(self.kinds(text), {"fetched": [page]}, text)
+        for text in ("https://pub.example/wiki/Seoul", "https://pub.example/wiki/Seoul_(disambiguation", "https://pub.example/wiki/Seoul_(city)"):
+            self.assertEqual(self.kinds(text), {"missing": [text]}, text)
+        self.assertEqual(self.kinds(page, seen_in_messages([{"role": "user", "content": f"[제목]({page})를 봐줘"}])), {"fetched": [page]})
+        self.web = WebTools()
+        self.assertEqual(self.kinds(page, seen_in_messages([{"role": "user", "content": f"[제목]({page})를 봐줘"}])), {"mentioned": [page]})
+
+    def test_an_address_that_falls_apart_without_its_bracket_is_left_alone(self):
+        self.assertEqual([k for k in self.kinds("https://[2001:db8::1]를 https://pub.example/page를") if k != "missing"], ["fetched"])
+
+    def test_a_long_row_of_brackets_takes_no_time(self):
+        t = time.monotonic()
+        self.kinds("https://pub.example/page" + ")" * 200000)
+        self.assertLess(time.monotonic() - t, 5)
 
     def test_a_longer_name_is_another_page(self):
         self.opened("https://pub.example/v2")

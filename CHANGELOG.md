@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fix: citations written as a link with a particle, and addresses that end in a bracket
+- `[title](address)를`, `**address**를` and `(address)에서` are recognised under the same two conditions as before: the particle
+  is on the fixed list as a whole, and what is left is a known address. A ")" that closes a "(" of the address itself, as in
+  `/wiki/Seoul_(disambiguation)`, is no longer cut off. Before, an opened page written in these ways counted as made up.
+
 ### Fix: a job whose output cannot be saved keeps its time limit, and a cancel request is on record before the stop
 - When the output file of a background job could not be opened, written, trimmed or closed (a full disk), the supervisor
   ended at once: the command ran on without its time limit and without an exit code. Now such output is dropped, the command
