@@ -196,6 +196,7 @@ class Recognised(unittest.TestCase):
             for tail in ("을", "의", "과", "도", "에서는", "입니다"):
                 self.assertEqual(list(self.kinds(known + tail)), ["fetched"], known + tail)
         self.opened("https://pub.example/wiki/한글로")                    # the shortest particle that leads to a known page
+        self.web._receipt(self.web._state(), "https://pub.example/wiki/한글", "fetched")
         self.assertEqual(self.kinds("https://pub.example/wiki/한글로는"), {"fetched": ["https://pub.example/wiki/한글로"]})
 
     def test_a_korean_path_is_the_same_page_written_out_or_percent_encoded(self):
