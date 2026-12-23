@@ -11,7 +11,8 @@ import time
 import unittest
 from unittest import mock
 
-from lacore import PolicyGate, ToolRegistry
+import proc_helpers as H
+from lacore import PolicyGate, SideEffectLedger, ToolRegistry, tools
 from lacore.commands import CommandPolicy, CommandRule
 from lacore.jobs import RUNNER, JobManager, job_tools, process_identity
 from test_taskbot import Base, Model, dm, reply, verdict          # helpers only; Base has no tests of its own
@@ -449,6 +450,39 @@ class Hardening(unittest.TestCase):
         self.assertEqual(rec["leftover"]["removed_files"], 2)
         self.assertFalse(jm.clean_workdir(jid))
 
+    def test_a_folder_that_could_not_be_removed_stays_kept_and_can_be_tried_again(self):
+        script = self.script("files.py", "open('a.txt', 'w').write('1')\nopen('b.txt', 'w').write('2')\n")
+        jm = self.one(script)
+        jid = jm.start([PY, script])
+        wait_for(lambda: jm.status(jid)["status"] != "running")
+        path = jm.status(jid)["leftover"]["path"]
+        with mock.patch("lacore.jobs.shutil.rmtree"):                       # nothing could be removed
+            self.assertFalse(jm.clean_workdir(jid))
+        rec = jm._load(jid)
+        self.assertEqual((rec["workdir_state"], rec["leftover"]["files"], rec["leftover"]["removed_files"]), ("kept", 2, 0))
+        with mock.patch("lacore.jobs.shutil.rmtree", lambda p, **k: os.unlink(os.path.join(p, "a.txt"))):     # only a part
+            self.assertFalse(jm.clean_workdir(jid))
+        rec = jm._load(jid)
+        self.assertEqual((rec["workdir_state"], rec["leftover"]["files"], rec["leftover"]["removed_files"]), ("kept", 1, 1))
+        self.assertTrue(os.path.exists(path))
+        self.assertTrue(jm.clean_workdir(jid))
+        rec = jm._load(jid)
+        self.assertEqual((rec["workdir_state"], rec["leftover"]["files"], rec["leftover"]["removed_files"]), ("removed", 0, 2))
+        self.assertFalse(os.path.exists(path))
+
+    def test_the_limit_stops_the_tree_even_when_neither_file_can_be_written(self):
+        script = self.script("tree.py", H.TREE)
+        pidfile = os.path.join(self.d, "pids")
+        jm = self.manager([CommandRule(PY, lambda a: True, readonly=False)], lifetime=5)
+        jid = jm.start([PY, script, pidfile])
+        jm._path(jid, ".timeout").mkdir()                                   # a folder where the file should go
+        jm._path(jid, ".exit.tmp").mkdir()
+        ids = H.pids(pidfile)
+        self.addCleanup(H.end, ids)
+        self.assertTrue(H.all_gone(ids + [jm._load(jid)["pid"]], 25), "the job ran on past its limit")
+        self.assertFalse(jm._path(jid, ".exit").exists())
+        self.assertEqual(jm.status(jid)["status"], "lost")                  # no record of how it ended, and said so
+
     def test_a_path_argument_that_points_into_the_jobs_folder_is_refused_however_it_is_written(self):
         jm = self.manager([CommandRule(PY, lambda a: True, readonly=False)])
         jm.dir.mkdir(parents=True, exist_ok=True)
@@ -546,6 +580,105 @@ class DeadlineAgainstNormalEnd(unittest.TestCase):
         rec = self.as_the_host_sees_it()
         self.assertEqual((rec["status"], rec["exit_code"]), ("failed", None))
         self.assertIn("lifetime", rec["reason"])
+
+
+    def test_a_marker_or_exit_file_that_cannot_be_written_does_not_hold_up_the_stop(self):
+        self.jm._path(self.jid, ".timeout").mkdir()
+        self.assertTrue(self.outcome.time_out())                            # True is what makes the caller stop the tree
+        self.assertEqual(self.jm._path(self.jid, ".exit").read_text(), "124")
+        other = load_runner()._Outcome(str(self.jm._path("dddddddddddd", ".exit")))
+        self.jm._path("dddddddddddd", ".exit.tmp").mkdir()
+        self.assertTrue(other.time_out())
+        self.assertTrue(self.jm._path("dddddddddddd", ".timeout").exists())
+        self.assertFalse(other.finish(0))
+
+
+class CancelSaysOnlyWhatHappened(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="lacore-cancel-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.pidfile = os.path.join(self.d, "pids")
+        self.script = os.path.join(self.d, "tree.py")
+        with open(self.script, "w") as f:
+            f.write(H.TREE)
+        self.jm = JobManager(self.d, CommandPolicy([CommandRule(PY, lambda a: True, readonly=False)]), workdir_root=self.d)
+        self.reg = ToolRegistry(allow_mutating=True, ledger=SideEffectLedger(os.path.join(self.d, "ledger.jsonl")))
+        for t in job_tools(self.jm):
+            self.reg.register(t)
+        real = JobManager._stop
+        patch = mock.patch.object(JobManager, "_stop", lambda jm, rec: real(jm, rec, wait=self.wait))
+        self.wait = 5.0
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def begin(self):
+        self.jid = self.jm.start([PY, self.script, self.pidfile])
+        ids = H.pids(self.pidfile) + [self.jm._load(self.jid)["pid"]]
+        self.addCleanup(H.end, ids)
+        return ids
+
+    def cancel(self):
+        return self.reg.call(self.reg.get("job_cancel"), {"job_id": self.jid}, 500)
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows only")
+    def test_without_a_job_object_the_whole_tree_is_stopped(self):
+        with H.windows_call_fails("AssignProcessToJobObject"):
+            ids = self.begin()
+            res = self.cancel()
+        self.assertTrue(H.all_gone(ids), "something the job started is still running")
+        self.assertTrue(res.ok, res.content)
+        self.assertIn("taskkill", res.content)
+        rec = self.jm.status(self.jid)
+        self.assertEqual(rec["status"], "cancelled")
+        self.assertIn("taskkill", rec["reason"])
+
+    def test_a_job_that_is_still_there_stays_running_and_can_be_cancelled_again(self):
+        ids, self.wait = self.begin(), 0.2
+        with mock.patch.object(JobManager, "_kill", lambda jm, rec: tools.TREE_UNSURE):
+            res = self.cancel()
+        self.assertFalse(res.ok)
+        self.assertIn("NOT confirmed", res.content)
+        rec = self.jm.status(self.jid)
+        self.assertEqual((rec["status"], rec["ended"]), ("running", None))
+        self.assertIn("NOT confirmed", rec["reason"])
+        self.assertEqual(self.jm.running(), 1)                              # it still takes a slot
+        self.wait = 5.0
+        res = self.cancel()                                                 # the ledger does not stand in the way either
+        self.assertTrue(res.ok, res.content)
+        self.assertEqual(self.jm.status(self.jid)["status"], "cancelled")
+        self.assertTrue(H.all_gone(ids))
+
+    def test_a_kill_that_claims_success_is_not_believed_while_the_supervisor_lives(self):
+        self.begin()
+        self.wait = 0.2
+        with mock.patch.object(JobManager, "_kill", lambda jm, rec: tools.TREE_KILLED):
+            self.assertFalse(self.jm.cancel(self.jid))
+        self.assertEqual(self.jm.status(self.jid)["status"], "running")
+        self.wait = 5.0
+        self.assertTrue(self.jm.cancel(self.jid))
+
+    def test_a_supervisor_that_is_gone_after_an_unconfirmed_stop_leaves_a_lost_job(self):
+        self.begin()
+        real = JobManager._kill
+        with mock.patch.object(JobManager, "_kill", lambda jm, rec: real(jm, rec) and tools.TREE_UNSURE):
+            res = self.cancel()
+        self.assertFalse(res.ok)
+        self.assertIn("NOT confirmed", res.content)
+        rec = self.jm.status(self.jid)
+        self.assertEqual(rec["status"], "lost")
+        self.assertIn("NOT confirmed", rec["reason"])
+
+    def test_the_managers_own_time_limit_does_not_claim_a_stop_that_did_not_happen(self):
+        self.begin()
+        self.wait = 0.2
+        self.jm.lifetime = -1.0
+        with mock.patch.object(JobManager, "_kill", lambda jm, rec: tools.TREE_UNSURE):
+            rec = self.jm.status(self.jid)
+        self.assertEqual(rec["status"], "running")
+        self.assertIn("NOT confirmed", rec["reason"])
+        self.wait = 5.0
+        rec = self.jm.status(self.jid)                                      # the next look tries again
+        self.assertEqual((rec["status"], rec["reason"]), ("failed", "stopped: the lifetime limit was reached"))
 
 
 @unittest.skipUnless(os.name == "nt", "job objects and suspended processes are Windows only")

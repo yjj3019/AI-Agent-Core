@@ -57,7 +57,8 @@
   - `JobManager(directory, policy: CommandPolicy, max_jobs=4, lifetime=24h, max_output=8MiB, workdir_root=None)`: `start(argv, task_key) -> job_id`(G1 검사 통과 필수), `status(id)`, `output(id, tail_lines)`, `cancel(id)`, `finished_since(ts)`.
   - 상태 파일 `jobs/<id>.json`(0600): argv, 시작 시각, pid, 상태(running/done/failed/cancelled/lost), 종료 코드. 출력은 `jobs/<id>.out`(0600, 크기 상한·회전).
   - 시간 제한: `lifetime`(초, 기본 24시간)은 `JobManager` 생성자 인자이며 설정 파일로는 바꾸지 않는다. 감독 프로세스(`_jobrunner.py`)가 시작 시점부터 스스로 강제한다. 조회가 없어도 마감에 `.timeout` 표식과 종료 파일을 쓰고 명령과 그 자손을 종료한다. `CommandRule.max_runtime`은 한 번의 호출 안에서 끝나는 명령(`run_command`)의 제한이며 작업에는 쓰지 않는다.
-  - 작업 폴더: 작업마다 `tempfile.mkdtemp`로 만든 소유자 전용 폴더에서 실행한다(상태 폴더 밖). 끝났을 때 비어 있으면 지우고, 파일이 남아 있으면 보존하며 기록에 위치와 파일 수를 남긴다(`leftover`). 지우려면 `clean_workdir(job_id)`를 호출한다. `jobs` 폴더를 가리키는 경로 모양 인자(`--x=값` 포함)는 시작 전에 거부한다. 인자 검사일 뿐 샌드박스가 아니다.
+  - 작업 폴더: 작업마다 `tempfile.mkdtemp`로 만든 소유자 전용 폴더에서 실행한다(상태 폴더 밖). 끝났을 때 비어 있으면 지우고, 파일이 남아 있으면 보존하며 기록에 위치와 파일 수를 남긴다(`leftover`). 보존 폴더는 자동으로 지우지 않는다. 지우려면 `clean_workdir(job_id)`를 호출한다. 일부라도 남으면 `False`를 돌려주고 `kept`로 두므로 다시 요청할 수 있다. `jobs` 폴더를 가리키는 경로 모양 인자(`--x=값` 포함)는 시작 전에 거부한다. 인자 검사일 뿐 샌드박스가 아니다.
+  - 취소: 감독 프로세스가 없어진 것을 확인해야 `cancelled`로 기록한다. 아직 살아 있으면 `running`으로 두고 사유에 미확인이라고 적는다(시간 제한은 계속 적용되고 다시 취소할 수 있다). 감독 프로세스는 없어졌지만 종료 명령이 실패를 알렸으면 `lost`다. Windows에서 Job Object를 쓸 수 없으면 `taskkill /T`로 종료하며, 부모가 먼저 끝난 자손은 찾지 못한다고 답에 적는다.
   - 재시작 시: pid가 없거나 다른 프로세스면 `lost`로 표시한다. 결과를 모르므로 다시 실행하지 않는다.
   - 도구: `job_start`(kind `exec`, 승인 필요. 읽기 전용 규칙이면 `read`), `job_status`, `job_output`, `job_cancel`.
   - 작업 모드 연결: 에이전트가 `job_start` 후 판정자가 wait를 내면 지금처럼 `waiting`이 된다. 추가로 `TaskAgent.due()`가 "그 작업이 시작한 job이 끝났는가"도 깨움 조건으로 본다. 깨울 때 메모 상수 `NOTES["job"]`에 "끝난 job의 상태와 출력을 먼저 확인하라"를 넣는다.

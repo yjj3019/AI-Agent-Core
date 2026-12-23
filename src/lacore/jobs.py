@@ -11,13 +11,18 @@ under `directory/jobs`, so a restarted host still knows what it started:
 
 A job is never started a second time by this module, whatever state a restart finds it in.
 
+Stopping: a job is recorded as cancelled only when its supervisor is seen to be gone. If it is still there the job stays
+`running` (that is what it is), the reason says the stop is not confirmed, its time limit still applies and the cancel
+can be asked for again. If the supervisor is gone but stopping what it started reported an error, the job is `lost`.
+
 Time limit: `lifetime` (seconds, default 24 h) is a constructor argument of `JobManager`; no settings file changes it.
 The supervisor enforces it itself, from the moment it starts, whether or not anyone asks about the job. (A rule's
 `CommandRule.max_runtime` is the limit of a command that runs to its end inside one call; it is not used for jobs.)
 
 Work folder: every job runs in a folder of its own made with `tempfile.mkdtemp` (owner only), outside the state folder.
 When the job ends an empty folder is removed; one that still holds files is kept and its location and file count are
-written to the job record (`leftover`). Nothing is removed silently. A path-shaped argument that points into the jobs
+written to the job record (`leftover`). Nothing is removed silently: a kept folder goes only through `clean_workdir`,
+and is recorded as removed only when it is really gone. A path-shaped argument that points into the jobs
 folder is refused at start. That is a check on arguments, not a sandbox: an allowed program that builds a path itself
 is not stopped by it.
 
@@ -45,11 +50,12 @@ from typing import Callable
 from .commands import CommandPolicy
 from .memory import _atomic_write, _lock_for, restrict_to_owner
 from .redact import redact
-from .tools import ToolSpec, _ProcessTree
+from .tools import TREE_KILLED, TREE_REACHED, TREE_UNSURE, ToolSpec, _ProcessTree, _taskkill
 
 RUNNER = Path(__file__).resolve().with_name("_jobrunner.py")     # a Path, not a str: it is not model-visible text
 OUTPUT_CHARS = 6000
 FINISHED = ("done", "failed", "cancelled", "lost")
+CANCEL_UNSURE = f"cancel requested; {TREE_UNSURE}"
 START_TEXT = ("Start a command in the background that may change something (restart, install, long job) and return at "
               "once with a job id. A person approves each start.")
 START_READ_TEXT = "Start a read-only command in the background (a long scan or listing) and return at once with a job id."
@@ -172,8 +178,13 @@ class JobManager:
             else:
                 self._finish(rec, "lost", None, "the process is gone and left no exit code")
         elif self.clock() - float(rec["started"]) > self.lifetime:
-            self._kill(rec)
-            self._finish(rec, "failed", None, "stopped: the lifetime limit was reached")
+            how, gone = self._stop(rec)
+            if gone:
+                self._finish(rec, "failed", None, "stopped: the lifetime limit was reached" if how == TREE_KILLED
+                             else f"the lifetime limit was reached; {how}")
+            else:                                                   # still there: say so, and try again at the next look
+                rec["reason"] = f"the lifetime limit was reached; {how}"
+                self._save(rec)
         if rec["status"] != "running":
             self._settle_workdir(rec)
             self._save(rec)
@@ -189,17 +200,35 @@ class JobManager:
         if tree := self._trees.pop(jid, None):
             tree.close()
 
-    def _kill(self, rec: dict) -> None:
+    def _kill(self, rec: dict) -> str:
+        """Stop the job's process tree; says how sure that is (see tools._ProcessTree.kill)."""
         tree = self._trees.get(rec["id"])
         if tree is not None:                                        # started by this manager: its own tree handle
-            tree.kill()
-        elif os.name == "nt":                                       # after a restart: no handle, so ask Windows for the tree
-            subprocess.run(["taskkill", "/PID", str(rec["pid"]), "/T", "/F"], capture_output=True, timeout=20)
-        else:
-            with contextlib.suppress(OSError):
-                os.killpg(rec["pid"], 9)                            # the supervisor leads its own session
-            with contextlib.suppress(OSError):
-                os.kill(rec["pid"], 9)
+            return tree.kill()
+        if os.name == "nt":                                         # after a restart: no handle, so ask Windows for the tree
+            return _taskkill(rec["pid"])
+        how = TREE_KILLED
+        try:
+            os.killpg(rec["pid"], 9)                                # the supervisor leads its own session
+        except OSError:
+            how = TREE_UNSURE                                       # no such group, or not ours: only the process itself
+        with contextlib.suppress(OSError):
+            os.kill(rec["pid"], 9)
+        return how
+
+    def _stop(self, rec: dict, wait: float = 5.0) -> "tuple[str, bool]":
+        """(how sure the stop is, the supervisor is gone). A supervisor that survives is left alone on purpose: it is
+        what still enforces the job's time limit."""
+        how, proc = self._kill(rec), self._procs.get(rec["id"])
+        end = time.monotonic() + wait
+        while True:
+            if proc is not None:
+                proc.poll()                                         # reaps it, so that it does not look alive
+            if process_identity(rec["pid"]) != rec["identity"]:
+                return how, True
+            if time.monotonic() >= end:
+                return TREE_UNSURE, False
+            time.sleep(0.02)
 
     # ---- work folder -------------------------------------------------------------------------------------------
     def _screen_args(self, argv, workdir: str) -> None:
@@ -251,17 +280,23 @@ class JobManager:
         rec["leftover"] = {"path": path, "files": count}
 
     def clean_workdir(self, job_id: str, task_key: str | None = None) -> bool:
-        """Remove a kept work folder of a finished job, on request. The record says what was removed."""
+        """Remove a kept work folder of a finished job, on request. The record says what was removed. False: there is
+        nothing to remove, or something in it could not be removed - then it stays `kept` and can be asked for again."""
         with self._lock:
             rec = self.status(job_id, task_key)
             if rec is None or rec["status"] not in FINISHED or rec.get("workdir_state") != "kept":
                 return False
             left = rec.get("leftover") or {}
-            shutil.rmtree(left.get("path", ""), ignore_errors=True)
-            rec["workdir_state"] = "removed"
-            rec["leftover"] = {"path": left.get("path", ""), "files": 0, "removed_files": left.get("files", 0)}
+            path = left.get("path", "")
+            shutil.rmtree(path, ignore_errors=True)
+            still_there = os.path.lexists(path)
+            files = sum(len(f) for _, _, f in os.walk(path)) if still_there else 0
+            removed = left.get("removed_files", 0) + max(0, left.get("files", 0) - files)
+            rec["leftover"] = {"path": path, "files": files, "removed_files": removed}
+            if not still_there:
+                rec["workdir_state"] = "removed"
             self._save(rec)
-            return True
+            return not still_there
 
     # ---- public ------------------------------------------------------------------------------------------------
     def running(self) -> int:
@@ -353,18 +388,25 @@ class JobManager:
         return redact(text)
 
     def cancel(self, job_id: str, task_key: str | None = None) -> bool:
-        """Stop a running job (its whole process tree). False if there is no such running job."""
+        """Stop a running job (its whole process tree). False if there is no such running job, or if the stop could not
+        be confirmed; the record's status and reason then say which (see the module text)."""
         with self._lock:
             rec = self.status(job_id, task_key)
             if rec is None or rec["status"] != "running":
                 return False
-            rec.update(status="cancelled", ended=self.clock(), reason="cancelled on request")
-            self._save(rec)                                         # first: the supervisor's late exit file must not win
-            self._kill(rec)
+            how, gone = self._stop(rec)
+            if not gone:
+                rec["reason"] = CANCEL_UNSURE
+                self._save(rec)
+                return False
+            if how == TREE_UNSURE:
+                self._finish(rec, "lost", None, CANCEL_UNSURE)
+            else:                                                   # a late exit file changes nothing: the record is final
+                self._finish(rec, "cancelled", None, "cancelled on request" + (f"; {how}" if how == TREE_REACHED else ""))
             self._release(job_id)
             self._settle_workdir(rec)
             self._save(rec)
-            return True
+            return rec["status"] == "cancelled"
 
     def pop_finished(self, task_key: str) -> list[dict]:
         """Jobs of this task that have ended and that the task has not looked at. Each is handed out once."""
@@ -413,7 +455,13 @@ def job_tools(jobs: JobManager, task_key: str = "") -> list[ToolSpec]:
         return f"[last {tail_lines} lines]\n{text}" if text is not None else f"no job {job_id} in this task"
 
     def cancel(job_id):
-        return f"job {job_id} stopped" if jobs.cancel(job_id, task_key) else f"no running job {job_id} in this task"
+        stopped = jobs.cancel(job_id, task_key)
+        rec = jobs.status(job_id, task_key)
+        if stopped:
+            return f"job {job_id} stopped" + (f" ({TREE_REACHED})" if TREE_REACHED in rec["reason"] else "")
+        if rec and rec["reason"] == CANCEL_UNSURE:                  # an error, but one after which asking again is right
+            raise RuntimeError(f"job {job_id}: {CANCEL_UNSURE}; its status is {rec['status']!r}")
+        return f"no running job {job_id} in this task"
     pol = jobs.policy
     if any(not r.readonly for r in pol.rules):
         tools.append(ToolSpec("job_start", START_TEXT, argv_schema, start(False), readonly=False, kind="exec"))

@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 from .redact import redact
-from .tools import ToolSpec, _ProcessTree
+from .tools import TREE_UNSURE, ToolSpec, _ProcessTree
 
 SHELL_CHARS = set(";|&$`<>")
 SECRET_NAME = re.compile(
@@ -43,8 +43,8 @@ POLL = 0.025                                                    # how often a ru
 
 
 class OutputLimitError(RuntimeError):
-    """A command wrote more than the policy's `max_output`; its process tree was stopped. What a command that is not
-    read-only had already done is unknown."""
+    """A command wrote more than the policy's `max_output` and was stopped (the message says how sure the stop is).
+    What a command that is not read-only had already done is unknown."""
     outcome_unknown = True
 
 
@@ -163,17 +163,18 @@ def run_checked(policy: CommandPolicy, argv, readonly: bool | None = None) -> st
                         pass
                     size = os.path.getsize(out_path)
                     if size > policy.max_output:
-                        tree.kill()
+                        how = tree.kill()
                         proc.kill()
                         proc.wait()
-                        raise OutputLimitError(f"stopped: the output passed {policy.max_output} bytes ({size} written; "
-                                               f"the process tree was killed). A command that is not read-only may "
-                                               f"already have had its effect.") from None
+                        raise OutputLimitError(f"{'' if how == TREE_UNSURE else 'stopped: '}the output passed "
+                                               f"{policy.max_output} bytes ({size} written; {how}). A command that is "
+                                               f"not read-only may already have had its effect.") from None
                     if time.monotonic() >= end:
-                        tree.kill()
+                        how = tree.kill()
                         proc.kill()
                         proc.wait()
-                        raise TimeoutError(f"stopped after {rule.max_runtime:g} s (the process tree was killed)") from None
+                        raise TimeoutError(f"{'time limit reached' if how == TREE_UNSURE else 'stopped'} after "
+                                           f"{rule.max_runtime:g} s ({how})") from None
             finally:
                 tree.close()
         text, cut = _head_and_tail(out_path)

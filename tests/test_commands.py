@@ -1,13 +1,16 @@
 """CommandPolicy and the command tools (lacore.commands): what is refused, what runs, what the child sees."""
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
-from lacore import PolicyGate, ToolRegistry
+import proc_helpers as H
+from lacore import PolicyGate, ToolRegistry, tools
 from lacore.commands import CommandPolicy, CommandRule, OutputLimitError, clean_env, command_tools, run_checked
 
 PY = sys.executable
@@ -273,6 +276,99 @@ class OutputLimit(unittest.TestCase):
         self.assertIn("END-MARKER", out)
         self.assertIn("bytes cut", out)
         self.assertLess(len(out), 7000)
+
+
+class HowSureTheStopIs(unittest.TestCase):
+    """The messages claim no more than was seen to happen."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="lacore-stop-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.pidfile = os.path.join(self.d, "pids")
+        self.script = os.path.join(self.d, "tree.py")
+        with open(self.script, "w") as f:
+            f.write(H.TREE)
+
+    def stopped_by(self, error, *extra, **kw):
+        policy = CommandPolicy([CommandRule(PY, lambda a: True, readonly=False, max_runtime=20 if extra else 4)], **kw)
+        with self.assertRaises(error) as cm:
+            run_checked(policy, [PY, self.script, self.pidfile, *extra])
+        ids = H.pids(self.pidfile)
+        self.addCleanup(H.end, ids)
+        return str(cm.exception), ids
+
+    def test_a_confirmed_stop_says_so(self):
+        text, ids = self.stopped_by(TimeoutError)
+        self.assertIn("the process tree was killed", text)
+        self.assertTrue(H.all_gone(ids))
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows only")
+    def test_without_a_job_object_the_time_limit_still_stops_the_grandchild(self):
+        with H.windows_call_fails("AssignProcessToJobObject"):
+            text, ids = self.stopped_by(TimeoutError)
+        self.assertTrue(H.all_gone(ids), "the grandchild is still running")
+        self.assertNotIn("the process tree was killed", text)
+        self.assertIn("taskkill", text)
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows only")
+    def test_without_a_job_object_the_output_limit_still_stops_the_grandchild(self):
+        with H.windows_call_fails("AssignProcessToJobObject"):
+            text, ids = self.stopped_by(OutputLimitError, "flood", max_output=20_000)
+        self.assertTrue(H.all_gone(ids), "the grandchild is still running")
+        self.assertNotIn("the process tree was killed", text)
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows only")
+    def test_a_job_object_that_cannot_be_terminated_falls_back_too(self):
+        with H.windows_call_fails("TerminateJobObject"):
+            text, ids = self.stopped_by(TimeoutError)
+        self.assertTrue(H.all_gone(ids), "the grandchild is still running")
+        self.assertIn("taskkill", text)
+
+    def test_an_unconfirmed_stop_is_never_called_stopped(self):
+        for error, extra, kw in ((TimeoutError, (), {}), (OutputLimitError, ("flood",), {"max_output": 20_000})):
+            with self.subTest(error.__name__), mock.patch.object(tools._ProcessTree, "kill", lambda t: tools.TREE_UNSURE):
+                text, ids = self.stopped_by(error, *extra, **kw)
+                H.end(ids)
+                self.assertIn("NOT confirmed", text)
+                self.assertFalse(text.startswith("stopped"), text)
+                self.assertNotIn("the process tree was killed", text)
+                os.unlink(self.pidfile)
+
+    def test_taskkill_is_believed_only_when_it_reports_success(self):
+        for effect, want in ((mock.Mock(returncode=0), tools.TREE_REACHED), (mock.Mock(returncode=128), tools.TREE_UNSURE),
+                             (subprocess.TimeoutExpired("taskkill", 20), tools.TREE_UNSURE), (OSError(), tools.TREE_UNSURE)):
+            with mock.patch("lacore.tools.subprocess.run", side_effect=[effect]):
+                self.assertEqual(tools._taskkill(1), want, repr(effect))
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+    def test_a_process_group_that_may_not_be_signalled_is_unconfirmed(self):
+        for error, want in ((PermissionError(), tools.TREE_UNSURE), (ProcessLookupError(), tools.TREE_KILLED)):
+            with mock.patch("lacore.tools.os.killpg", side_effect=error):
+                self.assertEqual(tools._ProcessTree(1).kill(), want)
+
+    def isolated(self):
+        reg = ToolRegistry()
+        reg.register(tools.ToolSpec("iso", "d", {"type": "object", "properties": {"pidfile": {"type": "string"}}},
+                                    H.start_child_and_hang, isolate=True, timeout=5))
+        res = reg.call(reg.get("iso"), {"pidfile": self.pidfile}, 500)
+        ids = H.pids(self.pidfile)
+        self.addCleanup(H.end, ids)
+        self.assertFalse(res.ok)
+        return res.content, ids
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows only")
+    def test_without_a_job_object_an_isolated_tool_is_stopped_with_its_child(self):
+        with H.windows_call_fails("AssignProcessToJobObject"):
+            text, ids = self.isolated()
+        self.assertTrue(H.all_gone(ids), "the grandchild is still running")
+        self.assertNotIn("the process tree was killed", text)
+        self.assertIn("taskkill", text)
+
+    def test_an_isolated_tool_whose_stop_is_unconfirmed_is_not_called_stopped(self):
+        with mock.patch.object(tools._ProcessTree, "kill", lambda t: tools.TREE_UNSURE):
+            text, _ = self.isolated()
+        self.assertIn("NOT confirmed", text)
+        self.assertNotIn("and was stopped", text)
 
 
 if __name__ == "__main__":
