@@ -26,8 +26,9 @@ The supervisor enforces it itself, from the moment it starts, whether or not any
 
 Work folder: every job runs in a folder of its own made with `tempfile.mkdtemp` (owner only), outside the state folder.
 When the job ends an empty folder is removed; one that still holds files is kept and its location and file count are
-written to the job record (`leftover`). Nothing is removed silently: a kept folder goes only through `clean_workdir`,
-and is recorded as removed only when it is really gone. `kept_folders` says how many there are and how much they hold.
+written to the job record (`leftover`). One without files that could not be removed (in use, or it holds empty
+subfolders) is recorded as `busy`. Nothing is removed silently: both kinds go only through `clean_workdir`, and are recorded
+as removed only when they are really gone. `kept_folders` says how many there are and how much they hold.
 A path-shaped argument that points into the jobs
 folder is refused at start. That is a check on arguments, not a sandbox: an allowed program that builds a path itself
 is not stopped by it.
@@ -316,18 +317,20 @@ class JobManager:
         rec["leftover"] = {"path": path, "files": count}
 
     def clean_workdir(self, job_id: str, task_key: str | None = None) -> bool:
-        """Remove a kept work folder of a finished job, on request. The record says what was removed. False: there is
-        nothing to remove, or something in it could not be removed - then it stays `kept` and can be asked for again."""
+        """Remove the work folder (`kept` or `busy`) of a finished job, on request. The record says what was removed. False:
+        there is nothing to remove, or something in it could not be removed - then its state stays and it can be asked
+        for again."""
         with self._lock:
             rec = self.status(job_id, task_key)
-            if rec is None or rec["status"] not in FINISHED or rec.get("workdir_state") != "kept":
+            if rec is None or rec["status"] not in FINISHED or rec.get("workdir_state") not in ("kept", "busy"):
                 return False
             left = rec.get("leftover") or {}
             path = left.get("path", "")
+            before = sum(len(f) for _, _, f in os.walk(path))       # counted now: files may have come after the job ended
             shutil.rmtree(path, ignore_errors=True)
             still_there = os.path.lexists(path)
             files = sum(len(f) for _, _, f in os.walk(path)) if still_there else 0
-            removed = left.get("removed_files", 0) + max(0, left.get("files", 0) - files)
+            removed = left.get("removed_files", 0) + max(0, before - files)
             rec["leftover"] = {"path": path, "files": files, "removed_files": removed}
             if not still_there:
                 rec["workdir_state"] = "removed"
@@ -336,7 +339,8 @@ class JobManager:
 
     def kept_folders(self, task_key: str | None = None) -> dict:
         """The work folders of finished jobs that are still on the disk, measured now; removes nothing. Both kinds count:
-        `kept` (files were left in it) and `busy` (it was empty but could not be removed). With `task_key`, only that task's.
+        `kept` (files were left in it) and `busy` (no files, but not removed: in use, or it holds empty subfolders). With
+        `task_key`, only that task's.
 
         folders, busy (of those), files, bytes; unreadable: entries that could not be looked at - when it is not 0 the totals
         are a lower bound; gone: folders the records still name but that are no longer there (not in the totals);

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fix: work folders recorded as `busy` can be removed on request
+- `JobManager.clean_workdir` also accepts `busy` folders: no files, but not removed when the job ended, because something
+  used them or because the job had made only empty subfolders (always the case then). Before, nothing could remove them.
+  They are still removed only on request. If that fails the state stays, the answer is `False`, and it can be asked again.
+- `removed_files` counts what was in the folder when it was removed, not what was there when the job ended.
+
 ### How much the kept work folders of background jobs hold
 - `JobManager.kept_folders(task_key=None)`: how many work folders of finished jobs are still there (including `busy` ones, which
   were empty but could not be removed), their files and bytes, measured at the time of the call, per job and in total. It
@@ -66,8 +72,8 @@
   where), outside the state folder. When the job ends an empty folder is removed; a folder with files is kept and the
   record shows `leftover` (path, file count); `JobManager.clean_workdir(job_id)` removes it on request. Nothing is
   removed silently. Before, jobs ran inside the state folder (`jobs/`), next to their own `.json`, `.exit` and `.out`.
-  Limit: an empty folder that something still holds when the job ends is recorded as `busy`; it is not tried again and
-  `clean_workdir` does not remove it.
+  Limit: an empty folder that something still holds when the job ends is recorded as `busy`; it is not tried again
+  by itself.
 - A path-shaped argument (or the value of `--x=value`) that points into the jobs folder is refused when the job is
   started: absolute, relative with `..`, through a link, and with another letter case on Windows. This is a check on
   arguments, not a sandbox: an allowed program that builds a path itself is not stopped by it.
