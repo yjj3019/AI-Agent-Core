@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Task mode against the plain loop, on fake tools (`lacore.taskbench`)
+- The R3 to R5 tasks of `agentbench` run through `AgentLoop` and through `taskbot.TaskAgent` with the same prompts, fake
+  tools and approval rule: the calls listed for a task are approved, any other change is refused and counted. `agentbench`
+  itself, its R1 to R5 runners and its result format are unchanged.
+- Reported separately: how often the work was really done (both), completed, wrongly reported as done, not verified, done
+  after a change without a host check (task), and ended normally with a wrong end state (loop). Every run is in exactly one
+  class. An outage or a skip on one side leaves that task and repeat out of the comparison for both.
+- The grader is never the host check, waits and retries use a clock moved by hand, and a world that does not declare its
+  tools as in-memory is refused, because approvals are given by a program.
+- Limits: fake tools only, so the numbers say nothing about real work, and every report starts with that. Checked with
+  scripted models only; there is no command to run it against a model server. A task left in "retry" counts as an outage.
+
 ### Fix: no output folder stays behind after a command was stopped, and allowed secrets do not reach the feedback
 - On Windows the output of a command that was just stopped is still in use for a moment, so removing its temporary folder
   failed without a word: `run_command` and `command_gate` left the folder, with the output as it was, in the system's
