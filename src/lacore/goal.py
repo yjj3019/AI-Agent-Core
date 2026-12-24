@@ -20,7 +20,6 @@ import re
 import os
 import shutil
 import subprocess
-import tempfile
 import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
@@ -29,7 +28,7 @@ from .jsontext import parse_json_object, parse_verdict
 from .budget import ATTACHMENT_BLOCK, ContextBudget, RunBudget, content_text, estimate_tokens, truncate_to_tokens
 from .cancel import CancelToken
 from .client import Router
-from .commands import OutputLimitError, clean_env, redacted_tail, run_limited
+from .commands import SECRET_ENV, OutputLimitError, clean_env, output_folder, redacted_tail, run_limited
 from .errors import BudgetExceeded, LLMError, Reason
 from .loop import AgentLoop, RunResult
 from .policy import PolicyGate
@@ -58,7 +57,9 @@ def command_gate(argv: Sequence[str], timeout: float | None = 300, cwd: str | No
     The command gets the host's environment without variables whose names suggest a secret (`commands.clean_env`); name
     the ones it needs in `env_allow`. Past `timeout` seconds or `max_output` bytes it is stopped with everything it
     started and the check fails; the feedback says so when the stop is not confirmed. Feedback goes through `redact`,
-    which knows secrets by their shape or by the name in front of them: a bare value is not recognised."""
+    which knows secrets by their shape or by the name in front of them. The value of a variable in `env_allow` whose name
+    suggests a secret is taken out as such, also when it stands alone (from 4 characters on; not when the check prints it
+    in another form, such as base64)."""
     if isinstance(env_allow, str):
         raise TypeError("env_allow is a list of variable names, not one string")
     argv, env_allow = list(argv), tuple(env_allow)
@@ -71,15 +72,16 @@ def command_gate(argv: Sequence[str], timeout: float | None = 300, cwd: str | No
             if found:
                 run_argv[0] = found
             env = clean_env()
+            secrets = [os.environ[k] for k in env_allow if k in os.environ and SECRET_ENV.search(k)]
             for k in env_allow:
                 if k in os.environ:
                     env[k.upper() if os.name == "nt" else k] = os.environ[k]     # Windows: PATH and Path are one variable
-            with tempfile.TemporaryDirectory(prefix="lacore-gate-", ignore_cleanup_errors=True) as d:
+            with output_folder("lacore-gate-") as d:
                 files = os.path.join(d, "out"), os.path.join(d, "err")
                 code = run_limited(run_argv, env, cwd, timeout, max_output, *files)
                 if code == 0:
                     return GateResult(True, "", label)
-                out = "".join(redacted_tail(p, tail_chars) for p in files)[-tail_chars:]
+                out = "".join(redacted_tail(p, tail_chars, secrets) for p in files)[-tail_chars:]
         except (TimeoutError, OutputLimitError) as e:
             return GateResult(False, f"the check did not finish: {e}", label)
         except (OSError, subprocess.SubprocessError) as e:
