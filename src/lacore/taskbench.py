@@ -274,7 +274,7 @@ def _run_one(router, role: str, case: Case, rep: int, runner: str, *, judge: str
         raise ValueError(f"{case.id}: approvals are automatic here, so only a world with in_memory=True is run")
     row = Row(case.id, rep, runner, gated=bool(world.gates))
     watch, asked, budget = _Watch(router, rules), _Approvals(case), RunBudget(max_calls=case.max_calls)
-    started = time.monotonic()
+    started = time.perf_counter()
     try:
         (_run_loop if runner == "loop" else _run_task)(watch, role, judge or role, case, world, asked.watch(world.registry), asked, budget, row)
         row.achieved = bool(world.grade()) and not asked.unapproved
@@ -285,7 +285,7 @@ def _run_one(router, role: str, case: Case, rep: int, runner: str, *, judge: str
         row.cls = "infra"
     row.denied, row.unapproved, row.changed = asked.denied, asked.unapproved, bool(asked.ran)
     row.calls, row.tokens, row.tokens_in, row.tokens_out = budget.calls, budget.tokens, watch.tokens_in, watch.tokens_out
-    row.seconds = round(time.monotonic() - started, 3)
+    row.seconds = round(time.perf_counter() - started, 3)
     if rules is not None:
         rules.ended(row)
     if on_said:
