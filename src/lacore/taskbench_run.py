@@ -298,6 +298,7 @@ def main(argv: list[str]) -> int:
     try:
         parts = urllib.parse.urlsplit(url)
         good = parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc and not parts.query
+        parts.port                                    # raises for one that is not a number
     except ValueError:
         good = False
     mask = Mask(url, token) if good else Mask()
@@ -312,4 +313,8 @@ def main(argv: list[str]) -> int:
     if problem:
         print(problem, file=sys.stderr)
         return 2
-    return measure(args, url, token, mask)
+    try:
+        return measure(args, url, token, mask)
+    except Exception as e:                            # e.g. the folder cannot be written; the text may quote the address
+        print(f"측정을 시작하거나 마치지 못함 ({type(e).__name__})", file=sys.stderr)
+        return 2

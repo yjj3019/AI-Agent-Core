@@ -207,6 +207,17 @@ class Stops(Base):
         self.assertEqual((code, rep["status"], rep["comparison"]["left_out_infra"], rep["comparison"]["compared"]), (0, "완료", 1, 4))
         self.assertEqual(rep["before_full"], ["장애 1건"])
 
+    def test_outages_with_answers_in_between_do_not_end_it_and_each_costs_one_request(self):
+        s = Server(self, lambda n, b: (503, {"error": "busy"}) if n in (1, 5) else None)     # 5: the first request of a task run
+        code, _, rep = self.start(s)
+        self.assertEqual((code, rep["status"], rep["comparison"]["left_out_infra"]), (0, "완료", 2))
+        self.assertEqual([(r["runner"], r["calls"]) for r in self.rows() if r["cls"] == "infra"], [("loop", 1), ("task", 1)])
+
+    def test_a_stop_in_the_very_last_run_is_still_a_stop(self):
+        last = [c for c in TB.build_cases() if c.id in R.PILOT_CASES][-1].prompt
+        _, rep = self.stopped(lambda n, b: (503, {"error": "busy"}) if any(last in str(m.get("content")) for m in b["messages"]) else None)
+        self.assertEqual((rep["finished_runs"], rep["planned"], rep["why"]), (10, 10, "the model server failed twice in a row"))
+
     def test_a_change_without_approval_ends_it(self):
         with mock.patch.object(TB._Approvals, "ask", lambda self, spec, args: "once"):
             _, rep = self.stopped(lambda n, b: None)
@@ -276,6 +287,8 @@ class Files(Base):
         self.assertEqual((R.read_run(cut)["status"], R.read_run(cut)["finished_runs"]), ("중단됨", 3))
         cut.write_bytes(b"".join(lines[:4] + lines[5:]))                    # says it is complete, but a run is missing
         self.assertEqual(R.read_run(cut)["status"], "중단됨")
+        cut.write_bytes(b"".join(lines[:-1]))                                # every run is there, only the last line is not
+        self.assertEqual((R.read_run(cut)["status"], R.read_run(cut)["finished_runs"]), ("중단됨", 10))
         cut.write_text("{}\n")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(R.main(["--show", str(cut)]), 2)
@@ -366,11 +379,20 @@ class Secrets(Base):
             self.assertNotIn("127.0.0.1", shown.getvalue())
 
     def test_an_address_that_carries_a_secret_is_refused(self):
-        for url in (f"http://user:{TOKEN}@127.0.0.1:9/v1", f"http://127.0.0.1:9/v1?key={TOKEN}", "ftp://127.0.0.1/x", TOKEN, "", "http://[bad"):
+        for url in (f"http://user:{TOKEN}@127.0.0.1:9/v1", f"http://127.0.0.1:9/v1?key={TOKEN}", "ftp://127.0.0.1/x", TOKEN, "", "http://[bad",
+                    f"http://127.0.0.1:{TOKEN}/v1"):
             code, shown, rep = self.start(url)
             self.assertEqual((code, rep), (2, None), url)
             self.assertNotIn(TOKEN, shown)
             self.assertNotIn("127.0.0.1", shown)
+
+    def test_an_error_before_the_first_run_is_named_without_its_text(self):
+        s = Server(self)
+        with mock.patch.object(R, "Lines", side_effect=OSError(f"{TOKEN} {s.url}")):
+            code, shown, _ = self.start(s)
+        self.assertEqual((code, s.seen), (2, []))
+        self.assertIn("OSError", shown)
+        self.assertHidden(shown, s)
 
     def test_a_short_token_is_hidden_as_a_word_only(self):
         m = R.Mask("http://llm1:8000/v1", "x")
