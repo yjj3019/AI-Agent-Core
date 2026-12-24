@@ -17,8 +17,10 @@ Safety rules:
 from __future__ import annotations
 
 import re
+import os
 import shutil
 import subprocess
+import tempfile
 import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
@@ -27,6 +29,7 @@ from .jsontext import parse_json_object, parse_verdict
 from .budget import ATTACHMENT_BLOCK, ContextBudget, RunBudget, content_text, estimate_tokens, truncate_to_tokens
 from .cancel import CancelToken
 from .client import Router
+from .commands import OutputLimitError, clean_env, redacted_tail, run_limited
 from .errors import BudgetExceeded, LLMError, Reason
 from .loop import AgentLoop, RunResult
 from .policy import PolicyGate
@@ -48,10 +51,17 @@ class GateResult:
 Gate = Callable[[str, RunResult], GateResult]
 
 
-def command_gate(argv: Sequence[str], timeout: float = 300, cwd: str | None = None, tail_chars: int = 3000,
-                 name: str | None = None) -> Gate:
-    """A check the HOST configures (never built from model output): passes when the command exits 0. No shell."""
-    argv = list(argv)
+def command_gate(argv: Sequence[str], timeout: float | None = 300, cwd: str | None = None, tail_chars: int = 3000,
+                 name: str | None = None, env_allow: Sequence[str] = (), max_output: int = 16 << 20) -> Gate:
+    """A check the HOST configures (never built from model output): passes when the command exits 0. No shell, no input.
+
+    The command gets the host's environment without variables whose names suggest a secret (`commands.clean_env`); name
+    the ones it needs in `env_allow`. Past `timeout` seconds or `max_output` bytes it is stopped with everything it
+    started and the check fails; the feedback says so when the stop is not confirmed. Feedback goes through `redact`,
+    which knows secrets by their shape or by the name in front of them: a bare value is not recognised."""
+    if isinstance(env_allow, str):
+        raise TypeError("env_allow is a list of variable names, not one string")
+    argv, env_allow = list(argv), tuple(env_allow)
     label = name or argv[0]
 
     def gate(answer: str, result: RunResult) -> GateResult:
@@ -60,13 +70,21 @@ def command_gate(argv: Sequence[str], timeout: float = 300, cwd: str | None = No
             found = shutil.which(run_argv[0])               # Windows: npm, npx, pytest are .cmd/.exe launchers
             if found:
                 run_argv[0] = found
-            p = subprocess.run(run_argv, capture_output=True, timeout=timeout, cwd=cwd)
+            env = clean_env()
+            for k in env_allow:
+                if k in os.environ:
+                    env[k.upper() if os.name == "nt" else k] = os.environ[k]     # Windows: PATH and Path are one variable
+            with tempfile.TemporaryDirectory(prefix="lacore-gate-", ignore_cleanup_errors=True) as d:
+                files = os.path.join(d, "out"), os.path.join(d, "err")
+                code = run_limited(run_argv, env, cwd, timeout, max_output, *files)
+                if code == 0:
+                    return GateResult(True, "", label)
+                out = "".join(redacted_tail(p, tail_chars) for p in files)[-tail_chars:]
+        except (TimeoutError, OutputLimitError) as e:
+            return GateResult(False, f"the check did not finish: {e}", label)
         except (OSError, subprocess.SubprocessError) as e:
             return GateResult(False, f"the check could not run: {type(e).__name__}", label)
-        if p.returncode == 0:
-            return GateResult(True, "", label)
-        out = (p.stdout + p.stderr).decode("utf-8", "replace")[-tail_chars:]
-        return GateResult(False, f"exit code {p.returncode}\n{out}", label)
+        return GateResult(False, f"exit code {code}\n{out}", label)
     return gate
 
 

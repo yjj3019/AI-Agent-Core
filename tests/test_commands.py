@@ -168,6 +168,20 @@ class Tools(unittest.TestCase):
         self.assertIn("characters cut", out)
         self.assertLess(len(out), 7000)
 
+    def test_the_error_stream_and_the_exit_code_are_shown(self):
+        code = "import sys; print('to-out'); print('to-err', file=sys.stderr); sys.exit(3)"
+        out = run_checked(CommandPolicy([CommandRule(PY, lambda a: True)]), [PY, self.script(code)])
+        self.assertTrue(out.startswith("exit code: 3"), out)
+        self.assertIn("to-out", out)
+        self.assertIn("to-err", out)
+
+    def script(self, code):
+        d = tempfile.mkdtemp(prefix="lacore-cmdtest-")
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "s.py"), "w") as f:
+            f.write(code)
+        return os.path.join(d, "s.py")
+
     def test_a_missing_program_is_reported_not_run(self):
         policy = CommandPolicy([CommandRule("definitely-not-installed-xyz", (), readonly=True)])
         with self.assertRaises(PermissionError):
