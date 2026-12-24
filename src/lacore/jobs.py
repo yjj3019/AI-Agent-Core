@@ -25,7 +25,8 @@ The supervisor enforces it itself, from the moment it starts, whether or not any
 `CommandRule.max_runtime` is the limit of a command that runs to its end inside one call; it is not used for jobs.)
 
 Work folder: every job runs in a folder of its own made with `tempfile.mkdtemp` (owner only), outside the state folder.
-When the job ends an empty folder is removed; one that still holds files is kept and its location and file count are
+When the job ends an empty folder is removed (tried for up to `commands.CLEAN_WAIT` seconds, because Windows keeps the folder
+of a process that was just stopped in use for a moment); one that still holds files is kept and its location and file count are
 written to the job record (`leftover`). One without files that could not be removed (in use, or it holds empty
 subfolders) is recorded as `busy`. Nothing is removed silently: both kinds go only through `clean_workdir`, and are recorded
 as removed only when they are really gone. `kept_folders` says how many there are and how much they hold.
@@ -55,7 +56,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .commands import CommandPolicy
+from .commands import CommandPolicy, until_gone
 from .memory import _atomic_write, _lock_for, restrict_to_owner
 from .redact import redact
 from .tools import TREE_KILLED, TREE_REACHED, TREE_UNSURE, ToolSpec, _ProcessTree, _taskkill
@@ -305,13 +306,9 @@ class JobManager:
         except OSError:
             rec["workdir_state"] = "gone"
             return
-        if not names:
-            try:
-                os.rmdir(path)
-                rec["workdir_state"] = "removed"
-                return
-            except OSError:
-                pass                                                # still in use (Windows): treat it as kept
+        if not names and until_gone(lambda: os.rmdir(path), path):  # a command that was just stopped holds it for a moment
+            rec["workdir_state"] = "removed"
+            return
         count = sum(len(f) for _, _, f in os.walk(path))
         rec["workdir_state"] = "kept" if count else "busy"
         rec["leftover"] = {"path": path, "files": count}
@@ -327,7 +324,7 @@ class JobManager:
             left = rec.get("leftover") or {}
             path = left.get("path", "")
             before = sum(len(f) for _, _, f in os.walk(path))       # counted now: files may have come after the job ended
-            shutil.rmtree(path, ignore_errors=True)
+            until_gone(lambda: shutil.rmtree(path, ignore_errors=True), path)
             still_there = os.path.lexists(path)
             files = sum(len(f) for _, _, f in os.walk(path)) if still_there else 0
             removed = left.get("removed_files", 0) + max(0, before - files)

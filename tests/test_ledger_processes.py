@@ -42,9 +42,12 @@ for i in range(40):
 GRANDCHILD = "import sys,time,pathlib; p=pathlib.Path(sys.argv[1]); p.with_suffix('.started').write_text('1'); time.sleep(float(sys.argv[2])); p.write_text('acted')"
 
 
+STOPPED_AFTER, ACTS_AFTER = 20, 25           # seconds: the tool's time limit; the grandchild acts this long after it started
+
+
 def _start_and_hang(flag):
-    subprocess.Popen([sys.executable, "-c", GRANDCHILD, flag, "6"])
-    time.sleep(60)
+    subprocess.Popen([sys.executable, "-c", GRANDCHILD, flag, str(ACTS_AFTER)])
+    time.sleep(300)
 
 
 def _start_and_return(flag):
@@ -200,10 +203,13 @@ class ProcessTreeTests(Base):
         return flag, reg.call(spec, {"flag": str(flag)}, 100)
 
     def test_a_timeout_also_stops_what_the_tool_started(self):
-        flag, res = self.run_isolated(_start_and_hang, 4)
+        flag, res = self.run_isolated(_start_and_hang, STOPPED_AFTER)
         self.assertFalse(res.ok)
-        self.assertTrue(flag.with_suffix(".started").exists())
-        time.sleep(7)
+        started = flag.with_suffix(".started")
+        self.assertTrue(started.exists())
+        acts_at = started.stat().st_mtime + ACTS_AFTER
+        self.assertLess(time.time(), acts_at, "too slow: it could have acted before the stop")
+        time.sleep(max(0.0, acts_at + 3 - time.time()))                     # had it lived, it would have acted by now
         self.assertFalse(flag.exists())
 
     def test_what_a_finished_tool_started_is_left_running(self):
