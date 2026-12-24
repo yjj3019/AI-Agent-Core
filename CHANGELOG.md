@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### How much the kept work folders of background jobs hold
+- `JobManager.kept_folders(task_key=None)`: how many work folders of finished jobs are still there (including `busy` ones, which
+  were empty but could not be removed), their files and bytes, measured at the time of the call, per job and in total. It
+  removes nothing, does not follow links, and says when something could not be looked at. Not a tool for the model.
+
 ### Fix: citations written as a link with a particle, and addresses that end in a bracket
 - `[title](address)를`, `**address**를` and `(address)에서` are recognised under the same two conditions as before: the particle
   is on the fixed list as a whole, and what is left is a known address. A ")" that closes a "(" of the address itself, as in

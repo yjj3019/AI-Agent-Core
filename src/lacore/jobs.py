@@ -27,7 +27,8 @@ The supervisor enforces it itself, from the moment it starts, whether or not any
 Work folder: every job runs in a folder of its own made with `tempfile.mkdtemp` (owner only), outside the state folder.
 When the job ends an empty folder is removed; one that still holds files is kept and its location and file count are
 written to the job record (`leftover`). Nothing is removed silently: a kept folder goes only through `clean_workdir`,
-and is recorded as removed only when it is really gone. A path-shaped argument that points into the jobs
+and is recorded as removed only when it is really gone. `kept_folders` says how many there are and how much they hold.
+A path-shaped argument that points into the jobs
 folder is refused at start. That is a check on arguments, not a sandbox: an allowed program that builds a path itself
 is not stopped by it.
 
@@ -44,6 +45,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -118,6 +120,32 @@ def _resume_process(proc: subprocess.Popen) -> bool:
     nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
     nt.NtResumeProcess.restype = ctypes.c_long
     return nt.NtResumeProcess(int(proc._handle)) >= 0               # NTSTATUS: negative is a failure
+
+
+def _measure(path: str) -> "tuple[int, int, int]":
+    """(files, their bytes, entries that could not be looked at) under a folder, as it is now. Links are not followed; a
+    link to a folder is not a file. Bytes are the files' lengths, not what they take on the disk."""
+    files = size = unreadable = 0
+    todo = [path]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as it:
+                names = [e.path for e in it]
+        except OSError:
+            unreadable += 1
+            continue
+        for name in names:
+            try:
+                st = os.lstat(name)
+            except OSError:
+                unreadable += 1
+                continue
+            link = stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            if not link and stat.S_ISDIR(st.st_mode):
+                todo.append(name)
+            elif not (link and os.path.isdir(name)):
+                files, size = files + 1, size + st.st_size
+    return files, size, unreadable
 
 
 class JobManager:
@@ -305,6 +333,30 @@ class JobManager:
                 rec["workdir_state"] = "removed"
             self._save(rec)
             return not still_there
+
+    def kept_folders(self, task_key: str | None = None) -> dict:
+        """The work folders of finished jobs that are still on the disk, measured now; removes nothing. Both kinds count:
+        `kept` (files were left in it) and `busy` (it was empty but could not be removed). With `task_key`, only that task's.
+
+        folders, busy (of those), files, bytes; unreadable: entries that could not be looked at - when it is not 0 the totals
+        are a lower bound; gone: folders the records still name but that are no longer there (not in the totals);
+        jobs: [{id, state, path, files, bytes, unreadable}], the largest first."""
+        with self._lock:
+            recs = [self._refresh(r) for r in self._all() if task_key is None or r["task_key"] == str(task_key)]
+        rows, gone = [], 0
+        for rec in recs:                                            # without the lock: a large folder takes a while
+            if rec.get("workdir_state") not in ("kept", "busy"):
+                continue
+            path = (rec.get("leftover") or {}).get("path") or rec["workdir"]
+            if not os.path.lexists(path):
+                gone += 1
+                continue
+            files, size, unreadable = _measure(path)
+            rows.append({"id": rec["id"], "state": rec["workdir_state"], "path": path, "files": files, "bytes": size,
+                         "unreadable": unreadable})
+        rows.sort(key=lambda r: (-r["bytes"], r["id"]))
+        return {"folders": len(rows), "busy": sum(r["state"] == "busy" for r in rows), "files": sum(r["files"] for r in rows),
+                "bytes": sum(r["bytes"] for r in rows), "unreadable": sum(r["unreadable"] for r in rows), "gone": gone, "jobs": rows}
 
     # ---- public ------------------------------------------------------------------------------------------------
     def running(self) -> int:

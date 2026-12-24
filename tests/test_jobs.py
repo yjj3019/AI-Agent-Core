@@ -942,6 +942,113 @@ class OutputThatCannotBeSaved(unittest.TestCase):
         self.assertIn("the rest", jm.output(jid))
 
 
+class KeptFolders(unittest.TestCase):
+    """How many work folders are left and how much they hold. Records and folders are made by hand: no process is started."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="lacore-kept-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.jm = JobManager(self.d, CommandPolicy([]), workdir_root=self.d)
+        self.jm.dir.mkdir()
+
+    def job(self, n, files=None, task="t", busy=False, **rec):
+        """A job that has ended but that nobody has looked at yet, with these files in its folder."""
+        jid = f"{n:012x}"
+        path = os.path.join(self.d, f"work-{n}")
+        os.mkdir(path)
+        for name, size in (files or {}).items():
+            full = os.path.join(path, name)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(b"x" * size)
+        self.jm._path(jid, ".exit").write_text("0")
+        self.jm._save({"id": jid, "task_key": task, "argv": ["x"], "readonly": True, "pid": 1, "identity": "x", "started": time.time(),
+                       "status": "running", "exit_code": None, "ended": None, "reason": "", "seen": False, "workdir": path, **rec})
+        if busy:
+            with mock.patch("lacore.jobs.os.rmdir", side_effect=PermissionError(13, "in use")):
+                self.assertEqual(self.jm.status(jid)["workdir_state"], "busy")
+        return jid, path
+
+    def totals(self, task=None):
+        r = self.jm.kept_folders(task)
+        return {k: r[k] for k in ("folders", "busy", "files", "bytes", "unreadable", "gone")}
+
+    def test_nothing_kept_is_all_zero(self):
+        zero = dict.fromkeys(("folders", "busy", "files", "bytes", "unreadable", "gone"), 0)
+        self.assertEqual(self.totals(), zero)
+        self.job(1)                                                         # empty: removed when the job is looked at
+        self.assertEqual(self.totals(), zero)
+
+    def test_kept_and_busy_folders_are_counted_with_everything_in_them(self):
+        small, big = self.job(1, {"a": 10})[0], self.job(2, {"b": 100, os.path.join("sub", "deep", "c"): 5})[0]
+        busy, busy_path = self.job(3, busy=True)
+        self.assertEqual(self.totals(), {"folders": 3, "busy": 1, "files": 3, "bytes": 115, "unreadable": 0, "gone": 0})
+        rows = self.jm.kept_folders()["jobs"]
+        self.assertEqual([(r["id"], r["state"], r["files"], r["bytes"]) for r in rows],
+                         [(big, "kept", 2, 105), (small, "kept", 1, 10), (busy, "busy", 0, 0)])
+        self.assertEqual(rows[2]["path"], busy_path)
+
+    def test_the_folder_is_measured_as_it_is_now_and_nothing_is_changed(self):
+        (one, path), (two, away) = self.job(1, {"a": 10}), self.job(2, {"b": 7})
+        busy, busy_path = self.job(3, busy=True)
+        self.totals()
+        before = [self.jm._path(j).read_bytes() for j in (one, two, busy)]
+        with open(os.path.join(path, "later"), "wb") as f:
+            f.write(b"y" * 90)
+        with open(os.path.join(busy_path, "late"), "wb") as f:              # what held it wrote something after all
+            f.write(b"z" * 3)
+        shutil.rmtree(away)                                                 # someone removed it by hand
+        self.assertEqual(self.totals(), {"folders": 2, "busy": 1, "files": 3, "bytes": 103, "unreadable": 0, "gone": 1})
+        self.assertEqual([self.jm._path(j).read_bytes() for j in (one, two, busy)], before)
+        self.assertTrue(os.path.isdir(path) and os.path.isdir(busy_path))
+
+    def test_running_jobs_and_removed_folders_do_not_count(self):
+        self.job(1, {"a": 10}, pid=os.getpid(), identity=process_identity(os.getpid()))
+        self.jm._path(f"{1:012x}", ".exit").unlink()                        # still running
+        cleaned = self.job(2, {"b": 5})[0]
+        self.assertTrue(self.jm.clean_workdir(cleaned))
+        self.assertEqual(self.totals()["folders"], 0)
+        self.assertEqual(self.totals()["gone"], 0)
+
+    def test_a_task_sees_only_its_own(self):
+        self.job(1, {"a": 10}, task="mine")
+        self.job(2, {"b": 5}, task="other")
+        self.assertEqual((self.totals("mine")["folders"], self.totals("mine")["bytes"]), (1, 10))
+        self.assertEqual(self.totals()["folders"], 2)
+
+    def test_what_cannot_be_looked_at_is_said_and_the_rest_still_counts(self):
+        _, path = self.job(1, {"a": 10, os.path.join("locked", "b"): 5, "odd": 1})
+        self.totals()
+        scan, look = os.scandir, os.lstat
+
+        def scandir(p):
+            if str(p).endswith("locked"):
+                raise PermissionError(13, "no")
+            return scan(p)
+
+        def lstat(p, **kw):
+            if str(p).endswith("odd"):
+                raise PermissionError(13, "no")
+            return look(p, **kw)
+        with mock.patch("lacore.jobs.os.scandir", scandir), mock.patch("lacore.jobs.os.lstat", lstat):
+            self.assertEqual(self.totals(), {"folders": 1, "busy": 0, "files": 1, "bytes": 10, "unreadable": 2, "gone": 0})
+
+    def test_links_are_not_followed(self):
+        outside = os.path.join(self.d, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "huge"), "wb") as f:
+            f.write(b"x" * 5000)
+        _, path = self.job(1, {"a": 10})
+        link = os.path.join(path, "link")
+        if os.name == "nt":                                                 # a junction needs no special rights
+            import _winapi
+            _winapi.CreateJunction(outside, link)
+            self.addCleanup(os.rmdir, link)
+        else:
+            os.symlink(outside, link)
+        self.assertEqual((self.totals()["files"], self.totals()["bytes"]), (1, 10))
+
+
 @unittest.skipUnless(os.name == "nt", "job objects and suspended processes are Windows only")
 class WindowsStartFailures(unittest.TestCase):
     def setUp(self):
