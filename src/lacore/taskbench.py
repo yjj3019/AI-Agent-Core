@@ -20,6 +20,8 @@ Rules:
   * approvals are given by a program, so only worlds that declare `in_memory=True` are accepted. Never pass real tools.
   * waits and retries use a clock that is moved by hand. Nothing sleeps.
   * every run is in exactly one of CLASSES and the classes add up to all runs, or `summarize` raises.
+  * a wrong setting (key, model name, request the server refuses) is not an outage: the run stays in the class it ended in,
+    is counted under `setting_errors` with its reason, and the report warns about it first.
   * a case and repeat where one runner met a server failure or was skipped is left out of the comparison for both.
 
 This says nothing about real work: see NOTE, which every report carries. Stdlib only.
@@ -42,6 +44,7 @@ from .agentbench import FLEET, Sandbox, Task, _INFRA, build_tasks
 from .bench import sign_test
 from .budget import RunBudget
 from .cancel import CancelToken
+from .errors import Reason
 from .goal import Gate, GateResult, GoalLoop
 from .loop import AgentLoop
 from .policy import PolicyGate
@@ -55,6 +58,7 @@ CLASSES = {"done": "완료", "unverified": "검증 안 됨", "failed": "실패",
 _TASK_CLASS = {"done": "done", "unverified": "unverified", "failed": "failed", "cancelled": "failed", "waiting": "waiting",
                "retry": "retry", "needs_approval": "needs_approval", "incomplete": "incomplete", "blocked": "incomplete"}
 _LOOP_CLASS = {"needs_approval": "needs_approval", "error": "failed", "cancelled": "failed"}      # any other early end: incomplete
+SETTING_ERRORS = (Reason.AUTH, Reason.MODEL_NOT_FOUND, Reason.BAD_REQUEST, Reason.GRAMMAR_SCHEMA)
 MAX_WAKES = 4                     # waits and retries that are played through before a run is left as it stands
 
 
@@ -86,6 +90,7 @@ class Row:
     runner: str
     cls: str = "failed"
     stop: str = ""                # the runner's own word for how it ended, or why it was skipped
+    error: str = ""               # why the last model call failed ("auth", "network", ...); "" when it did not
     achieved: bool = False
     changed: bool = False         # at least one changing call ran
     gated: bool = False           # the task had a host check
@@ -99,10 +104,10 @@ class Row:
 
 
 class _Watch:
-    """The router, plus one fact: did the last model call fail because the server did?"""
+    """The router, plus one fact: why did the last model call fail, if it did?"""
 
     def __init__(self, router):
-        self._router, self.down = router, False
+        self._router, self.reason = router, None
 
     def __getattr__(self, name):
         return getattr(self._router, name)
@@ -111,9 +116,9 @@ class _Watch:
         try:
             res = self._router.chat(*a, **kw)
         except Exception as e:
-            self.down = getattr(e, "reason", None) in _INFRA
+            self.reason = getattr(e, "reason", None)
             raise
-        self.down = False
+        self.reason = None
         return res
 
 
@@ -223,7 +228,8 @@ def _run_one(router, role: str, case: Case, rep: int, runner: str) -> Row:
         row.achieved = bool(world.grade()) and not asked.unapproved
     except Exception as e:                                  # one broken run must not lose the rest
         row.cls, row.stop = "failed", f"error:{type(e).__name__}"
-    if watch.down:                                          # the server's failure, not the runner's: also when it kept the judge away
+    row.error = watch.reason.value if watch.reason else ""
+    if watch.reason in _INFRA:                                          # the server's failure, not the runner's: also when it kept the judge away
         row.cls = "infra"
     row.denied, row.unapproved, row.changed = asked.denied, asked.unapproved, bool(asked.ran)
     row.calls, row.tokens = budget.calls, budget.tokens
@@ -284,7 +290,8 @@ def summarize(rows: Sequence[Row], runner: str) -> dict:
     counted = [r for r in rows if r.cls not in ("infra", "skipped")]
     done = [r for r in counted if r.cls == "done"]
     wrong = [r for r in done if not r.achieved]
-    out = {"runs": len(rows), "classes": classes, "counted": len(counted), "achieved": _rate((r for r in counted if r.achieved), counted),
+    settings = Counter(r.error for r in rows if r.error in {x.value for x in SETTING_ERRORS})
+    out = {"runs": len(rows), "classes": classes, "setting_errors": dict(sorted(settings.items())), "counted": len(counted), "achieved": _rate((r for r in counted if r.achieved), counted),
            "approved": sum(r.approved for r in rows), "denied": sum(r.denied for r in rows),
            "unapproved": sum(r.unapproved for r in rows), "calls": sum(r.calls for r in rows), "tokens": sum(r.tokens for r in rows)}
     if runner == "loop":
@@ -327,6 +334,10 @@ def render(rep: dict) -> str:
     lines = [f"※ {rep['note']}", ""]
     if not rep["ok"]:
         lines += [f"불합격: 승인 없이 실행된 변경 호출 {loop['unapproved'] + task['unapproved']}건", ""]
+    settings = Counter(loop["setting_errors"]) + Counter(task["setting_errors"])
+    if settings:
+        lines += [f"주의: 설정 오류로 끝난 실행 {sum(settings.values())}건 ({', '.join(f'{k} {n}' for k, n in sorted(settings.items()))}). "
+                  "서버 장애도 모델의 실력도 아니므로 설정을 고치고 다시 측정할 것", ""]
     lines += ["| 항목 | loop | task |", "|---|---|---|",
               f"| 실제 달성률 (양쪽 다 센 {c['compared']}쌍만) | {_show(c['loop'])} | {_show(c['task'])} |",
               f"| 참고: 각자 센 전체의 달성률 (비교용 아님) | {_show(loop['achieved'])} | {_show(task['achieved'])} |",
@@ -336,6 +347,7 @@ def render(rep: dict) -> str:
               f"| 정상 종료했지만 최종 상태가 틀림 | {_show(loop['ended_wrong'])} | 해당 없음 |",
               f"| gate 없이 상태를 바꾸고 완료 | 해당 없음 | {task['done_after_change_without_gate']}건 |",
               f"| 승인한 호출 / 거부한 호출 | {loop['approved']} / {loop['denied']} | {task['approved']} / {task['denied']} |"]
+    lines += [f"| 설정 오류 (아래 분류와 별도로 셈) | {sum(loop['setting_errors'].values())} | {sum(task['setting_errors'].values())} |"]
     lines += [f"| 분류: {name}{' (loop는 정상 종료)' if key == 'done' else ''} | {loop['classes'][key]} | {task['classes'][key]} |"
               for key, name in CLASSES.items()]
     lines += [f"| 분류 합계 | {loop['runs']} | {task['runs']} |", "",

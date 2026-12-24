@@ -8,7 +8,8 @@
   itself, its R1 to R5 runners and its result format are unchanged.
 - Reported separately: how often the work was really done (both), completed, wrongly reported as done, not verified, done
   after a change without a host check (task), and ended normally with a wrong end state (loop). Every run is in exactly one
-  class. An outage or a skip on one side leaves that task and repeat out of the comparison for both.
+  class. An outage or a skip on one side leaves that task and repeat out of the comparison for both. A wrong setting (key,
+  model name, refused request) is not an outage: it is counted by reason, and the report warns about it first.
 - The grader is never the host check, waits and retries use a clock moved by hand, and a world that does not declare its
   tools as in-memory is refused, because approvals are given by a program.
 - Limits: fake tools only, so the numbers say nothing about real work, and every report starts with that. Checked with

@@ -172,6 +172,47 @@ class Runs(unittest.TestCase):
         row, _ = one("loop", [LLMError(Reason.AUTH, "no key")])
         self.assertEqual(row.cls, "failed")                                 # a wrong key is not an outage
 
+    def test_a_task_that_used_up_its_retries_is_an_outage(self):
+        row, m = one("task", [down()])
+        self.assertEqual((row.stop, row.cls, row.error, row.wakes, row.waited), ("failed", "infra", "network", 3, 1260.0))
+        self.assertEqual(len(m.seen), 4)
+
+    def test_a_task_that_used_up_its_rounds_on_an_outage_after_a_tool_call_is_an_outage(self):
+        for reason in (Reason.NETWORK, Reason.TIMEOUT, Reason.OVERLOADED, Reason.RATE_LIMIT, Reason.SERVER):
+            row, _ = one("task", [c("note", text="right"), LLMError(reason, "gone")])
+            self.assertEqual((row.stop, row.cls, row.error, row.changed), ("incomplete", "infra", reason.value, True))
+
+    def test_an_outage_that_passed_is_not_held_against_the_run(self):
+        replies = [c("note", text="right"), down(), "saved", OK]
+        m = Script()
+
+        def chat(role, messages, tools=None, **kw):
+            r = replies.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            m.replies = [r]
+            return Script.chat(m, role, messages, tools, **kw)
+        m.chat = chat
+        row = TB._run_one(m, "general", case(), 0, "task")
+        self.assertEqual((row.cls, row.error, row.achieved), ("done", "", True))
+
+    def test_a_wrong_setting_is_shown_as_such_and_not_as_an_outage(self):
+        for reason in (Reason.AUTH, Reason.MODEL_NOT_FOUND, Reason.BAD_REQUEST, Reason.GRAMMAR_SCHEMA):
+            rep = TB.run_cases(Model({"task": [LLMError(reason, "refused")]}), "general", [case("a"), case("b")], max_total_calls=1000)
+            self.assertEqual([(r["cls"], r["error"]) for r in rep["rows"]], [("failed", reason.value)] * 4)
+            self.assertEqual([rep["summary"][r]["setting_errors"] for r in TB.RUNNERS], [{reason.value: 2}] * 2)
+            self.assertEqual(rep["comparison"]["left_out"], 0)
+            text = TB.render(rep)
+            self.assertIn(f"설정 오류로 끝난 실행 4건 ({reason.value} 4)", text)
+            self.assertIn("| 설정 오류 (아래 분류와 별도로 셈) | 2 | 2 |", text)
+        row, _ = one("task", [c("note", text="right"), "saved"], judge=(LLMError(Reason.MODEL_NOT_FOUND, "no such model"),))
+        self.assertEqual((row.cls, row.error), ("unverified", "model_not_found"))            # only the judge's model is wrong
+
+    def test_outages_are_not_counted_as_wrong_settings(self):
+        rep = TB.run_cases(Model({"task": [down()]}), "general", [case()], max_total_calls=1000)
+        self.assertEqual([rep["summary"][r]["setting_errors"] for r in TB.RUNNERS], [{}, {}])
+        self.assertNotIn("설정 오류로 끝난", TB.render(rep))
+
     def test_only_worlds_declared_as_in_memory_are_run(self):
         for flag in (False, None, 1, "yes"):
             with self.assertRaises(ValueError):
