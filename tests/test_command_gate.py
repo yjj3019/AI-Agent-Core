@@ -28,8 +28,7 @@ def run(code, **kw):
 
 class Stopping(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.mkdtemp(prefix="lacore-gatetest-")
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.d = H.own_temp(self, "lacore-gatetest-")
         self.pidfile = os.path.join(self.d, "pids")
         self.script = os.path.join(self.d, "tree.py")
         with open(self.script, "w") as f:

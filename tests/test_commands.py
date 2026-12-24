@@ -296,8 +296,7 @@ class HowSureTheStopIs(unittest.TestCase):
     """The messages claim no more than was seen to happen."""
 
     def setUp(self):
-        self.d = tempfile.mkdtemp(prefix="lacore-stop-")
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.d = H.own_temp(self, "lacore-stop-")
         self.pidfile = os.path.join(self.d, "pids")
         self.script = os.path.join(self.d, "tree.py")
         with open(self.script, "w") as f:

@@ -2,8 +2,10 @@
 import contextlib
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from unittest import mock
 
@@ -56,6 +58,21 @@ def end(marked):
         if identity is not None and process_identity(p) == identity:
             with contextlib.suppress(OSError):
                 os.kill(p, 9)
+
+
+def own_temp(test, prefix):
+    """A folder for this test in which the code under test also makes its temporary folders. Call it first in setUp: cleanups
+    run in reverse, so the processes the test started are ended before the folder is removed. The test fails if it stays."""
+    d = tempfile.mkdtemp(prefix=prefix)
+
+    def remove():
+        shutil.rmtree(d, ignore_errors=True)                # Windows keeps the files of an ended process for a moment
+        return not os.path.exists(d)
+    test.addCleanup(lambda: test.assertTrue(until(remove), "the test leaves its temporary folder behind"))
+    patch = mock.patch.object(tempfile, "tempdir", d)
+    patch.start()
+    test.addCleanup(patch.stop)
+    return d
 
 
 @contextlib.contextmanager
