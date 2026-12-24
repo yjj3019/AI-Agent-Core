@@ -41,6 +41,10 @@ SECRET_ENV = re.compile(r"(?i)(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)
 OUTPUT_HEAD = 3000
 OUTPUT_TAIL = 3000
 TAIL_MARGIN = 64 << 10                                          # read more than is shown, see redacted_tail
+CLEAN_WAIT = 2.0                                                # how long a folder is tried again, see until_gone
+SECRET_MIN = 4                                                  # shorter values turn up in ordinary output by chance
+SECRET_ANYWHERE = 8                                             # from this length on a value is also found inside a word
+PLAIN_WORDS = {"true", "false", "none", "null"}                 # what a switch like AUTH_ENABLED holds: never a secret
 POLL = 0.025                                                    # how often a running command's output size is looked at
 
 
@@ -143,16 +147,62 @@ def _head_and_tail(path: str) -> "tuple[str, bool]":
     return f"{head[:OUTPUT_HEAD]}\n[... {size - len(head[:OUTPUT_HEAD].encode()) - len(tail[-OUTPUT_TAIL:].encode())} bytes cut ...]\n{tail[-OUTPUT_TAIL:]}", True
 
 
-def redacted_tail(path: str, chars: int) -> str:
-    """The last `chars` characters of an output file. Secrets are taken out before the text is cut to size: a cut between
-    a name and its value would leave the value alone, and then nothing would recognise it."""
+def until_gone(remove: Callable[[], object], path: str) -> bool:
+    """Call `remove` until `path` is gone, for at most CLEAN_WAIT seconds; says whether it is. Windows keeps the files and the
+    folder of a process that was just stopped in use for a moment (0.01 to 0.2 s measured). Never raises an Exception, so it
+    cannot replace the error that led here."""
+    end = time.monotonic() + CLEAN_WAIT
+    while True:
+        with contextlib.suppress(Exception):
+            remove()
+        if not os.path.lexists(path):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(POLL)
+
+
+@contextlib.contextmanager
+def output_folder(prefix: str):
+    """A private temporary folder for the output of one command, removed afterwards. It stays only if something still uses
+    it after CLEAN_WAIT seconds, such as a background process the command left behind."""
+    folder = tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True)
+    try:
+        yield folder.name
+    finally:
+        until_gone(folder.cleanup, folder.name)
+
+
+def _secret_parts(secrets: Sequence[str]) -> list[str]:
+    """What to look for: every value, and each line of a value that has several (output may end its lines differently)."""
+    parts = {p.strip() for s in secrets for p in (s, *s.splitlines())}
+    return sorted((p for p in parts if len(p) >= SECRET_MIN and p.casefold() not in PLAIN_WORDS), key=len, reverse=True)
+
+
+def _hide(text: str, parts: Sequence[str]) -> str:
+    """`text` without these values. One shorter than SECRET_ANYWHERE counts only as a word of its own: "pass" must not
+    break up "password=...", which `redact` recognises by that name."""
+    if not parts:
+        return text
+    return re.sub("|".join(re.escape(p) if len(p) >= SECRET_ANYWHERE else rf"(?<![^\W_]){re.escape(p)}(?![^\W_])"
+                           for p in parts), "[REDACTED]", text)
+
+
+def redacted_tail(path: str, chars: int, secrets: Sequence[str] = ()) -> str:
+    """The last `chars` characters of an output file, without `secrets` (values known to be secret) and without what `redact`
+    recognises. Both are taken out before the text is cut to size: a cut through a value, or between a name and its value,
+    would leave something that is no longer recognised."""
+    parts = _secret_parts(secrets)
     with open(path, "rb") as f:
         start = max(0, os.path.getsize(path) - 4 * chars - TAIL_MARGIN)
         f.seek(start)
         text = f.read().decode("utf-8", "replace")
     if start and "\n" in text:
         text = text.split("\n", 1)[1]                               # the first line may have lost its beginning
-    return redact(text)[-chars:]
+    elif start:                                                     # one long line: drop the end of a value it starts in
+        text = text.lstrip("\ufffd")
+        text = text[max((n for p in parts for n in range(1, len(p)) if text.startswith(p[-n:])), default=0):]
+    return redact(_hide(text, parts))[-chars:]
 
 
 def run_limited(argv: Sequence[str], env: dict, cwd: str | None, limit: float | None, max_output: int, out_path: str,
@@ -201,7 +251,7 @@ def run_checked(policy: CommandPolicy, argv, readonly: bool | None = None) -> st
     TimeoutError (the effect of a non-read-only command is then unknown); so does output past `policy.max_output`
     (OutputLimitError). Output goes through a private temp file whose size is looked at while the command runs."""
     exe_argv, env, rule = policy.prepare(argv, readonly)
-    with tempfile.TemporaryDirectory(prefix="lacore-cmd-", ignore_cleanup_errors=True) as d:   # a killed child may hold the file a moment longer; that must not replace the real error
+    with output_folder("lacore-cmd-") as d:
         out_path = os.path.join(d, "out")
         code = run_limited(exe_argv, env, d, rule.max_runtime, policy.max_output, out_path)
         text, cut = _head_and_tail(out_path)

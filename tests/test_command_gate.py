@@ -93,8 +93,66 @@ class Stopping(unittest.TestCase):
         self.assertTrue(H.all_gone(ids), "still running after an interrupt")
 
 
+class OutputFolder(unittest.TestCase):
+    """The folder with the output of a command is gone afterwards, also when the command had to be stopped."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="lacore-gatetest-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.object(tempfile, "tempdir", self.d)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_nothing_stays_after_a_stop(self):
+        for _ in range(3):
+            self.assertFalse(run("import time; time.sleep(60)", timeout=1).ok)
+            with self.assertRaises(TimeoutError):
+                commands.run_checked(commands.CommandPolicy([commands.CommandRule(PY, lambda a: True, max_runtime=1)]),
+                                     [PY, "-c", "__import__('time').sleep(60)"])
+        self.assertEqual(os.listdir(self.d), [])
+
+    def locked(self, times):
+        """TemporaryDirectory.cleanup does nothing the first `times` times, as when a file in it is still in use."""
+        real, calls = tempfile.TemporaryDirectory.cleanup, []
+
+        def cleanup(folder):
+            calls.append(1)
+            if len(calls) > times:
+                return real(folder)
+            folder._finalizer.detach()                                      # as the real one: nothing else removes it later
+        return mock.patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup), calls
+
+    def test_a_folder_in_use_for_a_moment_is_tried_again(self):
+        patch, calls = self.locked(3)
+        with patch, commands.output_folder("x-") as d:
+            pass
+        self.assertFalse(os.path.exists(d))
+        self.assertEqual(len(calls), 4)
+
+    def test_a_folder_that_stays_in_use_is_given_up_after_the_limit(self):
+        patch, calls = self.locked(10 ** 9)
+        started = time.monotonic()
+        with patch, mock.patch.object(commands, "CLEAN_WAIT", 0.3), commands.output_folder("x-") as d:
+            pass
+        self.assertGreater(len(calls), 1)
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertTrue(os.path.isdir(d))
+
+    def test_a_failed_removal_does_not_replace_the_real_error(self):
+        def cleanup(folder):
+            raise PermissionError("in use")
+        with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup), mock.patch.object(commands, "CLEAN_WAIT", 0.1):
+            with self.assertRaises(TimeoutError) as cm, commands.output_folder("x-"):
+                raise TimeoutError("the real one")
+            self.assertEqual(str(cm.exception), "the real one")
+            r = run("import time; time.sleep(60)", timeout=1)
+        self.assertIn("after 1 s", r.feedback)
+
+
 class Environment(unittest.TestCase):
-    SHOW = "import os; print('seen', os.environ.get('DEMO_API_TOKEN'), os.environ.get('DEMO_PLAIN')); raise SystemExit(1)"
+    SHOW = ("import os; print('seen', os.environ.get('DEMO_API_TOKEN') == 'fake-value-123', os.environ.get('DEMO_API_TOKEN'), "
+            "os.environ.get('DEMO_PLAIN')); raise SystemExit(1)")
 
     def setUp(self):
         p = mock.patch.dict(os.environ, {"DEMO_API_TOKEN": "fake-value-123", "DEMO_PLAIN": "plain"})
@@ -102,10 +160,11 @@ class Environment(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_a_secret_looking_variable_does_not_reach_the_check(self):
-        self.assertIn("seen None plain", run(self.SHOW).feedback)
+        self.assertIn("seen False None plain", run(self.SHOW).feedback)
 
     def test_the_host_can_name_the_variables_a_check_needs(self):
-        self.assertIn("seen fake-value-123 plain", run(self.SHOW, env_allow=["DEMO_API_TOKEN", "DEMO_NOT_SET"]).feedback)
+        r = run(self.SHOW, env_allow=["DEMO_API_TOKEN", "DEMO_PLAIN", "DEMO_NOT_SET"])
+        self.assertIn("seen True [REDACTED] plain", r.feedback)             # it got the value; only the feedback hides it
 
     @unittest.skipUnless(os.name == "nt", "variable names ignore case on Windows only")
     def test_a_name_in_another_case_is_the_same_variable(self):
@@ -118,6 +177,50 @@ class Environment(unittest.TestCase):
     def test_one_string_is_not_a_list_of_names(self):
         with self.assertRaises(TypeError):
             command_gate([PY], env_allow="DEMO_API_TOKEN")
+
+
+class HiddenValues(unittest.TestCase):
+    """The value of an allowed variable with a secret-looking name does not reach the feedback, whatever stands around it."""
+
+    def tail(self, output, *secrets, chars=3000):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out")
+            with open(path, "wb") as f:
+                f.write(output.encode())
+            return commands.redacted_tail(path, chars, secrets)
+
+    def test_the_bare_value_is_hidden_in_both_streams(self):
+        with mock.patch.dict(os.environ, {"DEMO_API_TOKEN": "fake-value-123", "DEMO_AUTH": "second-one-456"}):
+            r = run("import os, sys; print('a', os.environ['DEMO_API_TOKEN']); print('b' + os.environ['DEMO_AUTH'] + 'c', file=sys.stderr);"
+                    " sys.exit(1)", env_allow=["DEMO_API_TOKEN", "DEMO_AUTH"])
+        self.assertIn("a [REDACTED]", r.feedback)
+        self.assertIn("b[REDACTED]c", r.feedback)
+
+    def test_it_is_hidden_before_the_text_is_cut(self):
+        self.assertEqual(self.tail("Q" * 40 + "end", "Q" * 40, chars=8), "CTED]end")
+        long = "-".join(str(n) for n in range(1000, 1400))
+        out = self.tail(long * 60 + "end", long)                            # what is read starts inside a value
+        self.assertRegex(out, r"\A(\[REDACTED\]){30,}end\Z")
+
+    def test_the_longest_value_goes_first(self):
+        self.assertEqual(self.tail("x long-secret-and-more y", "long-secret", "long-secret-and-more"), "x [REDACTED] y")
+
+    def test_a_value_with_several_lines_is_hidden_line_by_line(self):
+        self.assertEqual(self.tail("BEGIN\r\nline-one-1\r\nline-two-2\r\nok", "line-one-1\nline-two-2\n"),
+                         "BEGIN\r\n[REDACTED]\r\n[REDACTED]\r\nok")
+
+    def test_short_values(self):
+        self.assertEqual(self.tail("exit 1 of 123", "1", "123", ""), "exit 1 of 123")        # by chance everywhere: left alone
+        self.assertEqual(self.tail("got True, none", "true", "None"), "got True, none")     # what a switch holds
+        self.assertEqual(self.tail("pin 4821 x_4821 a4821", "4821"), "pin [REDACTED] x_[REDACTED] a4821")
+        self.assertEqual(self.tail("a1234567b", "1234567"), "a1234567b")
+        self.assertEqual(self.tail("a12345678b", "12345678"), "a[REDACTED]b")
+
+    def test_a_short_value_does_not_break_a_name_that_redact_knows(self):
+        self.assertNotIn("hunter", self.tail("password=hunter-two", "pass"))
+
+    def test_a_value_is_taken_as_text_not_as_a_pattern(self):
+        self.assertEqual(self.tail("a.c+(d)e|f abcxdxe", "a.c+(d)e|f"), "[REDACTED] abcxdxe")
 
 
 class Feedback(unittest.TestCase):

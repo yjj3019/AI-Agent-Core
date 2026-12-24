@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fix: no output folder stays behind after a command was stopped, and allowed secrets do not reach the feedback
+- On Windows the output of a command that was just stopped is still in use for a moment, so removing its temporary folder
+  failed without a word: `run_command` and `command_gate` left the folder, with the output as it was, in the system's
+  temporary folder nearly every time. The removal is now tried again for up to 2 seconds. A failed removal never replaces
+  the error of the command. Folders left by earlier versions (`lacore-cmd-*`, `lacore-gate-*`) are not touched.
+- `command_gate`: the value of a variable in `env_allow` whose name suggests a secret is taken out of the feedback wherever
+  it stands, before the text is cut. Values under 4 characters and the words true, false, none and null are left alone
+  (they turn up in ordinary output by chance); one of 4 to 7 characters counts only as a word of its own.
+- Limits: a background process that the command left behind and that keeps the output open still leaves the folder there, and
+  the call then takes up to 2 seconds longer. A value printed in another form (base64, URL-encoded, split up) is not found.
+
 ### Fix: a check run by `command_gate` is stopped with everything it started, and does not see or show secrets
 - At the time limit only the check itself was stopped. What it had started ran on, and on Windows the gate did not return
   until that had ended too (limit 4 s, returned after 18 s). Now the whole process tree is stopped, the gate does not wait
@@ -21,8 +32,7 @@ What a host has to look at:
   them, and does not show what they write later.
 - The feedback for a time limit reads "the check did not finish: stopped after 300 s (...)" instead of "the check could not
   run: TimeoutExpired".
-- Limit: `redact` knows a secret by its shape or by the name in front of it. A variable the host allowed and the check
-  prints as a bare value still reaches the feedback.
+- Limit: `redact` knows a secret by its shape or by the name in front of it (for allowed variables see the entry above).
 
 ### Fix: work folders recorded as `busy` can be removed on request
 - `JobManager.clean_workdir` also accepts `busy` folders: no files, but not removed when the job ended, because something
