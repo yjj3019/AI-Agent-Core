@@ -1010,6 +1010,64 @@ class KeptFolders(unittest.TestCase):
         self.assertEqual(self.totals()["folders"], 0)
         self.assertEqual(self.totals()["gone"], 0)
 
+    def test_a_busy_folder_is_removed_on_request_and_only_then(self):
+        jid, path = self.job(1, busy=True)
+        self.jm.status(jid)
+        self.totals()
+        self.assertTrue(os.path.isdir(path))                                # looking at it removes nothing
+        self.assertFalse(self.jm.clean_workdir(jid, "someone else"))
+        self.assertTrue(os.path.isdir(path))
+        self.assertTrue(self.jm.clean_workdir(jid, "t"))
+        rec = self.jm.status(jid)
+        self.assertEqual((rec["workdir_state"], rec["leftover"]["files"], rec["leftover"]["removed_files"]), ("removed", 0, 0))
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(self.jm.clean_workdir(jid))                        # nothing left to remove
+        self.assertEqual((self.totals()["folders"], self.totals()["gone"]), (0, 0))
+
+    def test_a_job_that_made_only_empty_subfolders_is_busy_and_can_be_cleaned(self):
+        jid, path = self.job(1)
+        os.makedirs(os.path.join(path, "a", "b"))
+        rec = self.jm.status(jid)
+        self.assertEqual((rec["workdir_state"], rec["leftover"]["files"]), ("busy", 0))
+        self.assertTrue(os.path.isdir(os.path.join(path, "a", "b")))        # not removed by itself
+        self.assertEqual((self.totals()["folders"], self.totals()["busy"]), (1, 1))
+        self.assertTrue(self.jm.clean_workdir(jid))
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(self.jm.status(jid)["workdir_state"], "removed")
+
+    def test_a_busy_folder_that_cannot_be_removed_stays_busy_and_can_be_tried_again(self):
+        jid, path = self.job(1, busy=True)
+        for name in ("late", "later"):                                      # what held it wrote something after all
+            with open(os.path.join(path, name), "wb") as f:
+                f.write(b"z")
+
+        def state():
+            rec = self.jm._load(jid)
+            return rec["workdir_state"], rec["leftover"]["files"], rec["leftover"]["removed_files"]
+        with mock.patch("lacore.jobs.shutil.rmtree"):                       # nothing could be removed
+            self.assertFalse(self.jm.clean_workdir(jid))
+        self.assertEqual(state(), ("busy", 2, 0))
+        with mock.patch("lacore.jobs.shutil.rmtree", lambda p, **k: os.unlink(os.path.join(p, "late"))):     # only a part
+            self.assertFalse(self.jm.clean_workdir(jid))
+        self.assertEqual(state(), ("busy", 1, 1))
+        self.assertTrue(self.jm.clean_workdir(jid))
+        self.assertEqual(state(), ("removed", 0, 2))
+        self.assertFalse(os.path.exists(path))
+
+    def test_files_that_came_after_the_job_ended_are_counted_as_removed(self):
+        jid, path = self.job(1, busy=True)
+        for name in ("late", "later"):
+            with open(os.path.join(path, name), "wb") as f:
+                f.write(b"z")
+        self.assertTrue(self.jm.clean_workdir(jid))
+        self.assertEqual(self.jm._load(jid)["leftover"]["removed_files"], 2)
+
+    def test_the_folder_of_a_running_job_is_not_removed(self):
+        jid, path = self.job(1, pid=os.getpid(), identity=process_identity(os.getpid()), workdir_state="busy")
+        self.jm._path(jid, ".exit").unlink()
+        self.assertFalse(self.jm.clean_workdir(jid))
+        self.assertTrue(os.path.isdir(path))
+
     def test_a_task_sees_only_its_own(self):
         self.job(1, {"a": 10}, task="mine")
         self.job(2, {"b": 5}, task="other")
