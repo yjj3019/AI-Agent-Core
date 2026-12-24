@@ -135,7 +135,7 @@ class Feedback(unittest.TestCase):
         self.assertIn("end", r.feedback)
 
     def test_long_output_does_not_push_the_error_out(self):
-        r = run("import sys; sys.stderr.write('REASON'); sys.stderr.flush(); print('x' * 9000); sys.exit(1)", tail_chars=200)
+        r = run("import sys; sys.stderr.write('y' * 9000 + 'REASON'); sys.stderr.flush(); print('x' * 9000); sys.exit(1)", tail_chars=200)
         self.assertIn("REASON", r.feedback)
         self.assertLess(len(r.feedback), 260)
 
