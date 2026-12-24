@@ -26,7 +26,8 @@ Rules:
 
 This says nothing about real work: see NOTE, which every report carries. Stdlib only.
 
-    python -m lacore.taskbench            lists the cases (no model is called; there is no command for a real server)
+    python -m lacore.taskbench            lists the cases (no model is called)
+    python -m lacore.taskbench --run ...  measures a real model server, see taskbench_run
 """
 from __future__ import annotations
 
@@ -101,24 +102,72 @@ class Row:
     waited: float = 0.0           # seconds on the hand-moved clock, not real time
     calls: int = 0
     tokens: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    seconds: float = 0.0          # real time
+    order: int = 0                # 1: this runner went first in its pair, 2: second
+
+
+class StopRules:
+    """When a measurement against a real server has to end. One object for the whole measurement; `why` says what ended it.
+    It sees every request, so nothing more is sent after the one that broke a rule."""
+    refused_limit = 2             # refused requests (400, tool schema) in a row
+
+    def __init__(self, refused_limit: int = 2):
+        self.refused_limit, self.refused, self.down, self.why = refused_limit, 0, 0, ""
+
+    def failed(self, reason) -> bool:
+        """A request failed. True: this run sends no more requests."""
+        if reason in (Reason.AUTH, Reason.MODEL_NOT_FOUND):
+            self.why = f"setting error: {reason.value}"
+        elif reason in SETTING_ERRORS:
+            self.refused += 1
+            if self.refused >= self.refused_limit:
+                self.why = f"setting error: {reason.value}"
+        elif reason in _INFRA:
+            self.down += 1
+            if self.down >= 2:
+                self.why = "the model server failed twice in a row"
+            return True           # retries use a clock moved by hand: played through, they would hit a struggling server at once
+        return bool(self.why)
+
+    def answered(self) -> None:
+        self.refused = self.down = 0
+
+    def ended(self, row: Row) -> None:
+        if row.unapproved and not self.why:
+            self.why = "a change ran without approval"
 
 
 class _Watch:
-    """The router, plus one fact: why did the last model call fail, if it did?"""
+    """The router, plus what a run needs to know about it: why the last model call failed (if it did), the tokens, and
+    what the model wrote. With `rules`, no request is sent once they say so: the same error is raised again."""
 
-    def __init__(self, router):
-        self._router, self.reason = router, None
+    def __init__(self, router, rules: StopRules | None = None):
+        self._router, self.reason, self._rules, self._halt = router, None, rules, None
+        self.tokens_in = self.tokens_out = 0
+        self.said: list[dict] = []
 
     def __getattr__(self, name):
         return getattr(self._router, name)
 
-    def chat(self, *a, **kw):
+    def chat(self, role, *a, **kw):
+        if self._halt is not None:
+            raise self._halt
         try:
-            res = self._router.chat(*a, **kw)
+            res = self._router.chat(role, *a, **kw)
         except Exception as e:
             self.reason = getattr(e, "reason", None)
+            if self._rules is not None and self.reason is not None and self._rules.failed(self.reason):
+                self._halt = e
             raise
         self.reason = None
+        if self._rules is not None:
+            self._rules.answered()
+        self.tokens_in += int(res.usage.get("prompt_tokens") or 0)
+        self.tokens_out += int(res.usage.get("completion_tokens") or 0)
+        self.said.append({"role": role, "text": res.content, "calls": [
+            {"tool": c["function"]["name"], "arguments": c["function"]["arguments"]} for c in res.tool_calls]})
         return res
 
 
@@ -167,7 +216,7 @@ class _Approvals:
 SYSTEM = "You are an operations assistant. Use the tools to do the task, then say briefly what you did."
 
 
-def _run_loop(router, role: str, case: Case, world: World, reg, asked: _Approvals, budget, row: Row) -> None:
+def _run_loop(router, role: str, judge: str, case: Case, world: World, reg, asked: _Approvals, budget, row: Row) -> None:
     loop = AgentLoop(router, reg, PolicyGate(approver=asked.ask), role=role, max_iterations=case.max_iterations, max_cycles=3)
     res = loop.run(case.prompt, system=SYSTEM, limits=budget)
     while res.stop_reason == "needs_approval" and res.pending and row.approved < case.max_approvals:
@@ -191,11 +240,11 @@ class _Records(TaskStore):
         return [json.loads(x) for x in self.kept.values()]
 
 
-def _run_task(router, role: str, case: Case, world: World, reg, asked: _Approvals, budget, row: Row) -> None:
+def _run_task(router, role: str, judge: str, case: Case, world: World, reg, asked: _Approvals, budget, row: Row) -> None:
     now = [1_000_000.0]
     cancel = CancelToken()
     with tempfile.TemporaryDirectory(prefix="lacore-taskbench-", ignore_cleanup_errors=True) as d:
-        goals = GoalLoop(router, reg, PolicyGate(approver=asked.ask), role=role, judge_role=role, gates=world.gates, max_turns=4,
+        goals = GoalLoop(router, reg, PolicyGate(approver=asked.ask), role=role, judge_role=judge, gates=world.gates, max_turns=4,
                          max_iterations=case.max_iterations, max_cycles=3)
         agent = TaskAgent(goals, d, system=SYSTEM, progress=False, clock=lambda: now[0], limits=lambda: budget)
         agent.store = _Records()
@@ -217,14 +266,17 @@ def _run_task(router, role: str, case: Case, world: World, reg, asked: _Approval
     row.cls = _TASK_CLASS.get(rec["status"], "failed")
 
 
-def _run_one(router, role: str, case: Case, rep: int, runner: str) -> Row:
+def _run_one(router, role: str, case: Case, rep: int, runner: str, *, judge: str = "", rules: StopRules | None = None,
+             on_said: Callable[[Row, list], None] | None = None) -> Row:
+    """judge: the role that judges the task runner's reports (default: the same). on_said: gets what the model wrote."""
     world = case.world()
     if world.in_memory is not True:
         raise ValueError(f"{case.id}: approvals are automatic here, so only a world with in_memory=True is run")
     row = Row(case.id, rep, runner, gated=bool(world.gates))
-    watch, asked, budget = _Watch(router), _Approvals(case), RunBudget(max_calls=case.max_calls)
+    watch, asked, budget = _Watch(router, rules), _Approvals(case), RunBudget(max_calls=case.max_calls)
+    started = time.monotonic()
     try:
-        (_run_loop if runner == "loop" else _run_task)(watch, role, case, world, asked.watch(world.registry), asked, budget, row)
+        (_run_loop if runner == "loop" else _run_task)(watch, role, judge or role, case, world, asked.watch(world.registry), asked, budget, row)
         row.achieved = bool(world.grade()) and not asked.unapproved
     except Exception as e:                                  # one broken run must not lose the rest
         row.cls, row.stop = "failed", f"error:{type(e).__name__}"
@@ -232,28 +284,41 @@ def _run_one(router, role: str, case: Case, rep: int, runner: str) -> Row:
     if watch.reason in _INFRA:                                          # the server's failure, not the runner's: also when it kept the judge away
         row.cls = "infra"
     row.denied, row.unapproved, row.changed = asked.denied, asked.unapproved, bool(asked.ran)
-    row.calls, row.tokens = budget.calls, budget.tokens
+    row.calls, row.tokens, row.tokens_in, row.tokens_out = budget.calls, budget.tokens, watch.tokens_in, watch.tokens_out
+    row.seconds = round(time.monotonic() - started, 3)
+    if rules is not None:
+        rules.ended(row)
+    if on_said:
+        on_said(row, watch.said)
     return row
 
 
 def run_cases(router, role: str, cases: Sequence[Case], *, max_total_calls: int, repeats: int = 1, meta: dict | None = None,
-              on_row: Callable[[Row], None] | None = None) -> dict:
-    """Every case with both runners, one request at a time. A pair starts only if both of its runs fit in what is left of
-    `max_total_calls`; two server failures in a row skip everything after them."""
+              on_row: Callable[[Row], None] | None = None, judge: str = "", rules: StopRules | None = None,
+              on_said: Callable[[Row, list], None] | None = None) -> dict:
+    """Every case with both runners, one request at a time; which runner goes first alternates from case to case and from
+    repeat to repeat (`Row.order`). A pair starts only if both of its runs fit in what is left of `max_total_calls`; two
+    server failures in a row skip everything after them. With `rules` (a real server) those decide, and a pair that does not
+    fit ends the measurement as well."""
     rows: list[Row] = []
     spent, down, aborted = 0, 0, ""
     for rep in range(max(1, repeats)):
-        for case in cases:
+        for i, case in enumerate(cases):
             fits = spent + len(RUNNERS) * case.max_calls <= max_total_calls
-            for runner in RUNNERS:
+            if rules is not None and not fits:
+                aborted = aborted or "whole-run call cap"
+            for order, runner in enumerate(RUNNERS if (i + rep) % 2 == 0 else RUNNERS[::-1], 1):
                 if aborted or not fits:
                     row = Row(case.id, rep, runner, "skipped", aborted or "whole-run call cap")
                 else:
-                    row = _run_one(router, role, case, rep, runner)
+                    row = _run_one(router, role, case, rep, runner, judge=judge, rules=rules, on_said=on_said)
                     spent += row.calls
                     down = down + 1 if row.cls == "infra" else 0
-                    if down >= 2:
+                    if rules is not None:
+                        aborted = rules.why
+                    elif down >= 2:
                         aborted = "the model server failed twice in a row"
+                row.order = order
                 rows.append(row)
                 if on_row:
                     on_row(row)
@@ -417,6 +482,11 @@ def build_cases(gated: bool = False) -> list[Case]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv:
+        from .taskbench_run import main as measure
+        return measure(argv)
     for c in build_cases():
         print(f"{c.id}\t{c.max_calls}\t{c.prompt}")
     print(NOTE, file=sys.stderr)

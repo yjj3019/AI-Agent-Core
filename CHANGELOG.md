@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Measure a real server with `lacore.taskbench` (`--run`, opt-in; checked against a fake server only)
+- `python -m lacore.taskbench --run --stage pilot|full --model NAME --max-calls N --confirm --out FOLDER`: the pilot runs 5
+  cases once, the full stage all 24 three times, both runners, one request at a time, no retries. Which runner goes first
+  alternates and is written down for every run.
+- The address and the token come from `LACORE_BENCH_URL` and `LACORE_BENCH_TOKEN` only, and are taken out of everything that
+  is shown or written. The proxy variables of the environment are ignored unless `--use-env-proxy` is given; the usual client
+  is unchanged and still follows them.
+- It ends at once on a wrong key or unknown model, a refused request (the first in the pilot, two in a row in the full stage),
+  two server failures in a row, a change without approval, or the call cap. An ended measurement is shown as "중단됨" without
+  rates. Every finished run is on the disk before the next one starts; `--show FILE` sums a result file up.
+- What the model wrote is kept only with `--keep-text`: every run in the pilot, failed and wrong ones in the full stage.
+- Limits: the first measurement is a baseline without pass or fail. A secret that the model writes in another form (base64,
+  split up) is not found in the kept text. A model that lacore does not know needs `--window`.
+
 ### Task mode against the plain loop, on fake tools (`lacore.taskbench`)
 - The R3 to R5 tasks of `agentbench` run through `AgentLoop` and through `taskbot.TaskAgent` with the same prompts, fake
   tools and approval rule: the calls listed for a task are approved, any other change is refused and counted. `agentbench`
