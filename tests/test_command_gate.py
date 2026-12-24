@@ -1,6 +1,5 @@
 """goal.command_gate: a check that runs too long or writes too much is stopped with what it started, and secrets stay out."""
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -28,8 +27,7 @@ def run(code, **kw):
 
 class Stopping(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.mkdtemp(prefix="lacore-gatetest-")
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.d = H.own_temp(self, "lacore-gatetest-")
         self.pidfile = os.path.join(self.d, "pids")
         self.script = os.path.join(self.d, "tree.py")
         with open(self.script, "w") as f:
@@ -97,11 +95,7 @@ class OutputFolder(unittest.TestCase):
     """The folder with the output of a command is gone afterwards, also when the command had to be stopped."""
 
     def setUp(self):
-        self.d = tempfile.mkdtemp(prefix="lacore-gatetest-")
-        self.addCleanup(shutil.rmtree, self.d, True)
-        p = mock.patch.object(tempfile, "tempdir", self.d)
-        p.start()
-        self.addCleanup(p.stop)
+        self.d = H.own_temp(self, "lacore-gatetest-")
 
     def test_nothing_stays_after_a_stop(self):
         for _ in range(3):
