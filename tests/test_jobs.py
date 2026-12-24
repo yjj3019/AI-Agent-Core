@@ -33,7 +33,7 @@ def wait_for(fn, seconds=25.0):
 
 class JobBase(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.mkdtemp(prefix="lacore-jobtest-")
+        self.d = H.own_temp(self, "lacore-jobtest-")                       # the work folders of the jobs are made in it too
         self.scripts = {}
         for name, body in {
             "ok": "import time\ntime.sleep(0.3)\nprint('ok')\n",
@@ -64,7 +64,6 @@ class JobBase(unittest.TestCase):
             for rec in jm._all():
                 if rec["status"] == "running":
                     jm.cancel(rec["id"])
-        shutil.rmtree(self.d, ignore_errors=True)
 
     def done(self, jm, jid):
         return wait_for(lambda: (r := jm.status(jid))["status"] != "running" and r)
@@ -950,6 +949,9 @@ class KeptFolders(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         self.jm = JobManager(self.d, CommandPolicy([]), workdir_root=self.d)
         self.jm.dir.mkdir()
+        patch = mock.patch("lacore.commands.CLEAN_WAIT", 0.3)               # these folders stay in use on purpose
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def job(self, n, files=None, task="t", busy=False, **rec):
         """A job that has ended but that nobody has looked at yet, with these files in its folder."""
@@ -1009,6 +1011,52 @@ class KeptFolders(unittest.TestCase):
         self.assertTrue(self.jm.clean_workdir(cleaned))
         self.assertEqual(self.totals()["folders"], 0)
         self.assertEqual(self.totals()["gone"], 0)
+
+    def in_use(self, name, times):
+        """`name` (os.rmdir, shutil.rmtree) does nothing for the first `times` calls, as for a folder that is still in use."""
+        real, calls = getattr(*{"os.rmdir": (os, "rmdir"), "shutil.rmtree": (shutil, "rmtree")}[name]), []
+
+        def remove(path, *a, **kw):
+            calls.append(path)
+            if len(calls) > times:
+                return real(path, *a, **kw)
+            if name == "os.rmdir":
+                raise PermissionError(13, "in use")
+        return mock.patch("lacore.jobs." + name, remove), calls
+
+    def test_an_empty_folder_that_is_in_use_for_a_moment_is_removed(self):
+        jid, path = self.job(1)
+        patch, calls = self.in_use("os.rmdir", 2)
+        with patch:
+            rec = self.jm.status(jid)
+        self.assertEqual((rec["workdir_state"], len(calls), os.path.exists(path)), ("removed", 3, False))
+        self.assertNotIn("leftover", rec)
+
+    def test_a_folder_that_stays_in_use_is_given_up_after_the_wait(self):
+        jid, path = self.job(1)
+        patch, calls = self.in_use("os.rmdir", 10 ** 9)
+        start = time.monotonic()
+        with patch:
+            rec = self.jm.status(jid)
+            took, tries = time.monotonic() - start, len(calls)
+            self.jm.status(jid)                                             # the state is on record: no second wait
+        self.assertEqual((rec["workdir_state"], rec["leftover"]["files"], len(calls)), ("busy", 0, tries))
+        self.assertGreater(tries, 1)
+        self.assertGreaterEqual(took, 0.3)
+
+    def test_a_folder_with_files_is_not_waited_for_and_loses_nothing(self):
+        jid, path = self.job(1, {"a": 1})
+        with mock.patch("lacore.jobs.os.rmdir") as rmdir, mock.patch("lacore.jobs.shutil.rmtree") as rmtree:
+            self.assertEqual(self.jm.status(jid)["workdir_state"], "kept")
+        self.assertEqual((rmdir.called, rmtree.called, os.listdir(path)), (False, False, ["a"]))
+
+    def test_cleaning_a_folder_that_is_in_use_for_a_moment_works_the_first_time(self):
+        jid, path = self.job(1, {"a": 1})
+        self.jm.status(jid)
+        patch, calls = self.in_use("shutil.rmtree", 2)
+        with patch:
+            self.assertTrue(self.jm.clean_workdir(jid))
+        self.assertEqual((len(calls), os.path.exists(path), self.jm._load(jid)["leftover"]["removed_files"]), (3, False, 1))
 
     def test_a_busy_folder_is_removed_on_request_and_only_then(self):
         jid, path = self.job(1, busy=True)

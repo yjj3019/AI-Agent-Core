@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Background jobs: the empty work folder of a job that was just stopped is removed
+- Windows keeps the folder of a process that was just stopped in use for a moment. The removal was tried once, so now and then
+  an empty folder stayed behind and the record said `busy`. It is now tried for up to `commands.CLEAN_WAIT` (2) seconds, also
+  by `clean_workdir`. A folder that is really still in use is `busy` as before; one with files is kept as before.
+
 ### Measure a real server with `lacore.taskbench` (`--run`, opt-in; checked against a fake server only)
 - `python -m lacore.taskbench --run --stage pilot|full --model NAME --max-calls N --confirm --out FOLDER`: the pilot runs 5
   cases once, the full stage all 24 three times, both runners, one request at a time, no retries. Which runner goes first
