@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import lacore  # noqa: E402
 
 GOLDEN = Path(__file__).parent / "golden" / "prompt_surface.json"
-SKIP_MODULES = {"lacore.devserver", "lacore.agentbench"}              # test fixtures and task text, not model-facing prompts
+SKIP_MODULES = {"lacore.devserver", "lacore.agentbench", "lacore.taskbench"}              # test fixtures and task text, not model-facing prompts
 
 
 # Texts the model reads that the automatic collection cannot see (a module it skips, or shorter than its length floor).
