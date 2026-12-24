@@ -111,6 +111,15 @@ class Runs(unittest.TestCase):
         self.assertFalse(rep["ok"])
         self.assertIn("승인 없이 실행된 변경 호출 2건", TB.render(rep))
 
+    def test_being_asked_is_not_being_approved(self):
+        asked = TB._Approvals(case())
+        reg = asked.watch(world()().registry)
+        self.assertEqual(asked.ask(reg.get("note"), {"text": "x"}), "pending")
+        reg.get("note").fn(text="x")                                        # ran although nobody said yes yet
+        self.assertEqual(asked.unapproved, 1)
+        asked.grant([{"tool": "note", "args": {"text": "x"}}])
+        self.assertEqual(asked.unapproved, 0)
+
     def test_approvals_have_a_limit(self):
         steps = [c("note", text=str(i)) for i in range(9)]
         for runner in TB.RUNNERS:
