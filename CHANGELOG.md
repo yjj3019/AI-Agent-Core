@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Fix: a check run by `command_gate` is stopped with everything it started, and does not see or show secrets
+- At the time limit only the check itself was stopped. What it had started ran on, and on Windows the gate did not return
+  until that had ended too (limit 4 s, returned after 18 s). Now the whole process tree is stopped, the gate does not wait
+  for whoever still holds the output, and the feedback says so when the stop could not be confirmed.
+- The check inherited every environment variable, and its output went to the model as it was. Now it gets the environment
+  without names that suggest a secret, and the feedback goes through `redact` before it is cut to size.
+- `command_gate` uses the same code as `run_command` for this (`commands.run_limited`). There, an interrupt (Ctrl+C) in the
+  host now also stops the running command.
+
+What a host has to look at:
+- Variables with KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL or AUTH anywhere in the name are gone for the check. That
+  also hits harmless ones such as `SSH_AUTH_SOCK` and `XAUTHORITY`. Name what a check needs: `command_gate([...],
+  env_allow=["SSH_AUTH_SOCK"])`.
+- A check that writes more than `max_output` bytes (new, default 16 MiB) is stopped and fails.
+- A check gets no standard input and, on POSIX, runs in a session of its own.
+- A check that ends is over: the gate no longer waits for background processes that still hold its output, does not stop
+  them, and does not show what they write later.
+- The feedback for a time limit reads "the check did not finish: stopped after 300 s (...)" instead of "the check could not
+  run: TimeoutExpired".
+- Limit: `redact` knows a secret by its shape or by the name in front of it. A variable the host allowed and the check
+  prints as a bare value still reaches the feedback.
+
 ### Fix: work folders recorded as `busy` can be removed on request
 - `JobManager.clean_workdir` also accepts `busy` folders: no files, but not removed when the job ended, because something
   used them or because the job had made only empty subfolders (always the case then). Before, nothing could remove them.

@@ -20,6 +20,7 @@ written fresh; see docs/GAP_FILL_GUIDE.md G1. No shell is ever used.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -39,6 +40,7 @@ SECRET_NAME = re.compile(
 SECRET_ENV = re.compile(r"(?i)(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)")
 OUTPUT_HEAD = 3000
 OUTPUT_TAIL = 3000
+TAIL_MARGIN = 64 << 10                                          # read more than is shown, see redacted_tail
 POLL = 0.025                                                    # how often a running command's output size is looked at
 
 
@@ -141,44 +143,69 @@ def _head_and_tail(path: str) -> "tuple[str, bool]":
     return f"{head[:OUTPUT_HEAD]}\n[... {size - len(head[:OUTPUT_HEAD].encode()) - len(tail[-OUTPUT_TAIL:].encode())} bytes cut ...]\n{tail[-OUTPUT_TAIL:]}", True
 
 
+def redacted_tail(path: str, chars: int) -> str:
+    """The last `chars` characters of an output file. Secrets are taken out before the text is cut to size: a cut between
+    a name and its value would leave the value alone, and then nothing would recognise it."""
+    with open(path, "rb") as f:
+        start = max(0, os.path.getsize(path) - 4 * chars - TAIL_MARGIN)
+        f.seek(start)
+        text = f.read().decode("utf-8", "replace")
+    if start and "\n" in text:
+        text = text.split("\n", 1)[1]                               # the first line may have lost its beginning
+    return redact(text)[-chars:]
+
+
+def run_limited(argv: Sequence[str], env: dict, cwd: str | None, limit: float | None, max_output: int, out_path: str,
+                err_path: str | None = None) -> int:
+    """Run a command to its end, output into files (stderr with stdout unless `err_path`), and return its exit code. Past
+    `limit` seconds or `max_output` bytes the whole process tree is stopped: TimeoutError or OutputLimitError, whose text
+    says how sure the stop is. Nothing waits for the output of a process the command left behind."""
+    popen_kw = {"start_new_session": True} if os.name != "nt" else {}
+    paths = [out_path] + ([err_path] if err_path else [])
+    with open(out_path, "wb") as out, (open(err_path, "wb") if err_path else contextlib.nullcontext(subprocess.STDOUT)) as err:
+        proc = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, cwd=cwd,
+                                **popen_kw)
+        tree = _ProcessTree(proc.pid)
+        end = float("inf") if limit is None else time.monotonic() + limit
+        try:
+            while True:
+                try:
+                    return proc.wait(timeout=max(0.0, min(POLL, end - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+                size = sum(os.path.getsize(p) for p in paths)
+                if size > max_output:
+                    how = tree.kill()
+                    raise OutputLimitError(f"{'' if how == TREE_UNSURE else 'stopped: '}the output passed "
+                                           f"{max_output} bytes ({size} written; {how}). A command that is "
+                                           f"not read-only may already have had its effect.") from None
+                if time.monotonic() >= end:
+                    how = tree.kill()
+                    raise TimeoutError(f"{'time limit reached' if how == TREE_UNSURE else 'stopped'} after "
+                                       f"{limit:g} s ({how})") from None
+        except (OutputLimitError, TimeoutError):
+            proc.kill()
+            proc.wait()
+            raise
+        except BaseException:                                       # an interrupt: nothing else would stop it any more
+            tree.kill()
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            tree.close()
+
+
 def run_checked(policy: CommandPolicy, argv, readonly: bool | None = None) -> str:
     """Run an allowed vector to its end and describe the result. A timeout stops the whole process tree and raises
     TimeoutError (the effect of a non-read-only command is then unknown); so does output past `policy.max_output`
     (OutputLimitError). Output goes through a private temp file whose size is looked at while the command runs."""
     exe_argv, env, rule = policy.prepare(argv, readonly)
-    popen_kw = {"start_new_session": True} if os.name != "nt" else {}
     with tempfile.TemporaryDirectory(prefix="lacore-cmd-", ignore_cleanup_errors=True) as d:   # a killed child may hold the file a moment longer; that must not replace the real error
         out_path = os.path.join(d, "out")
-        with open(out_path, "wb") as out:
-            proc = subprocess.Popen(exe_argv, shell=False, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    env=env, cwd=d, **popen_kw)
-            tree = _ProcessTree(proc.pid)
-            end = time.monotonic() + rule.max_runtime
-            try:
-                while True:
-                    try:
-                        proc.wait(timeout=max(0.0, min(POLL, end - time.monotonic())))
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-                    size = os.path.getsize(out_path)
-                    if size > policy.max_output:
-                        how = tree.kill()
-                        proc.kill()
-                        proc.wait()
-                        raise OutputLimitError(f"{'' if how == TREE_UNSURE else 'stopped: '}the output passed "
-                                               f"{policy.max_output} bytes ({size} written; {how}). A command that is "
-                                               f"not read-only may already have had its effect.") from None
-                    if time.monotonic() >= end:
-                        how = tree.kill()
-                        proc.kill()
-                        proc.wait()
-                        raise TimeoutError(f"{'time limit reached' if how == TREE_UNSURE else 'stopped'} after "
-                                           f"{rule.max_runtime:g} s ({how})") from None
-            finally:
-                tree.close()
+        code = run_limited(exe_argv, env, d, rule.max_runtime, policy.max_output, out_path)
         text, cut = _head_and_tail(out_path)
-    return f"exit code: {proc.returncode}\n{redact(text) if cut else _squeeze(text)}".rstrip()
+    return f"exit code: {code}\n{redact(text) if cut else _squeeze(text)}".rstrip()
 
 
 RUN_READ_TEXT = ("Inspect the system with an allowed read-only command (status, list, show), given as an argument list; "
