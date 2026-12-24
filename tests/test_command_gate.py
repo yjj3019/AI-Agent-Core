@@ -139,6 +139,12 @@ class OutputFolder(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 20)
         self.assertTrue(os.path.isdir(d))
 
+    def test_the_folder_is_removed_right_away_after_an_error(self):
+        patch, calls = self.locked(0)
+        with patch, self.assertRaises(TimeoutError), commands.output_folder("x-"):
+            raise TimeoutError
+        self.assertEqual(len(calls), 1)                                     # not left to the garbage collector
+
     def test_a_failed_removal_does_not_replace_the_real_error(self):
         def cleanup(folder):
             raise PermissionError("in use")
@@ -211,7 +217,7 @@ class HiddenValues(unittest.TestCase):
 
     def test_short_values(self):
         self.assertEqual(self.tail("exit 1 of 123", "1", "123", ""), "exit 1 of 123")        # by chance everywhere: left alone
-        self.assertEqual(self.tail("got True, none", "true", "None"), "got True, none")     # what a switch holds
+        self.assertEqual(self.tail("got True, null", "True", "null"), "got True, null")     # what a switch holds
         self.assertEqual(self.tail("pin 4821 x_4821 a4821", "4821"), "pin [REDACTED] x_[REDACTED] a4821")
         self.assertEqual(self.tail("a1234567b", "1234567"), "a1234567b")
         self.assertEqual(self.tail("a12345678b", "12345678"), "a[REDACTED]b")
