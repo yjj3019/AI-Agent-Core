@@ -45,3 +45,20 @@ jobs:
           PYTHONPATH: src
       - name: Build wheel
         run: python -m pip wheel . --no-deps -w dist
+
+  # The same tests for someone who has proxy variables set: they talk to local servers and must not go through one.
+  proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Test with proxy variables that lead nowhere
+        run: |
+          export http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9
+          export HTTP_PROXY="$http_proxy" HTTPS_PROXY="$https_proxy" ALL_PROXY="$all_proxy"
+          python -m unittest discover -s tests
+        env:
+          PYTHONPATH: src
