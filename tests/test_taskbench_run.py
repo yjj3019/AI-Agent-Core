@@ -507,6 +507,24 @@ class CutOff(Base):
         self.assertEqual(rep["sent"], {"work": [9000], "judge": [6000]})
         self.assertEqual({tuple(r["sent"]) for r in self.rows()}, {(9000,)})
 
+    def test_a_judge_length_below_the_usual_one_is_used_as_asked(self):
+        s = Server(self)
+        _, _, rep = self.start(s, "--judge-max-tokens", "2000")
+        self.assertEqual({b["max_tokens"] for b in self.judged(s)}, {2000})
+        self.assertEqual(rep["sent"]["judge"], [2000])
+
+    def test_without_window_each_length_is_checked_against_its_own_model(self):
+        s, big = Server(self), "Qwen/Qwen3.8-27B_low"              # both ids are in the catalog, with their own windows
+        for extra in (["--max-tokens", "131073"], ["--judge-model", "BAAI/bge-m3", "--judge-max-tokens", "4097"]):
+            shown = io.StringIO()
+            argv = ["--run", "--stage", "pilot", "--model", big, "--confirm", "--max-calls", "250",
+                    "--out", os.path.join(self.d, "no-window"), *extra]
+            with mock.patch.dict(os.environ, {R.URL_ENV: s.url, R.TOKEN_ENV: TOKEN}), \
+                    contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+                self.assertEqual(R.main(argv), 2, extra)
+            self.assertIn("절반 이하", shown.getvalue())
+        self.assertEqual(s.seen, [])
+
     def test_a_judge_cut_while_thinking_never_gets_less_on_the_second_try(self):
         def cut_first(n, b):
             if not b.get("tools") and sum(not x.get("tools") for x in self.server.seen) % 2:
