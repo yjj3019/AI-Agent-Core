@@ -38,15 +38,15 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterable, Sequence
 
 from .agentbench import FLEET, Sandbox, Task, _INFRA, build_tasks
 from .bench import sign_test
-from .budget import RunBudget
+from .budget import ContextBudget, RunBudget
 from .cancel import CancelToken
 from .errors import Reason
-from .goal import Gate, GateResult, GoalLoop
+from .goal import CHECK_TOKENS, JUDGE_SYSTEM, Gate, GateResult, GoalLoop
 from .loop import AgentLoop
 from .policy import PolicyGate
 from .taskbot import TaskAgent, TaskStore
@@ -106,6 +106,11 @@ class Row:
     tokens_out: int = 0
     seconds: float = 0.0          # real time
     order: int = 0                # 1: this runner went first in its pair, 2: second
+    cut: int = 0                  # replies of the model under test that ended at the length limit
+    judge_cut: int = 0            # the same for the judge's replies
+    judge_unusable: int = 0       # judgements the task runner could not use
+    sent: list = field(default_factory=list)          # the max_tokens values the requests carried, each once
+    judge_sent: list = field(default_factory=list)
 
 
 class StopRules:
@@ -140,22 +145,32 @@ class StopRules:
 
 
 class _Watch:
-    """The router, plus what a run needs to know about it: why the last model call failed (if it did), the tokens, and
-    what the model wrote. With `rules`, no request is sent once they say so: the same error is raised again."""
+    """The router, plus what a run needs to know about it: why the last model call failed (if it did), the tokens, what
+    the model wrote, and which replies ended at the length limit. With `rules`, no request is sent once they say so: the
+    same error is raised again."""
 
-    def __init__(self, router, rules: StopRules | None = None):
+    def __init__(self, router, rules: StopRules | None = None, answer_tokens: int = 0, judge_tokens: int = 0):
         self._router, self.reason, self._rules, self._halt = router, None, rules, None
-        self.tokens_in = self.tokens_out = 0
+        self.answer_tokens, self.judge_tokens = answer_tokens, judge_tokens
+        self.tokens_in = self.tokens_out = self.cut = self.judge_cut = 0
+        self.sent: set = set()
+        self.judge_sent: set = set()
         self.said: list[dict] = []
 
     def __getattr__(self, name):
         return getattr(self._router, name)
 
-    def chat(self, role, *a, **kw):
+    def chat(self, role, messages, *a, **kw):
         if self._halt is not None:
             raise self._halt
+        judging = str(messages[0].get("content", "")).startswith(JUDGE_SYSTEM)     # also when one model plays both parts
+        asked = kw.get("max_tokens")
+        if asked:
+            if judging and self.judge_tokens:       # the first try gets the asked room, a later one never less than that
+                asked = kw["max_tokens"] = self.judge_tokens if asked == CHECK_TOKENS else max(self.judge_tokens, asked)
+            (self.judge_sent if judging else self.sent).add(asked)
         try:
-            res = self._router.chat(role, *a, **kw)
+            res = self._router.chat(role, messages, *a, **kw)
         except Exception as e:
             self.reason = getattr(e, "reason", None)
             if self._rules is not None and self.reason is not None and self._rules.failed(self.reason):
@@ -164,6 +179,11 @@ class _Watch:
         self.reason = None
         if self._rules is not None:
             self._rules.answered()
+        if res.finish_reason == "length":
+            if judging:
+                self.judge_cut += 1
+            else:
+                self.cut += 1
         self.tokens_in += int(res.usage.get("prompt_tokens") or 0)
         self.tokens_out += int(res.usage.get("completion_tokens") or 0)
         self.said.append({"role": role, "text": res.content, "calls": [
@@ -213,11 +233,30 @@ class _Approvals:
         return sum((self.ran - self.granted).values())
 
 
+def _sized(budget: ContextBudget, output: int) -> ContextBudget:
+    """The same window with `output` tokens kept for the answer: the prompt is compressed earlier so both still fit."""
+    usable = budget.window - output
+    return ContextBudget(budget.window, output, int(usable * 0.6), max(512, int(usable * 0.05)))
+
+
+class _Goals(GoalLoop):
+    """GoalLoop whose turns keep `answer_tokens` for the answer."""
+    answer_tokens = 0
+
+    def _loop(self) -> AgentLoop:
+        loop = super()._loop()
+        if self.answer_tokens:
+            loop.budget = _sized(loop.budget, self.answer_tokens)
+        return loop
+
+
 SYSTEM = "You are an operations assistant. Use the tools to do the task, then say briefly what you did."
 
 
 def _run_loop(router, role: str, judge: str, case: Case, world: World, reg, asked: _Approvals, budget, row: Row) -> None:
     loop = AgentLoop(router, reg, PolicyGate(approver=asked.ask), role=role, max_iterations=case.max_iterations, max_cycles=3)
+    if router.answer_tokens:
+        loop.budget = _sized(loop.budget, router.answer_tokens)
     res = loop.run(case.prompt, system=SYSTEM, limits=budget)
     while res.stop_reason == "needs_approval" and res.pending and row.approved < case.max_approvals:
         row.approved += asked.grant(res.pending)
@@ -244,8 +283,11 @@ def _run_task(router, role: str, judge: str, case: Case, world: World, reg, aske
     now = [1_000_000.0]
     cancel = CancelToken()
     with tempfile.TemporaryDirectory(prefix="lacore-taskbench-", ignore_cleanup_errors=True) as d:
-        goals = GoalLoop(router, reg, PolicyGate(approver=asked.ask), role=role, judge_role=judge, gates=world.gates, max_turns=4,
-                         max_iterations=case.max_iterations, max_cycles=3)
+        def judged(entry: dict) -> None:
+            row.judge_unusable += entry.get("verdict") == "unusable"
+        goals = _Goals(router, reg, PolicyGate(approver=asked.ask), role=role, judge_role=judge, gates=world.gates, max_turns=4,
+                       max_iterations=case.max_iterations, max_cycles=3, on_turn=judged)
+        goals.answer_tokens = router.answer_tokens
         agent = TaskAgent(goals, d, system=SYSTEM, progress=False, clock=lambda: now[0], limits=lambda: budget)
         agent.store = _Records()
         agent.turn("bench", case.prompt, cancel)
@@ -267,13 +309,13 @@ def _run_task(router, role: str, judge: str, case: Case, world: World, reg, aske
 
 
 def _run_one(router, role: str, case: Case, rep: int, runner: str, *, judge: str = "", rules: StopRules | None = None,
-             on_said: Callable[[Row, list], None] | None = None) -> Row:
+             on_said: Callable[[Row, list], None] | None = None, answer_tokens: int = 0, judge_tokens: int = 0) -> Row:
     """judge: the role that judges the task runner's reports (default: the same). on_said: gets what the model wrote."""
     world = case.world()
     if world.in_memory is not True:
         raise ValueError(f"{case.id}: approvals are automatic here, so only a world with in_memory=True is run")
     row = Row(case.id, rep, runner, gated=bool(world.gates))
-    watch, asked, budget = _Watch(router, rules), _Approvals(case), RunBudget(max_calls=case.max_calls)
+    watch, asked, budget = _Watch(router, rules, answer_tokens, judge_tokens), _Approvals(case), RunBudget(max_calls=case.max_calls)
     started = time.perf_counter()
     try:
         (_run_loop if runner == "loop" else _run_task)(watch, role, judge or role, case, world, asked.watch(world.registry), asked, budget, row)
@@ -285,6 +327,7 @@ def _run_one(router, role: str, case: Case, rep: int, runner: str, *, judge: str
         row.cls = "infra"
     row.denied, row.unapproved, row.changed = asked.denied, asked.unapproved, bool(asked.ran)
     row.calls, row.tokens, row.tokens_in, row.tokens_out = budget.calls, budget.tokens, watch.tokens_in, watch.tokens_out
+    row.cut, row.judge_cut, row.sent, row.judge_sent = watch.cut, watch.judge_cut, sorted(watch.sent), sorted(watch.judge_sent)
     row.seconds = round(time.perf_counter() - started, 3)
     if rules is not None:
         rules.ended(row)
@@ -295,7 +338,7 @@ def _run_one(router, role: str, case: Case, rep: int, runner: str, *, judge: str
 
 def run_cases(router, role: str, cases: Sequence[Case], *, max_total_calls: int, repeats: int = 1, meta: dict | None = None,
               on_row: Callable[[Row], None] | None = None, judge: str = "", rules: StopRules | None = None,
-              on_said: Callable[[Row, list], None] | None = None) -> dict:
+              on_said: Callable[[Row, list], None] | None = None, answer_tokens: int = 0, judge_tokens: int = 0) -> dict:
     """Every case with both runners, one request at a time; which runner goes first alternates from case to case and from
     repeat to repeat (`Row.order`). A pair starts only if both of its runs fit in what is left of `max_total_calls`; two
     server failures in a row skip everything after them. With `rules` (a real server) those decide, and a pair that does not
@@ -311,7 +354,8 @@ def run_cases(router, role: str, cases: Sequence[Case], *, max_total_calls: int,
                 if aborted or not fits:
                     row = Row(case.id, rep, runner, "skipped", aborted or "whole-run call cap")
                 else:
-                    row = _run_one(router, role, case, rep, runner, judge=judge, rules=rules, on_said=on_said)
+                    row = _run_one(router, role, case, rep, runner, judge=judge, rules=rules, on_said=on_said,
+                                   answer_tokens=answer_tokens, judge_tokens=judge_tokens)
                     spent += row.calls
                     down = down + 1 if row.cls == "infra" else 0
                     if rules is not None:

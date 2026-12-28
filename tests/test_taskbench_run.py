@@ -443,6 +443,111 @@ class Proxy(Base):
         self.assertEqual(by_proxy, 2)
 
 
+def said(content, finish="stop"):
+    return {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 7}}
+
+
+class CutOff(Base):
+    """Answers cut at the length limit and judgements that cannot be used must not look like a clean pilot."""
+
+    def judged(self, s):
+        return [b for b in s.seen if not b.get("tools")]
+
+    def worked(self, s):
+        return [b for b in s.seen if b.get("tools")]
+
+    def total(self, key):
+        return sum(r[key] for r in self.rows())
+
+    def test_every_answer_cut_off_and_empty_is_listed(self):
+        s = Server(self, lambda n, b: (200, said("", "length")))
+        code, shown, rep = self.start(s)
+        work, judge = len(self.worked(s)), len(self.judged(s))
+        self.assertEqual((code, rep["status"]), (0, "완료"))
+        self.assertTrue(work and judge)
+        self.assertEqual((self.total("cut"), self.total("judge_cut")), (work, judge))
+        found = "; ".join(rep["before_full"])
+        self.assertIn(f"길이 제한에 잘린 호출: 작업 모델 {work}건(실행 10개)", found)
+        self.assertIn(f"판정 모델 {judge}건(실행 5개)", found)
+        self.assertIn("판정 사용 불가", found)
+        self.assertNotIn("걸리는 항목 없음", shown)
+
+    def test_every_judgement_unusable_is_listed(self):
+        s = Server(self, lambda n, b: None if b.get("tools") else (200, said("모르겠다")))
+        _, shown, rep = self.start(s)
+        judge = len(self.judged(s))
+        self.assertEqual(rep["summary"]["task"]["unverified"]["k"], 5)
+        self.assertEqual((self.total("judge_unusable"), self.total("cut"), self.total("judge_cut")), (judge, 0, 0))
+        self.assertEqual(rep["before_full"], [f"판정 사용 불가 {judge}건(실행 5개)"])
+        self.assertNotIn("걸리는 항목 없음", shown)
+
+    def test_a_cut_judge_is_not_counted_as_the_model_under_test(self):
+        s = Server(self, lambda n, b: (200, said('{"verdict": "done", "reason": "ok"}', "length")) if b["model"] == "fake-judge" else None)
+        _, _, rep = self.start(s, "--judge-model", "fake-judge")
+        self.assertEqual((self.total("cut"), self.total("judge_cut"), self.total("judge_unusable")), (0, len(self.judged(s)), 0))
+        self.assertEqual(rep["before_full"], [f"길이 제한에 잘린 호출: 판정 모델 {len(self.judged(s))}건(실행 5개)"])
+
+    def test_without_the_options_the_lengths_are_as_before(self):
+        s = Server(self)
+        _, shown, rep = self.start(s)
+        self.assertEqual({b["max_tokens"] for b in self.worked(s)}, {3200})
+        self.assertEqual({b["max_tokens"] for b in self.judged(s)}, {4096})
+        self.assertEqual((rep["settings"]["max_tokens"], rep["settings"]["judge_max_tokens"]), (3200, 4096))
+        self.assertEqual(rep["sent"], {"work": [3200], "judge": [4096]})
+        self.assertIn("보낸 답변 최대 길이: 작업 3200, 판정 4096", shown)
+        self.assertEqual(rep["before_full"], [])
+
+    def test_the_lengths_that_are_asked_for_reach_both_runners_and_the_result(self):
+        s = Server(self)
+        _, _, rep = self.start(s, "--max-tokens", "9000", "--judge-max-tokens", "6000")
+        self.assertEqual({b["max_tokens"] for b in self.worked(s)}, {9000})
+        self.assertEqual({b["max_tokens"] for b in self.judged(s)}, {6000})
+        self.assertEqual((rep["settings"]["max_tokens"], rep["settings"]["judge_max_tokens"]), (9000, 6000))
+        self.assertEqual(rep["sent"], {"work": [9000], "judge": [6000]})
+        self.assertEqual({tuple(r["sent"]) for r in self.rows()}, {(9000,)})
+
+    def test_a_judge_length_below_the_usual_one_is_used_as_asked(self):
+        s = Server(self)
+        _, _, rep = self.start(s, "--judge-max-tokens", "2000")
+        self.assertEqual({b["max_tokens"] for b in self.judged(s)}, {2000})
+        self.assertEqual(rep["sent"]["judge"], [2000])
+
+    def test_without_window_each_length_is_checked_against_its_own_model(self):
+        s, big = Server(self), "Qwen/Qwen3.8-27B_low"              # both ids are in the catalog, with their own windows
+        for extra in (["--max-tokens", "131073"], ["--judge-model", "BAAI/bge-m3", "--judge-max-tokens", "4097"]):
+            shown = io.StringIO()
+            argv = ["--run", "--stage", "pilot", "--model", big, "--confirm", "--max-calls", "250",
+                    "--out", os.path.join(self.d, "no-window"), *extra]
+            with mock.patch.dict(os.environ, {R.URL_ENV: s.url, R.TOKEN_ENV: TOKEN}), \
+                    contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+                self.assertEqual(R.main(argv), 2, extra)
+            self.assertIn("절반 이하", shown.getvalue())
+        self.assertEqual(s.seen, [])
+
+    def test_a_judge_cut_while_thinking_never_gets_less_on_the_second_try(self):
+        def cut_first(n, b):
+            if not b.get("tools") and sum(not x.get("tools") for x in self.server.seen) % 2:
+                return 200, said("", "length")
+        for asked, sent in (("6000", [6000, 16384]), ("20000", [20000])):
+            self.server = Server(self, cut_first)
+            _, _, rep = self.start(self.server, "--window", "200000", "--judge-max-tokens", asked)
+            self.assertEqual(rep["sent"]["judge"], sorted(sent))
+
+    def test_the_prompt_is_compressed_earlier_when_the_answer_gets_more_room(self):
+        b = TB.ContextBudget(32000, 3200, 17280, 1440)
+        self.assertEqual(TB._sized(b, 9000), TB.ContextBudget(32000, 9000, 13800, 1150))
+
+    def test_a_length_that_does_not_fit_the_window_is_refused_before_anything_is_sent(self):
+        s = Server(self)
+        for extra in (["--max-tokens", "16001"], ["--judge-max-tokens", "16001"], ["--max-tokens", "-1"], ["--judge-max-tokens", "-1"]):
+            code, shown, rep = self.start(s, *extra)
+            self.assertEqual((code, rep), (2, None), extra)
+            self.assertIn("--window", shown)
+        self.assertEqual(s.seen, [])
+        self.assertEqual(self.start(s, "--max-tokens", "16000", "--judge-max-tokens", "16000")[0], 0)
+
+
 class Options(Base):
     def test_nothing_is_sent_without_the_required_options(self):
         s = Server(self)
