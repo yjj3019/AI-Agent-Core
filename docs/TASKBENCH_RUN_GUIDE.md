@@ -19,7 +19,7 @@ REPO='<저장소_주소>'        # 또는 옮겨 온 묶음 파일의 경로
 
 ```bash
 python3 -c 'import sys; print(sys.version); assert sys.version_info >= (3, 11)'
-git clone "$REPO" "$WORK" && cd "$WORK" && git checkout --detach "$COMMIT"
+git clone "$REPO" "$WORK" && cd "$WORK" && WORK=$PWD && git checkout --detach "$COMMIT"   # WORK를 절대 경로로 바꾼다
 export PYTHONPATH="$WORK/src"
 git status --short; git rev-parse HEAD
 ```
@@ -88,7 +88,7 @@ df -h "$OUT" | tail -1
 - [ ] 측정 M의 실행 승인을 받았다.
 - [ ] 서버 운영자에게 예상 약 70회, 상한 250회, 동시 1건임을 알렸다.
 - [ ] 같은 모델 서버에 다른 측정이나 큰 작업이 돌고 있지 않다.
-- [ ] 연결이 끊겨도 계속되도록 `tmux`나 `screen` 안에서 실행한다. (그 안에서 1단계의 `PYTHONPATH`와 2단계를 입력한다.)
+- [ ] 연결이 끊겨도 계속되도록 `tmux`나 `screen` 안에서 실행한다. (새로 연 터미널에는 앞에서 입력한 값이 없을 수 있다. 그 안에서 `WORK='<코드를_받은_폴더의_절대_경로>'; cd "$WORK"; export PYTHONPATH="$WORK/src"`를 실행하고, 2단계와 3단계의 `WINDOW`를 다시 입력한다.)
 
 ## 5. 실행 (승인 뒤에만)
 
