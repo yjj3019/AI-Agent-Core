@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### `taskbench --run`: replies cut at the length limit are counted, and the limits can be set
+- A pilot in which every reply was cut off and empty, or no judgement could be used, ended with exit code 0 and "nothing
+  speaks against the full stage". Each run now records the replies of the model under test and of the judge that ended at the
+  length limit, and the judgements that could not be used; the pilot lists them under "before the full stage".
+- New options `--max-tokens` and `--judge-max-tokens` (each at most half of `--window`). The result records the lengths the
+  requests really carried. Without the options the requests are as before; nothing outside the measuring program changed.
+
 ### Background jobs: the empty work folder of a job that was just stopped is removed
 - Windows keeps the folder of a process that was just stopped in use for a moment. The removal was tried once, so now and then
   an empty folder stayed behind and the record said `busy`. It is now tried for up to `commands.CLEAN_WAIT` (2) seconds, also

@@ -5,6 +5,9 @@
     python -m lacore.taskbench --run --stage full  --model NAME --max-calls 2000 --confirm --out FOLDER
     python -m lacore.taskbench --show FILE             (sums up a result file; sends nothing)
 
+--max-tokens and --judge-max-tokens set the longest answer of the model under test and of the judge (for reasoning
+models); each at most half of the window. The pilot lists replies cut at the limit and judgements that could not be used.
+
 One request at a time and no retries. The measurement ends at once on: a wrong key or unknown model; a refused request (400 or
 tool schema: the first one in the pilot, two in a row in the full stage); two server failures in a row; a change that ran
 without approval; the call cap. An ended measurement is shown as "중단됨" with the reason, without rates or a comparison.
@@ -179,6 +182,7 @@ def read_run(path) -> dict:
         rep["comparison"] = TB.compare(rows)
     else:
         rep["classes"] = {n: dict(Counter(r.cls for r in ran if r.runner == n)) for n in TB.RUNNERS}
+    rep["sent"] = {name: sorted({v for r in rows for v in getattr(r, key)}) for name, key in (("work", "sent"), ("judge", "judge_sent"))}
     if start["settings"]["stage"] == "pilot":
         rep["before_full"] = _pilot_findings(rows, rep)
     return rep
@@ -194,6 +198,12 @@ def _pilot_findings(rows: list, rep: dict) -> list[str]:
         found.append(f"모델 호출 오류로 끝난 실행 {n}건")
     if n := sum(r.stop.startswith("error:") for r in rows):
         found.append(f"실행기나 채점 오류 {n}건")
+    cut = [(name, sum(getattr(r, key) for r in rows), sum(bool(getattr(r, key)) for r in rows))
+           for name, key in (("작업 모델", "cut"), ("판정 모델", "judge_cut"))]
+    if said := ", ".join(f"{name} {n}건(실행 {runs}개)" for name, n, runs in cut if n):
+        found.append("길이 제한에 잘린 호출: " + said)
+    if n := sum(r.judge_unusable for r in rows):
+        found.append(f"판정 사용 불가 {n}건(실행 {sum(bool(r.judge_unusable) for r in rows)}개)")
     if rep["calls_used"] > 2 * PILOT_CALLS:
         found.append(f"호출 {rep['calls_used']}회: 예상({PILOT_CALLS}회)의 2배를 넘음")
     return found
@@ -203,6 +213,9 @@ def show(rep: dict) -> str:
     s = rep["settings"]
     lines = [f"상태: {rep['status']}" + (f" - {rep['why']}" if rep["why"] else ""), rep["baseline"],
              f"실행 {rep['finished_runs']}/{rep['planned']}, 모델 호출 {rep['calls_used']}회 (상한 {s['max_calls']})", ""]
+    if any(rep["sent"].values()):
+        work, judge = (", ".join(map(str, rep["sent"][k])) or "없음" for k in ("work", "judge"))
+        lines[-1:-1] = [f"보낸 답변 최대 길이: 작업 {work}, 판정 {judge}"]
     if rep["status"] == COMPLETE:
         lines += [TB.render(rep)]
     else:
@@ -226,7 +239,8 @@ def measure(args, url: str, token: str, mask: Mask) -> int:
                     {ROLE: (args.model,), JUDGE: (judge,)}, cooldown_base=0)
     settings = {"stage": args.stage, "model": args.model, "judge_model": judge,
                 "temperature": "server default" if args.temperature is None else args.temperature, "judge_temperature": 0,
-                "window": budget.window, "max_tokens": budget.output_reserve, "judge_max_tokens": CHECK_TOKENS,
+                "window": budget.window, "max_tokens": args.max_tokens or budget.output_reserve,
+                "judge_max_tokens": args.judge_max_tokens or CHECK_TOKENS,
                 "request_timeout_seconds": args.timeout, "retries": 0, "concurrency": 1,
                 "proxy": "environment" if args.use_env_proxy else "none", "max_calls": args.max_calls, "repeats": stage["repeats"],
                 "cases": [c.id for c in cases], "host_checks": False, "text": args.keep_text and ("all" if args.stage == "pilot" else "failed or wrong"),
@@ -252,7 +266,8 @@ def measure(args, url: str, token: str, mask: Mask) -> int:
     why = ""
     try:
         rep = TB.run_cases(router, ROLE, cases, max_total_calls=args.max_calls, repeats=stage["repeats"], on_row=on_row, judge=JUDGE,
-                           rules=TB.StopRules(stage["refused_limit"]), on_said=on_said)
+                           rules=TB.StopRules(stage["refused_limit"]), on_said=on_said,
+                           answer_tokens=args.max_tokens, judge_tokens=args.judge_max_tokens)
         why = rep["aborted"]
     except KeyboardInterrupt:
         why = "interrupted by the user"
@@ -279,6 +294,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--model")
     ap.add_argument("--judge-model", help="judges the reports of task mode (default: the same model)")
     ap.add_argument("--window", type=int, default=0, help="context window in tokens; required for a model lacore does not know")
+    ap.add_argument("--max-tokens", type=int, default=0, help="longest answer of the model under test (default: from the window)")
+    ap.add_argument("--judge-max-tokens", type=int, default=0, help=f"longest answer of the judge (default: {CHECK_TOKENS})")
     ap.add_argument("--temperature", type=float, help="of the model under test (default: not sent, the server decides); the judge always uses 0")
     ap.add_argument("--timeout", type=float, default=600.0, help="seconds without data before one request counts as failed")
     ap.add_argument("--max-calls", type=int, default=0, help="REQUIRED: cap on model requests for the whole measurement")
@@ -303,12 +320,15 @@ def main(argv: list[str]) -> int:
         good = False
     mask = Mask(url, token) if good else Mask()
     names = [n for n in (args.model, args.judge_model) if n]
+    lengths = ((args.max_tokens, args.model), (args.judge_max_tokens, args.judge_model or args.model))
     problem = ("--run 이 필요함" if not args.run else
                "--stage, --model, --out 이 필요함" if not (args.stage and args.model and args.out) else
                "모델 서버를 호출하므로 --max-calls N 과 --confirm 이 필요함" if args.max_calls <= 0 or not args.confirm else
                "--timeout 은 0보다 커야 함" if not args.timeout > 0 else
                f"{URL_ENV} 에 http(s) 주소가 필요함 (주소 안에 계정이나 토큰을 넣지 말 것)" if not good else
                "lacore가 모르는 모델이므로 --window 가 필요함" if not args.window and not all(Catalog().get(n).known for n in names) else
+               "--max-tokens 와 --judge-max-tokens 는 0 이상이고 --window 의 절반 이하여야 함" if any(
+                   n < 0 or n > (args.window or Catalog().get(m).context_window) // 2 for n, m in lengths if n) else
                "--out 이 git 작업 폴더 안에 있음. 결과 파일은 저장소에 커밋하지 않으므로 밖에 둘 것" if _in_git(Path(args.out)) else "")
     if problem:
         print(problem, file=sys.stderr)
