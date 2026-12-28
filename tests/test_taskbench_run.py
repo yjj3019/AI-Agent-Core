@@ -248,7 +248,10 @@ class Files(Base):
                 go.wait(60)
         s = Server(self, answer)
         self.addCleanup(go.set)
-        env = {**os.environ, R.URL_ENV: s.url, R.TOKEN_ENV: TOKEN, "PYTHONPATH": str(Path(TB.__file__).parents[1])}
+        tmp = os.path.join(self.d, "child-temp")          # a killed program cannot remove its folders: they must land in this test's own
+        os.mkdir(tmp)
+        env = {**os.environ, R.URL_ENV: s.url, R.TOKEN_ENV: TOKEN, "PYTHONPATH": str(Path(TB.__file__).parents[1]),
+               "TEMP": tmp, "TMP": tmp, "TMPDIR": tmp}
         p = subprocess.Popen([sys.executable, "-m", "lacore.taskbench", *BASE, "--stage", "pilot", "--max-calls", "250", "--out", self.out],
                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(p.wait)
@@ -256,6 +259,7 @@ class Files(Base):
         self.assertTrue(reached.wait(60))
         p.kill()
         p.wait()
+        self.assertTrue([x for x in os.listdir(tmp) if x.startswith("lacore-taskbench-")], "the folder of the killed run is elsewhere")
         rep = R.read_run(self.files()[0])
         self.assertEqual(rep["status"], "중단됨")
         self.assertGreaterEqual(rep["finished_runs"], 1)
