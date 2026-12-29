@@ -185,7 +185,24 @@ def read_run(path) -> dict:
     rep["sent"] = {name: sorted({v for r in rows for v in getattr(r, key)}) for name, key in (("work", "sent"), ("judge", "judge_sent"))}
     if start["settings"]["stage"] == "pilot":
         rep["before_full"] = _pilot_findings(rows, rep)
+    else:
+        rep["caution"] = _caution(rows)
     return rep
+
+
+def _caution(rows: list) -> str:
+    """For a full measurement: how many replies were cut at the length limit and how many judgements could not be used.
+    Empty when there were none."""
+    cut = []
+    for key, name in (("cut", "작업 모델"), ("judge_cut", "판정 모델")):
+        each = [f"{runner} {sum(hit)}건(실행 {len(hit)}개)" for runner in TB.RUNNERS
+                if (hit := [getattr(r, key) for r in rows if r.runner == runner and getattr(r, key)])]
+        if each:
+            cut.append(f"{name} " + ", ".join(each))
+    found = ["길이 제한에 잘린 호출: " + " / ".join(cut)] if cut else []
+    if bad := [r.judge_unusable for r in rows if r.judge_unusable]:
+        found.append(f"판정 사용 불가 {sum(bad)}건(실행 {len(bad)}개)")
+    return "; ".join(found)
 
 
 def _pilot_findings(rows: list, rep: dict) -> list[str]:
@@ -216,6 +233,8 @@ def show(rep: dict) -> str:
     if any(rep["sent"].values()):
         work, judge = (", ".join(map(str, rep["sent"][k])) or "없음" for k in ("work", "judge"))
         lines[-1:-1] = [f"보낸 답변 최대 길이: 작업 {work}, 판정 {judge}"]
+    if rep.get("caution"):
+        lines += ["주의: " + rep["caution"], ""]
     if rep["status"] == COMPLETE:
         lines += [TB.render(rep)]
     else:

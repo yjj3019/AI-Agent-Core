@@ -548,6 +548,65 @@ class CutOff(Base):
         self.assertEqual(self.start(s, "--max-tokens", "16000", "--judge-max-tokens", "16000")[0], 0)
 
 
+class FullCaution(Base):
+    """A full measurement has no pilot findings; cut replies and unusable judgements must still be said above the table."""
+
+    def full(self, answer, **kw):
+        return self.start(Server(self, answer), stage="full", calls=3000, **kw)
+
+    def said_again(self):
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            R.main(["--show", str(self.files()[-1])])
+        return shown.getvalue()
+
+    def test_every_answer_cut_off_is_said_above_the_table(self):
+        code, shown, rep = self.full(lambda n, b: (200, said("", "length")))
+        rows = self.rows()
+        self.assertEqual((code, rep["status"]), (0, "완료"))
+        parts = []
+        for key, name in (("cut", "작업 모델"), ("judge_cut", "판정 모델")):
+            each = []
+            for runner in ("loop", "task"):
+                hit = [r[key] for r in rows if r["runner"] == runner and r[key]]
+                if hit:
+                    each.append(f"{runner} {sum(hit)}건(실행 {len(hit)}개)")
+            if each:
+                parts.append(f"{name} " + ", ".join(each))
+        bad = [r["judge_unusable"] for r in rows if r["judge_unusable"]]
+        line = ("주의: 길이 제한에 잘린 호출: " + " / ".join(parts) + f"; 판정 사용 불가 {sum(bad)}건(실행 {len(bad)}개)")
+        self.assertIn("작업 모델 loop", line)
+        self.assertIn(", task ", line)
+        self.assertIn("판정 모델 task", line)
+        self.assertNotIn("판정 모델 loop", line)
+        for text in (shown, self.said_again()):
+            self.assertIn(line + "\n", text)
+            self.assertLess(text.index(line), text.index("| 항목 |"))
+        self.assertNotIn("before_full", rep)
+
+    def test_only_unusable_judgements(self):
+        code, shown, rep = self.full(lambda n, b: None if b.get("tools") else (200, said("모르겠다")))
+        self.assertEqual((code, rep["status"]), (0, "완료"))
+        bad = [r["judge_unusable"] for r in self.rows() if r["judge_unusable"]]
+        self.assertEqual(rep["caution"], f"판정 사용 불가 {sum(bad)}건(실행 {len(bad)}개)")
+        self.assertIn("주의: " + rep["caution"], shown)
+        self.assertNotIn("잘린", shown)
+
+    def test_a_stopped_measurement_says_it_too(self):
+        cut_then_refused = lambda n, b: (200, said("", "length")) if n <= 60 else (401, {"error": {"message": "no"}})
+        _, shown, rep = self.full(cut_then_refused)
+        self.assertEqual(rep["status"], "중단됨")
+        self.assertTrue(rep["finished_runs"])
+        for text in (shown, self.said_again()):
+            self.assertIn("주의: 길이 제한에 잘린 호출: 작업 모델 ", text)
+
+    def test_nothing_to_say_means_no_line(self):
+        code, shown, rep = self.full(lambda n, b: None)            # every request is answered as usual
+        self.assertEqual((code, rep["status"], rep["finished_runs"]), (0, "완료", rep["planned"]))
+        self.assertEqual(rep["caution"], "")
+        self.assertNotIn("주의:", shown + self.said_again())
+
+
 class Options(Base):
     def test_nothing_is_sent_without_the_required_options(self):
         s = Server(self)
