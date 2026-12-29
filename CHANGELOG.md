@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### `taskbench --run --stage full`: cut replies and unusable judgements are said above the table
+- A full measurement in which every reply was cut at the length limit showed nothing about it. The screen and `--show` now
+  put a "주의:" line above the table (also for a stopped run): cut calls and the runs they touched, per model (work, judge)
+  and runner, and unusable judgements. Display only; the result file, the rates and the requests are unchanged.
+
 ### `taskbench --run`: replies cut at the length limit are counted, and the limits can be set
 - A pilot in which every reply was cut off and empty, or no judgement could be used, ended with exit code 0 and "nothing
   speaks against the full stage". Each run now records the replies of the model under test and of the judge that ended at the
