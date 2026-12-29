@@ -585,7 +585,8 @@ class FullCaution(Base):
         self.assertNotIn("before_full", rep)
 
     def test_only_unusable_judgements(self):
-        _, shown, rep = self.full(lambda n, b: None if b.get("tools") else (200, said("모르겠다")))
+        code, shown, rep = self.full(lambda n, b: None if b.get("tools") else (200, said("모르겠다")))
+        self.assertEqual((code, rep["status"]), (0, "완료"))
         bad = [r["judge_unusable"] for r in self.rows() if r["judge_unusable"]]
         self.assertEqual(rep["caution"], f"판정 사용 불가 {sum(bad)}건(실행 {len(bad)}개)")
         self.assertIn("주의: " + rep["caution"], shown)
@@ -600,7 +601,8 @@ class FullCaution(Base):
             self.assertIn("주의: 길이 제한에 잘린 호출: 작업 모델 ", text)
 
     def test_nothing_to_say_means_no_line(self):
-        _, shown, rep = self.full(None)
+        code, shown, rep = self.full(lambda n, b: None)            # every request is answered as usual
+        self.assertEqual((code, rep["status"], rep["finished_runs"]), (0, "완료", rep["planned"]))
         self.assertEqual(rep["caution"], "")
         self.assertNotIn("주의:", shown + self.said_again())
 
