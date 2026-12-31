@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 from typing import Callable, Sequence
 
+from . import approvals
 from .cancel import CancelToken
 from .context import PlanBoard
 from .errors import Reason
@@ -410,21 +411,56 @@ class TaskAgent:
         return f"{system}\n\n{block}" if system and block else (block or system)
 
     def decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
+        """One answer for every pending call. An expired question is not approved: it is asked again."""
+        return self._deciding(key, approve, cancel)
+
+    def answer_approval(self, key: str, approve: bool, ref: str, cancel: CancelToken) -> Reply | None:
+        """The same, call by call (approvals.answer): the tools run once every call has an answer."""
+        return self._deciding(key, approve, cancel, ref)
+
+    def approval_shown(self, key: str, ok: bool, too_long: bool = False) -> None:
+        rec = self.store.active(key)
+        if rec is not None and rec.get("pending") and rec["pending"].get("asked"):
+            rec["pending"]["asked"].update(shown=ok, too_long=too_long)
+            self.store.save(rec)
+
+    def _deciding(self, key: str, approve: bool, cancel: CancelToken, ref: str | None = None) -> Reply | None:
         with self._lock:
             self._turning.add(key)
         try:
-            return self._decide(key, approve, cancel)
+            return self._decide(key, approve, cancel) if ref is None else self._decide(key, approve, cancel, ref)
         finally:
             with self._lock:
                 self._turning.discard(key)
 
-    def _decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
+    def _decide(self, key: str, approve: bool, cancel: CancelToken, ref: str | None = None) -> Reply | None:
         rec = self.store.active(key)
         if rec is None or rec["status"] != "needs_approval" or not rec.get("pending"):
             return None
+        fresh = self.goals._loop().renew_approval(rec["pending"])
+        if fresh is not None:
+            asked = fresh["asked"] = approvals.new_asked(fresh["pending"])
+            rec["pending"] = fresh
+            self._event(rec, "needs_approval", "the approval expired and was asked again")
+            self.store.save(rec)
+            if approve:
+                return Reply("approval_expired", "needs_approval", approvals.with_refs(fresh["pending"], asked))
+            ref = "all" if ref else ref                      # an old id says which way: refuse, nothing runs
+        if ref is None:
+            decisions = {p["call_id"]: ("once" if approve else "deny") for p in rec["pending"].get("pending", [])}
+        else:
+            asked = rec["pending"].get("asked") or approvals.new_asked(rec["pending"].get("pending", []))
+            rec["pending"]["asked"] = asked
+            what, left = approvals.answer(asked, approve, ref)
+            if what != "run":
+                self.store.save(rec)
+                if what == "show":
+                    return Reply("", "needs_approval",
+                                 approvals.with_refs(rec["pending"]["pending"], asked, only_open=True))
+                return Reply(f"approval_{what}:{left}", "approval_note")
+            decisions = dict(asked["decided"])
         outcome = GoalOutcome.load(rec["outcome"])
         outcome.status, outcome.pending = "needs_approval", _pending_from(rec["pending"])
-        decisions = {p["call_id"]: ("once" if approve else "deny") for p in rec["pending"].get("pending", [])}
         rec["pending"] = None                               # single use, also when the resume is refused
 
         def first(goals, lim):
@@ -539,9 +575,10 @@ class TaskAgent:
             if st == "needs_approval":
                 rec["outcome"], rec["pending"] = _raw_dump(out), out.pending.to_state()
                 rec["status"] = "needs_approval"
+                asked = rec["pending"]["asked"] = approvals.new_asked(out.pending.pending)
                 self._event(rec, st, out.reason)
                 self.store.save(rec)
-                return Reply("", "needs_approval", list(out.pending.pending))
+                return Reply("", "needs_approval", approvals.with_refs(out.pending.pending, asked))
             rec["focus"] = (focus_of(out.state.get("messages") or []) or rec.get("focus") or [])[-8:]
             if st == "done":
                 proof = out.reason or "판정 근거 없음"

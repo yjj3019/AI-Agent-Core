@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Chat approval shows everything that will run, is answered call by call, and is asked again when it expired
+- The arguments were cut at 300 characters without saying so, and characters that cannot be seen (zero width, direction
+  changes, line separators) went out as they were. They are now sent whole, in pieces; unseen characters are written as
+  `<U+XXXX>`, long runs of spaces are counted, masked secrets are said to be masked. What runs is unchanged.
+- A question longer than 8 messages, or one that could not be sent completely, can only be refused.
+- `/approve` with anything after it approved every pending call. Each call now has a short id: `/approve <id>`,
+  `/approve all`, the same for `/deny`. With several calls open a bare `/approve` or `/deny` changes nothing. The tools run
+  once every call has an answer. `BotAgent.decide(key, approve, cancel)` still answers every call.
+- An expired approval ended the task as failed (or the turn as an error). Nothing runs, it says so and asks again
+  (`AgentLoop.renew_approval`). A changed or wrongly signed state is refused as before.
+
 ### `taskbench --run --stage full`: cut replies and unusable judgements are said above the table
 - A full measurement in which every reply was cut at the length limit showed nothing about it. The screen and `--show` now
   put a "주의:" line above the table (also for a stopped run): cut calls and the runs they touched, per model (work, judge)
