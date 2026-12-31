@@ -60,8 +60,8 @@ def with_refs(pending: list[dict], asked: dict, only_open: bool = False) -> list
 
 def answer(asked: dict, approve: bool, ref: str) -> tuple[str, int]:
     """Record one answer in `asked`. ref: "", "all" or the id of one call. Returns (what to do, calls still open):
-    "run" (every call has an answer), "partial", "need_ref", "unknown_ref", "show" (approval asked for something the
-    person has not seen: show it first) or "only_deny" (it is too long to be shown, so it cannot be approved).
+    "run" (every call has an answer), "partial", "need_ref", "unknown_ref" or "show" (approval asked for something the
+    person has not seen: show it first; what is too long to be shown stays unseen, so it can only be refused).
 
     A refusal always wins: as long as nothing has run, /deny also takes back an earlier approval."""
     refs, decided = asked["refs"], asked["decided"]
@@ -71,7 +71,7 @@ def answer(asked: dict, approve: bool, ref: str) -> tuple[str, int]:
     if approve and not seen:
         if ref not in ("", "all") and ref not in refs.values():
             return "unknown_ref", len(still)
-        return ("only_deny" if asked["too_long"] else "show"), len(still)
+        return "show", len(still)
     pool = still if approve else list(refs)
     if ref == "all" or (not ref and not seen):                  # an unseen question can only be refused whole
         chosen = pool
