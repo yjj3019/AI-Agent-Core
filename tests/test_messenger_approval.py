@@ -257,6 +257,21 @@ class Expired(Task):
         self.assertEqual(self.agent.store.all()[0]["status"], "failed")
 
 
+class ShortLived(unittest.TestCase):
+    def test_a_question_is_renewed_only_after_its_time_really_ran_out(self):
+        ran, sent = [], []
+
+        def script(model, messages, tools, **_):
+            return reply("finished") if messages[-1].get("role") == "tool" else reply(None, calls({"cmd": "ls"}), "tool_calls")
+        loop = AgentLoop(Router(Scripted(script), role_map=ROLES), registry(ran), gate(), approval_ttl=0.5)
+        with tempfile.TemporaryDirectory() as d, mock.patch("lacore.loop.time.time", lambda: 1_000_000.0):
+            gw = Gateway(LoopAgent(loop, SessionStore(d)), lambda c, t, th, r: sent.append(t),
+                         owners={"telegram": {"100"}}, run_inline=True)
+            gw.handle(dm("do it"))
+            gw.handle(dm("/approve"))
+        self.assertEqual(ran, [{"cmd": "ls"}], sent)
+
+
 class Refused(Task):
     """renew_approval only renews a question that is intact and merely out of time."""
 

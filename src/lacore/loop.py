@@ -469,7 +469,7 @@ class AgentLoop:
             rs, msgs, now = state["resume_state"], state["messages"], time.time()
             digest = hashlib.sha256(json.dumps(list(state["pending"]), sort_keys=True, ensure_ascii=True,
                                                default=str).encode()).hexdigest()
-            if (now <= float(rs["exp"]) - 1 or (session_id is not None and session_id != rs["session"])
+            if (now <= float(rs["exp"]) or (session_id is not None and session_id != rs["session"])
                     or not hmac.compare_digest(digest, str(rs.get("pending_digest", "")))
                     or not hmac.compare_digest(str(rs.get("sig", "")), self._sign(msgs, rs))):
                 return None
