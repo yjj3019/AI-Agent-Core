@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import textsafe
+from . import approvals, textsafe
 from .cancel import CancelToken
 from .memory import _atomic_write, _lock_for, restrict_to_owner, rotate_if_big
 from .proactive import silent
@@ -74,6 +74,14 @@ TEXTS = {
     "unmuted": "다시 답합니다.",
     "approval": "다음 작업은 승인이 필요합니다:\n{items}\n승인: /approve   거절: /deny",
     "no_pending": "승인 대기 중인 작업이 없습니다.",
+    "approval_many": "모두: /approve all, /deny all   하나씩: /approve <id>, /deny <id>",
+    "approval_masked": "※ 비밀값으로 보이는 부분은 가렸습니다([REDACTED]). 실행에는 원래 값이 쓰입니다.",
+    "approval_expired": "승인 요청이 만료되어 아무것도 실행하지 않았습니다. 다시 확인해 주세요.",
+    "approval_partial": "기록했습니다. 남은 {n}건을 정하면 실행합니다.",
+    "approval_need_ref": "대기 중인 호출이 {n}건입니다. /approve <id> 또는 /approve all (거절은 /deny) 로 보내 주세요.",
+    "approval_unknown_ref": "그 id 는 지금 대기 중인 호출이 아닙니다. 아무것도 바꾸지 않았습니다.",
+    "approval_too_long": "승인할 내용이 너무 길어 전부 보여 드릴 수 없습니다(도구: {tools}). 거절(/deny)만 할 수 있습니다.",
+    "approval_send_failed": "승인 요청을 끝까지 보내지 못했습니다. 지금은 거절(/deny)만 됩니다. /approve 를 보내면 다시 보여 드립니다.",
     "not_allowed": "이 명령은 소유자만 쓸 수 있습니다.",
     "failed": "답을 마치지 못했습니다 (사유: {reason}).",
     "help": "/new 새 대화  /stop 중지  /status 상태  /approve /deny 승인 응답  /mute /unmute 조용히  /help",
@@ -287,14 +295,21 @@ class LoopGuard:
             return self._hops[conv] <= self.max_hops
 
 
+APPROVAL_MAX_PIECES = 8      # a question longer than this many messages is not sent: it can only be refused
+
+
 @dataclass
 class Reply:
     text: str
-    status: str = "done"                  # done | needs_approval | cancelled | error | <other loop stop reasons>
+    status: str = "done"                  # done | needs_approval | approval_note | cancelled | error | <other reasons>
     pending: list = field(default_factory=list)
 
 
 class BotAgent(Protocol):
+    """An agent may also offer `answer_approval(key, approve, ref, cancel)` (answers call by call, see approvals.answer)
+    and `approval_shown(key, ok, too_long)` (what became of the question); without them /approve and /deny answer every
+    call."""
+
     def turn(self, key: str, text: str, cancel: CancelToken) -> Reply: ...
     def decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None: ...
     def reset(self, key: str) -> None: ...
@@ -310,8 +325,9 @@ class LoopAgent:
 
     def _finish(self, key: str, res) -> Reply:
         if res.stop_reason == "needs_approval":
-            self.store.save_state(key, res.to_state())
-            return Reply("", "needs_approval", list(res.pending))
+            asked = approvals.new_asked(res.pending)
+            self.store.save_state(key, {**res.to_state(), "asked": asked})
+            return Reply("", "needs_approval", approvals.with_refs(res.pending, asked))
         msgs = res.messages
         if len(msgs) > self.max_history:                     # keep the system head, drop the oldest middle
             head = msgs[:1] if msgs and msgs[0].get("role") == "system" else []
@@ -327,13 +343,54 @@ class LoopAgent:
         return self._finish(key, self.loop.run(text, system=self.system, history=history, session_id=key,
                                                cancel=cancel))
 
+    def _renew(self, key: str, state: dict) -> tuple[dict, Reply] | None:
+        fresh = self.loop.renew_approval(state, session_id=key)
+        if fresh is None:
+            return None
+        fresh["asked"] = approvals.new_asked(fresh["pending"])
+        self.store.save_state(key, fresh)
+        return fresh, Reply("approval_expired", "needs_approval", approvals.with_refs(fresh["pending"], fresh["asked"]))
+
+    def _resume(self, key: str, state: dict, decisions: dict, cancel: CancelToken) -> Reply:
+        self.store.delete_state(key)                        # single use, also when the resume is refused
+        return self._finish(key, self.loop.resume_from_state(state, decisions, session_id=key, cancel=cancel))
+
     def decide(self, key: str, approve: bool, cancel: CancelToken) -> Reply | None:
+        """One answer for every pending call. An expired question is not approved: it is asked again."""
         state = self.store.load_state(key)
         if not state:
             return None
-        self.store.delete_state(key)                        # single use, also when the resume is refused
+        renewed = self._renew(key, state)
+        if renewed:
+            if approve:
+                return renewed[1]
+            state = renewed[0]
         decisions = {p["call_id"]: ("once" if approve else "deny") for p in state.get("pending", [])}
-        return self._finish(key, self.loop.resume_from_state(state, decisions, session_id=key, cancel=cancel))
+        return self._resume(key, state, decisions, cancel)
+
+    def answer_approval(self, key: str, approve: bool, ref: str, cancel: CancelToken) -> Reply | None:
+        state = self.store.load_state(key)
+        if not state:
+            return None
+        renewed = self._renew(key, state)
+        if renewed:
+            if approve:
+                return renewed[1]
+            state, ref = renewed[0], "all" if ref else ref
+        asked = state.get("asked") or approvals.new_asked(state.get("pending", []))
+        what, left = approvals.answer(asked, approve, ref)
+        if what == "run":
+            return self._resume(key, state, asked["decided"], cancel)
+        self.store.save_state(key, {**state, "asked": asked})
+        if what == "show":
+            return Reply("", "needs_approval", approvals.with_refs(state["pending"], asked, only_open=True))
+        return Reply(f"approval_{what}:{left}", "approval_note")
+
+    def approval_shown(self, key: str, ok: bool, too_long: bool = False) -> None:
+        state = self.store.load_state(key)
+        if state and state.get("asked"):
+            state["asked"].update(shown=ok, too_long=too_long)
+            self.store.save_state(key, state)
 
     def reset(self, key: str) -> None:
         self.store.delete(key)
@@ -416,6 +473,7 @@ class Gateway:
         self._mutes = self._load_mutes()
         self._lock = threading.Lock()
         self._convs: dict[str, _Conv] = {}
+        self._unapprovable: set = set()                      # agents without shown(): conversations that may only refuse
         if hasattr(agent, "notify"):                         # task agents report progress through the gateway
             agent.notify = lambda chat, text: self.say(Inbound(**{**chat, "text": ""}), text)
 
@@ -554,7 +612,7 @@ class Gateway:
             threading.Thread(target=self._drive, args=(key, text), daemon=True, name=f"bot-{_h(key)}").start()
         return "started"
 
-    def _drive(self, key: str, text: str, decide: bool | None = None) -> None:
+    def _drive(self, key: str, text: str, decide: tuple[bool, str] | None = None) -> None:
         """Run one turn, deliver it, then run the queued messages as one merged turn, until the queue is empty."""
         while True:
             with self._lock:
@@ -571,14 +629,14 @@ class Gateway:
                 if decide is None:
                     reply = self.agent.turn(key, text, cancel)
                 else:
-                    reply = self.agent.decide(key, decide, cancel) or Reply(self.texts["no_pending"])
+                    reply = self._decided(key, *decide, cancel) or Reply(self.texts["no_pending"])
             except Exception as e:
                 log.warning("gateway: turn raised chat=%s (%s)", _h(chat.chat_id), type(e).__name__)
                 reply = Reply("", "error")
             with self._lock:
                 superseded = self.busy == "interrupt" and cancel.is_set() and bool(self._convs[key].queue)
             if not superseded:                                  # interrupted by a newer message: answer that one
-                self._deliver(chat, reply, cancel)
+                self._deliver(key, chat, reply, cancel)
             decide = None
             left = []
             if hasattr(self.agent, "take_steered"):
@@ -597,11 +655,60 @@ class Gateway:
                 conv.queue.clear()
                 conv.cancel, conv.started = CancelToken(), time.time()
 
-    def _deliver(self, chat: Inbound, reply: Reply, cancel: CancelToken) -> None:
+    def _decided(self, key: str, approve: bool, ref: str, cancel: CancelToken) -> Reply | None:
+        by_call = getattr(self.agent, "answer_approval", None)
+        if by_call is not None:
+            return by_call(key, approve, ref, cancel)
+        if ref not in ("", "all"):                           # never read a word it does not know as "approve all"
+            return Reply("approval_unknown_ref:0", "approval_note")
+        if approve and key in self._unapprovable:
+            return Reply("approval_only_deny:0", "approval_note")
+        self._unapprovable.discard(key)
+        return self.agent.decide(key, approve, cancel)
+
+    def _ask(self, key: str, chat: Inbound, reply: Reply) -> None:
+        """Send every pending call in full. What could not be sent in full cannot be approved."""
+        lines, masked = [], False
+        for p in reply.pending:
+            args, hid = approvals.show_args(p.get("args"))
+            ref = f"[{p['ref']}] " if p.get("ref") else ""
+            lines.append(f"- {ref}{approvals.visible(str(p.get('tool')))} {args}")
+            masked = masked or hid
+        body = self.texts["approval"].format(items="\n".join(lines))
+        if len(reply.pending) > 1 and any(p.get("ref") for p in reply.pending):
+            body += "\n" + self.texts["approval_many"]
+        if masked:
+            body += "\n" + self.texts["approval_masked"]
+        if reply.text == "approval_expired":                  # why it is asked again
+            body = self.texts[reply.text] + "\n" + body
+        pieces = len(chunk(redact(textsafe.strip(body)), self.max_chars))
+        too_long = pieces > APPROVAL_MAX_PIECES
+        if too_long:
+            self.say(chat, self.texts["approval_too_long"].format(
+                tools=", ".join(sorted({approvals.visible(str(p.get("tool"))) for p in reply.pending}))[:200]))
+            ok = False
+        else:
+            ok = self.say(chat, body) == pieces
+            if not ok:
+                self.say(chat, self.texts["approval_send_failed"])
+        record = getattr(self.agent, "approval_shown", None)
+        if record is not None:
+            record(key, ok, too_long)                         # if this fails, the record stays "not shown"
+        else:
+            (self._unapprovable.discard if ok else self._unapprovable.add)(key)
+
+    def _deliver(self, key: str, chat: Inbound, reply: Reply, cancel: CancelToken) -> None:
         if reply.status == "needs_approval":
-            items = "\n".join(f"- {p.get('tool')} {json.dumps(p.get('args'), ensure_ascii=False)[:300]}"
-                              for p in reply.pending)
-            self.say(chat, self.texts["approval"].format(items=items))
+            try:
+                self._ask(key, chat, reply)
+            except Exception as e:                            # must not leave the conversation busy for good
+                log.warning("gateway: approval question failed chat=%s (%s)", _h(chat.chat_id), type(e).__name__)
+                self._unapprovable.add(key)
+                self.say(chat, self.texts["approval_send_failed"])
+        elif reply.status == "approval_note":
+            code, _, n = reply.text.partition(":")
+            self.say(chat, self.texts["approval_too_long"].format(tools="-") if code == "approval_only_deny"
+                     else self.texts[code].format(n=n))
         elif reply.status == "cancelled" or (cancel.is_set() and not reply.text.strip()):
             self.say(chat, self.texts["stopped"])
         elif reply.text.strip():
@@ -673,11 +780,12 @@ class Gateway:
                     return "command_busy"
                 conv = self._convs.setdefault(key, _Conv(m))
                 conv.chat, conv.cancel, conv.started = m, CancelToken(), time.time()
+            words = (m.text or "").split(maxsplit=1)
+            decide = (name == "approve", words[1].strip().lower() if len(words) > 1 else "")
             if self.run_inline:
-                self._drive(key, "", decide=(name == "approve"))
+                self._drive(key, "", decide=decide)
             else:
-                threading.Thread(target=self._drive, args=(key, ""), kwargs={"decide": name == "approve"},
-                                 daemon=True).start()
+                threading.Thread(target=self._drive, args=(key, ""), kwargs={"decide": decide}, daemon=True).start()
         elif name in ("mute", "unmute"):
             if m.chat_type != "dm" and not self.is_owner(m):
                 self.say(m, self.texts["not_allowed"])

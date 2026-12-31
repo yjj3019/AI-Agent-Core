@@ -82,3 +82,9 @@ The openclaude reading was done through summaries produced by sub-agents; see do
 | Orca (stablyai/orca, commit 934270b5e7e6bba8aeb32f9ec92b47cc63bf6016) | MIT (Lovecast Inc., 2026) | the principle that a restriction is enforced where the tool is called and not by asking the model, and that the model is never handed the real credential; bot code was read as file headers only (no code taken) |
 
 The 2026-12-21 reading used sub-agent inventories plus the lead model's own reading of the files named in docs/WEB_TOOLS_2026-12-21.md.
+- Chat approvals (`approvals.py`): escaping characters that cannot be seen, and offering only refusal when the whole request
+  cannot be shown, follow the behaviour of hermes-agent (MIT, commit 06b6d740e70a81d85aa00f40cf97ad8e4d095fcd)
+  agent/redact_approval_display.py and gateway/run_turn_runner_approval_text.py; answering every pending call only on an
+  explicit "all" follows gateway/slash_commands.py there. Written fresh; no code or message wording adopted. The set of
+  blank-printing characters is the same as hermes-agent's: it is the Unicode Default_Ignorable_Code_Point property plus
+  U+2800.
