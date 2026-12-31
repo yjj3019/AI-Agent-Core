@@ -44,7 +44,8 @@ from .tools import ToolRegistry, ToolSpec, coerce_args, parse_args, validate_arg
 
 _NEW_USAGE = lambda: {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
 _PROCESS_KEY = secrets.token_bytes(32)        # default signing key; set state_key to resume across processes
-_CONSUMED: "dict[str, float]" = {}      # resume token -> expiry; used tokens (this process only)
+_CONSUMED: "dict[str, float]" = {}      # resume token -> expiry; used tokens (this process only). Never forgotten:
+#                                          an expired state can be renewed, so its expiry no longer keeps it from a replay
 _CONSUMED_LOCK = threading.Lock()
 
 
@@ -464,7 +465,9 @@ class AgentLoop:
     def renew_approval(self, state: dict, session_id: str | None = None) -> dict | None:
         """A fresh question for a saved `needs_approval` state (`to_state()`) whose time ran out: the same calls, a new
         token and expiry, so a person can be asked again. None when it has not expired, or when anything else is wrong
-        with it (changed, another key or session, already used): resuming it then refuses as before. Nothing runs."""
+        with it (changed, another key or session, already used): resuming it then refuses as before. Nothing runs.
+        "Already used" is known only to this process unless a `consume` hook is set: without one, delete a saved state
+        when you resume it."""
         try:
             rs, msgs, now = state["resume_state"], state["messages"], time.time()
             digest = hashlib.sha256(json.dumps(list(state["pending"]), sort_keys=True, ensure_ascii=True,
@@ -507,8 +510,6 @@ class AgentLoop:
         if now > float(rs["exp"]):
             raise ResumeRefused("this approval has expired")
         with _CONSUMED_LOCK:
-            for t in [t for t, exp in _CONSUMED.items() if exp < now]:       # expired tokens can no longer replay
-                del _CONSUMED[t]
             if rs["token"] in _CONSUMED:
                 raise ResumeRefused("this approval was already used")
             _CONSUMED[rs["token"]] = float(rs["exp"])

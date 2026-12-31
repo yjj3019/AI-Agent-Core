@@ -312,6 +312,41 @@ class Refused(Task):
             self.assertIsNone(loop.renew_approval(self.agent.store.all()[0]["pending"]))
 
 
+class UsedStaysUsed(unittest.TestCase):
+    """A state that was renewed or resumed can never be renewed again, however much time passes (in one process)."""
+
+    def paused(self):
+        self.ran = []
+
+        def script(model, messages, tools, **_):
+            return reply("finished") if messages[-1].get("role") == "tool" else reply(None, calls({"cmd": "ls"}), "tool_calls")
+        self.loop = AgentLoop(Router(Scripted(script), role_map=ROLES), registry(self.ran), gate())
+        return self.loop.run("do it", session_id="s").to_state()
+
+    def resume(self, state):
+        return self.loop.resume_from_state(state, {p["call_id"]: "once" for p in state["pending"]}, session_id="s")
+
+    def test_the_old_state_of_a_renewed_and_executed_question(self):
+        old = self.paused()
+        with later():
+            fresh = self.loop.renew_approval(old)
+            self.resume(fresh)
+            self.assertIsNone(self.loop.renew_approval(old))
+        self.assertEqual(len(self.ran), 1)
+
+    def test_an_executed_question_after_other_approvals_and_much_time(self):
+        old = self.paused()
+        self.resume(old)
+        second = self.paused_again()
+        with later():
+            other = self.loop.renew_approval(second)
+            self.resume(other)                                   # any later resume used to forget expired tokens
+            self.assertIsNone(self.loop.renew_approval(old))
+
+    def paused_again(self):
+        return self.loop.run("do it", session_id="s").to_state()
+
+
 class OwnAgent(unittest.TestCase):
     """A host's own BotAgent, without answer_approval() and approval_shown()."""
 
